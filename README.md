@@ -3,7 +3,7 @@
 [English](README.md) | [简体中文](README.zh.md)
 
 ferritls is a pure-Rust [rustls](https://github.com/rustls/rustls)
-`CryptoProvider`: no C, no assembly, no `unsafe` in the cryptographic
+`CryptoProvider`: no C, no default assembly, no `unsafe` in the cryptographic
 core, organized as a FIPS 140-3 cryptographic module boundary. It is a
 maintained, fully auditable alternative to `aws-lc-rs` (C/assembly,
 cmake, slow builds) and the unmaintained `rustls-rustcrypto`.

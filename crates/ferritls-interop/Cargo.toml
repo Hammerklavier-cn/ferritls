@@ -40,9 +40,10 @@ ferritls-backend-x86_64.workspace = true
 ctor.workspace = true
 
 # openssl 对照（openssl_matrix 基准，BENCHMARKS §8）：仅 linux 门控——
-# windows/macos 的 CI 测试腿会编译 dev-deps，而 openssl-sys 在这两类
-# runner 上无可用开发库；linux（含 ubuntu-latest 的 libssl-dev）开箱即用。
-# 链接的是系统 libcrypto，数字随被测机 OpenSSL 版本解读（报告打印版本）。
+# CI 只在 Codeberg 的 Linux 容器上运行；本地 Windows/macOS 构建不会
+# 编译该 dev-dep（openssl-sys 在这两类平台无现成开发库），Linux 开箱
+# 即用。链接的是系统 libcrypto，数字随被测机 OpenSSL 版本解读（报告
+# 打印版本）。
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 openssl = "0.10"
 

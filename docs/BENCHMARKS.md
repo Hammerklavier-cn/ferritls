@@ -291,7 +291,7 @@ X25519 同对共享秘密），随机 nonce 原语（ECDSA、RSA-PSS）双向互
 - 自洽性提醒：未加速原语 simd vs simd+Ni 的 95% CI 不相交会被单独
   列出——良性解释是腿内测量顺序/热漂移（--quick 档尤甚），默认档
   复跑仍不相交才值得怀疑与安装桥的意外耦合。
-- CI 只做编译冒烟（ubuntu-latest 预装 libssl-dev；windows/macos 的
-  测试腿不编译 openssl——依赖按 `target_os = "linux"` 门控，该平台
-  矩阵无 openssl 列，bench 以空组降级）。
+- CI 只做编译冒烟（Codeberg Linux 容器预装 libssl-dev；CI 已不再
+  运行 Windows/macOS 腿；openssl 依赖仍按 `target_os = "linux"` 门控，
+  这些平台无 openssl 列，bench 以空组降级）。
 

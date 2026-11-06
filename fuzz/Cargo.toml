@@ -22,7 +22,7 @@ cargo-fuzz = true
 #    clang_rt.asan_dynamic_runtime_thunk-x86_64.lib。装好后：
 #    rustup default/ nightly 需 rust-src；cargo +nightly fuzz build
 #    --target x86_64-pc-windows-msvc。libFuzzer 官方口径：Windows 无
-#    ASan 不支持。CI 的 fuzz 门禁在 ubuntu 上不受以上影响。
+#    ASan 不支持。CI 的 fuzz 门禁在 Codeberg 的 Linux 容器上不受以上影响。
 
 # 独立 workspace：不进入根 workspace（根 CI 门禁不编译本目录；
 # fuzz 专用依赖不受 ferritls-core 边界白名单约束）。

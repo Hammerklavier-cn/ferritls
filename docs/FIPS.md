@@ -135,6 +135,7 @@ FIPS 140-3（ISO/IEC 19790）对软件模块的核心要求与对应物：
 - 修改性：非可修改（Non-Modifiable）——库以编译产物分发，不含脚本
   解释器。
 - 环境：Rust 工具链目标平台（win/linux/macos，x86_64/aarch64）；
+  CI 门禁当前只覆盖 Linux x86_64，其他平台由本地/下游验证。
   送审时锁定 rustc 版本、目标三元组与编译环境（`simd` feature 需
   `RUSTC_BOOTSTRAP=1`；ChaCha20 通道宽度由目标特性决定，快照须记录
   所用 target-feature 组合）。无 OS 服务依赖（熵除外）。
@@ -194,7 +195,7 @@ FIPS 140-3（ISO/IEC 19790）对软件模块的核心要求与对应物：
 ### 6.10 设计保证（§10）
 
 - 配置管理：git 单一 main 分支 + conventional commits + 锁定快照
-  （送审 tag）；CI（fmt/clippy/三平台 test/deny）为提交门禁。
+  （送审 tag）；CI（fmt/clippy/Linux x86_64 test/deny）为提交门禁。
 - 文档：本文件 + ARCHITECTURE.md + AGENTS.md（含实现陷阱清单）。
 - 开发工具：cargo/rustc 锁定版本；无第三方构建脚本进入边界。
 

@@ -21,8 +21,10 @@
 | M8.3/8.4 | SHA-3/SHAKE + ML-KEM 三参数集 + 混合/纯组 | 完成（2026-09-15） |
 | M8.5 | QUIC 包保护（RFC 9001） | 完成（2026-09-15） |
 | 参数化收口轮 | SHA-3 全家族、HKDF API 宏化、CCM 全 M + CCM_8 套件 | 完成（2026-09-17） |
-| CI/发布加固 + 测试加固轮 | CI 全线 `--locked`、MSRV 1.88 门禁、publish needs 全门禁 + 人工批准；Wycheproof AEAD 入库、自检 KAT 16→20、mTLS/会话恢复/记录层/协商测试、fuzz 种子补全（策略已收敛入 AGENTS §6/§7） | 完成（2026-10） |
+| CI/发布加固 + 测试加固轮 | CI 全线 `--locked`、MSRV 1.88 门禁、publish needs 全门禁（当时 GitHub Environments 人工批准）；Wycheproof AEAD 入库、自检 KAT 16→20、mTLS/会话恢复/记录层/协商测试、fuzz 种子补全（策略已收敛入 AGENTS §6/§7） | 完成（2026-10） |
 | 测试完备性轮 | 权威实现对照（OpenSSL/BoringSSL/aws-lc）驱动的测试补齐 + 三处修复；详见下节 | 完成（2026-11-05） |
+| CI 迁移 | GitHub Actions → Codeberg/Forgejo Actions（`.forgejo/workflows/ci.yml`）；只保留 Linux x86_64，Windows/macOS 退出 CI；按 `codeberg-tiny`/`small`/`medium` 硬限制分配 job | 完成（2026-11-06） |
+| CI 迁移首轮修正 | 托管 runner 无 SHA-NI → Ni 腿按 `/proc/cpuinfo` 显式跳过；`test-avx`/`test-variants` 固定 medium；artifact 改用 Forgejo 补丁版 upload-artifact（上游 v4 报 GHES 错误）；`cargo-semver-checks` 改预编译安装（源码编译超时） | 完成（2026-11-06） |
 | M8 余项 | TLS 1.2 / aarch64 后端；候选 X448 / P-521 / Ed448 | **未排期** |
 
 ## 测试完备性轮（完成 2026-11-05）

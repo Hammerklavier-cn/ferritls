@@ -18,7 +18,7 @@ edition = "2024"
 # CI 的 msrv job 按此版本钉定门禁；调低前先实测。
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
-repository = "https://github.com/Hammerklavier-cn/ferritls"
+repository = "https://codeberg.org/Hammerklavier/ferritls"
 keywords = ["tls", "rustls", "cryptography", "crypto", "fips"]
 categories = ["cryptography", "network-programming"]
 authors = [
@@ -29,10 +29,10 @@ authors = [
 # default-features=false + 成员侧 simd/fips feature 转发：使下游的
 # opt-out 链路（default-features = false）端到端传导（P2，见各 crate
 # Cargo.toml 注释）。
-ferritls-core = { version = "0.9.0", path = "crates/ferritls-core", default-features = false }
-ferritls-rustls = { version = "0.9.0", path = "crates/ferritls-rustls", default-features = false }
+ferritls-core = { version = "0.9.1", path = "crates/ferritls-core", default-features = false }
+ferritls-rustls = { version = "0.9.1", path = "crates/ferritls-rustls", default-features = false }
 # 边界外硬件后端（仅 x86_64；不进入 FIPS 边界，依赖方向：backend → core）。
-ferritls-backend-x86_64 = { version = "0.9.0", path = "crates/ferritls-backend-x86_64" }
+ferritls-backend-x86_64 = { version = "0.9.1", path = "crates/ferritls-backend-x86_64" }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 # 边界内依赖白名单仅此三者（见 docs/FIPS.md）。getrandom 自 M3/M5 起由
 # ferritls-core::entropy 使用；在此之前不得引入其他依赖。
@@ -43,10 +43,12 @@ zeroize = { version = "1", default-features = false }
 # 安装钩子（纯测试基础设施，不进入 FIPS 边界，见 AGENTS.md §6.1）。
 ctor = "1"
 
+# 测试以运行时间优先：CI 的 10 分钟预算里测试执行占大头，opt-level=1 +
+# 单 codegen unit 明显缩短密码学测试的实际运行时间；编译略慢，由
+# codeberg-medium 档吸收（见 AGENTS.md §6.4）。
+[profile.test]
+opt-level = 1
+codegen-units = 1
+
 [profile.release]
 lto = "thin"
-
-[profile.bench]
-opt-level = 3
-lto = "fat"
-codegen-units = 1

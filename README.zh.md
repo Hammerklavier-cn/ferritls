@@ -3,9 +3,9 @@
 [English](README.md) | [简体中文](README.zh.md)
 
 ferritls 是纯 Rust 的 [rustls](https://github.com/rustls/rustls)
-`CryptoProvider`：密码学核心无 C、无汇编、无 `unsafe`，按 FIPS 140-3
-模块边界组织。它是 `aws-lc-rs`（C/汇编、cmake、编译慢）与已停更的
-`rustls-rustcrypto` 之外一条活跃维护、全程可审计的路线。
+`CryptoProvider`：密码学核心无 C、无默认启用汇编、无 `unsafe`，按
+FIPS 140-3 模块边界组织。它是 `aws-lc-rs`（C/汇编、cmake、编译慢）
+与已停更的 `rustls-rustcrypto` 之外一条活跃维护、全程可审计的路线。
 
 ## 亮点
 
