@@ -331,7 +331,7 @@ targets 在 `fuzz/`），零 panic。
   P-384 签发必须 `-sha384`）。
 - Ni 腿（`FERRITLS_TEST_NI=1`，仅 x86_64）：两 crate 的 `tests/common`
   经 ctor 预 main 完成 `install()` + `install_hash()` 双安装，同一套
-  rustls/interop 测试在硬件内核上原样重跑（CI 的 `test-variants` job 的
+  rustls/interop 测试在硬件内核上原样重跑（CI 的 `test-ni` job 的
   独立一腿；本地同名命令见 §6.3）。**显式**启用该变量后安装失败即
   panic（静默降级 = 假覆盖），且不得与 `fips` 构建叠加（core 侧拒绝）；
   托管 runner 的 CPU 不保证有 SHA-NI，CI 在运行前按 `/proc/cpuinfo`
@@ -391,14 +391,15 @@ mingw64 DLL 会**静默崩溃**（cc-rs 报 exit 1 无诊断）——与 ring �
 ### 6.4 CI 运行器与 job 分配（Codeberg Forgejo Actions）
 
 CI 定义在 `.forgejo/workflows/ci.yml`，只跑 Linux x86_64。Codeberg
-托管的运行器是共享资源，按“刚好够用”分配，`timeout-minutes` 设在
-硬限制之前：
+托管的运行器是共享资源，按“刚好够用”分配；不设 per-job
+`timeout-minutes`，由运行器自身的硬限制兜底（避免早于硬限制杀掉
+job）：
 
 | 运行器 | 规格（硬限制） | 承载的 job |
 |---|---|---|
 | `codeberg-tiny` | 1 vCPU / 2 min | `fmt`（纯格式检查） |
 | `codeberg-small` | 2 vCPU / 5 min | `clippy`、`msrv`、`docs` |
-| `codeberg-medium` | 4 vCPU / 10 min | `test`、`test-variants`、`test-avx`、`fuzz`、`deny`、`audit`、`coverage`、`semver-checks`、`publish` |
+| `codeberg-medium` | 4 vCPU / 10 min | `test`、`test-scalar`、`test-ni`、`bench-build`、`test-avx`、`fuzz`、`deny`、`audit`、`coverage`、`semver-checks`、`publish` |
 
 纪律：
 
@@ -414,9 +415,12 @@ CI 定义在 `.forgejo/workflows/ci.yml`，只跑 Linux x86_64。Codeberg
   `https://code.forgejo.org/forgejo/upload-artifact@v4`：上游
   `actions/upload-artifact@v4` 依赖 GitHub artifact v2 API，Forgejo
   会以 `GHESNotSupportedError` 拒绝（Forgejo 官方文档 “Artifacts”）。
-- `test-avx` 与 `test-variants` 固定在 `codeberg-medium`：前者在
-  2 vCPU/5 min 档会于 AVX2 测试收尾阶段被硬超时；后者要容纳标量
-  三 crate、可选 Ni 腿与 bench 编译冒烟。
+- `test-scalar`、`test-ni`、`bench-build` 各自独占一个
+  `codeberg-medium`：标量、默认/Ni、bench 是三种独立编译配置，放在
+  同一 runner 上会连续编译两套以上并超出 10 分钟。`test-avx` 也固定
+  medium（2 vCPU/5 min 档会在 AVX2 测试收尾阶段硬超时）。`test-ni`
+  在缺少 SHA-NI 的 runner 上只做 CPU 探测并跳过，不执行 checkout 和
+  Rust 安装。
 - `[profile.test]` 固定 `opt-level=1` + `codegen-units=1`：托管 runner
   的预算里测试执行占大头，优先缩短运行时间（编译略慢，由 medium 档
   吸收）；不要无故回退到默认 debug 配置。

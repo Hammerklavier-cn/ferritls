@@ -116,8 +116,11 @@ jobs:
       - name: Check backend against core/fips
         run: cargo check --locked -p ferritls-backend-x86_64 --features ferritls-core/fips
 
-  test-variants:
-    # 标量三 crate + 可选 Ni 全量腿 + bench 编译冒烟：2 vCPU/5 min 不够。
+  test-scalar:
+    # 标量回退路径（simd feature 关闭 = P1/P1.5 代码）：全链路
+    # opt-out 到 ferritls-rustls / interop（AGENTS §5.5 双配置要求）。
+    # 与默认/Ni 配置分 job：同一 runner 里每种 profile 都要完整编译
+    # 一次，连续两套配置会吃掉 10 分钟预算。
     runs-on: codeberg-medium
     steps:
       - uses: https://code.forgejo.org/actions/checkout@v4
@@ -128,20 +131,22 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$FORGEJO_PATH"
-      # 标量回退路径（simd feature 关闭 = P1/P1.5 代码）：全链路
-      # opt-out 到 ferritls-rustls / interop（AGENTS §5.5 双配置要求）。
       - name: Run tests (scalar fallback)
         run: |
           cargo test --locked -p ferritls-core --no-default-features
           cargo test --locked -p ferritls-rustls --no-default-features
           cargo test --locked -p ferritls-interop --no-default-features
-      # Ni 后端全量腿：同一套 rustls/interop 测试在 AES-NI + SHA-NI 内核
-      # 上重跑（FERRITLS_TEST_NI=1 触发；core 向量套件不接——ops_default
-      # 与 ops_dispatch 的观测/mock 语义会被自动安装打断，见 AGENTS §6.1）。
-      # 托管 runner 的 CPU 不保证有 SHA-NI（首轮实跑即缺少 sha_ni），
-      # 因此先按 /proc/cpuinfo 探测；缺失时以 notice 显式跳过，而不是让
-      # 安装钩子 panic（也不是静默降级）。显式启用该变量时安装失败仍
-      # hard panic。不得与 fips 构建叠加（core 拒绝一切安装）。
+
+  test-ni:
+    # Ni 后端全量腿：同一套 rustls/interop 测试在 AES-NI + SHA-NI 内核
+    # 上重跑（FERRITLS_TEST_NI=1 触发；core 向量套件不接——ops_default
+    # 与 ops_dispatch 的观测/mock 语义会被自动安装打断，见 AGENTS §6.1）。
+    # 托管 runner 的 CPU 不保证有 SHA-NI（首轮实跑即缺少 sha_ni），
+    # 因此先按 /proc/cpuinfo 探测；缺失时以 notice 显式跳过，连 checkout
+    # 和 Rust 安装都不做。显式启用该变量时安装失败仍 hard panic。
+    # 不得与 fips 构建叠加（core 拒绝一切安装）。
+    runs-on: codeberg-medium
+    steps:
       - name: Detect AES-NI/CLMUL/SHA-NI
         id: ni
         run: |
@@ -155,17 +160,40 @@ jobs:
           fi
           if [ -n "$missing" ]; then
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::CPU lacks:${missing}; skipping Ni backend leg (software coverage already ran above)."
+            echo "::notice::CPU lacks:${missing}; skipping Ni backend leg."
           else
             echo "available=true" >> "$GITHUB_OUTPUT"
             echo "Ni backend CPU features present"
           fi
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        if: steps.ni.outputs.available == 'true'
+        with:
+          ref: ${{ forgejo.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || forgejo.ref }}
+      - name: Install Rust
+        if: steps.ni.outputs.available == 'true'
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$FORGEJO_PATH"
       - name: Run tests (Ni backend, FERRITLS_TEST_NI)
         if: steps.ni.outputs.available == 'true'
         env:
           FERRITLS_TEST_NI: "1"
         run: cargo test --locked -p ferritls-rustls -p ferritls-interop
-      # bench 编译冒烟（防止基准腐化；实际测量在本地/按需进行）。
+
+  bench-build:
+    # bench 编译冒烟（防止基准腐化；实际测量在本地/按需进行）。
+    # bench profile 与 test profile 是两次独立编译，必须单独占一个 runner。
+    runs-on: codeberg-medium
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          ref: ${{ forgejo.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || forgejo.ref }}
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$FORGEJO_PATH"
       - name: Build benchmarks
         run: cargo bench --locked --no-run --workspace
 
@@ -373,7 +401,7 @@ jobs:
   # v* tag。单次 `cargo publish` 按依赖拓扑发布 workspace（core →
   # backend → rustls；interop 为 publish=false，自动跳过）。
   publish:
-    needs: [fmt, clippy, test, test-variants, test-avx, msrv, fuzz, deny, audit, docs]
+    needs: [fmt, clippy, test, test-scalar, test-ni, bench-build, test-avx, msrv, fuzz, deny, audit, docs]
     if: startsWith(forgejo.ref, 'refs/tags/v') || (forgejo.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: codeberg-medium
     steps:
