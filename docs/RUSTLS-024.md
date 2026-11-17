@@ -1,6 +1,7 @@
 # rustls 0.24 双线适配计划（0.10 线）
 
-状态：**P0 完成（2026-11-18）**；P1 起在 `feat/rustls-0.24` 分支实施。
+状态：**P0 完成（2026-11-18）；P1 完成（2026-11-18）**；
+P2 起在 `feat/rustls-0.24` 分支继续实施。
 
 本文档记录 ferritls 对 rustls 0.24 的预适配方案、上游 API 差异、
 测试/CI/基准矩阵与各阶段状态。0.24 在撰写时仍是预发布版本
@@ -164,17 +165,41 @@ P0 结束时 0.10 线**不保证可编译**：adapter 仍引用 0.23 API，
 层、SPKI、FipsStatus、QUIC path_id、模块路径等），全部由 P1 处理。
 这是预适配分支的预期状态。
 
-### P1：适配层
+### P1：适配层（完成 2026-11-18）
 
-1. core：`rsa::SigningKey::public_key_pkcs1_der()` + 测试。
-2. `provider.rs`：0.24 的 7 字段、`Cow`、`ticketer_factory`。
-3. `kx.rs`：`StartedKeyExchange`、`crypto::kx`、`FipsStatus`。
-4. `sign.rs`：`Box`、`sign(Box<Self>)`、全算法 SPKI、去 `algorithm()`。
-5. `verify.rs`：`WebPkiSupportedAlgorithms::new`。
-6. `random.rs`：`FipsStatus`。
-7. `quic.rs`：`path_id`、`Nonce::quic`、`Suite::try_from`。
-8. `cipher.rs`：record 层重写。
-9. `ticketer.rs`：`TicketRotator` + `AeadTicketer`。
+- [x] core：`rsa::SigningKey::public_key_pkcs1_der()` + SPKI BIT STRING
+      对照测试；不触及私钥 CRT 分量。
+- [x] `provider.rs`：0.24 的 7 字段、`Cow`、`ticketer_factory`。
+- [x] `kx.rs`：`StartedKeyExchange`、`crypto::kx`、`FipsStatus`。
+- [x] `sign.rs`：`Box`、`sign(Box<Self>)`、全算法 SPKI、
+      去 `algorithm()`。
+- [x] `verify.rs`：`WebPkiSupportedAlgorithms::new`。
+- [x] `random.rs`：`FipsStatus`。
+- [x] `quic.rs`：`path_id`、`Nonce::quic`、`Suite::try_from`。
+- [x] `cipher.rs`：record 层重写；GCM/ChaCha/CCM 全套件
+      0/1/1350/16384 B、短记录、标签篡改测试。
+- [x] `ticketer.rs`：`TicketRotator` + AES-256-GCM `AeadTicketer`；
+      往返/篡改/错误 key_name/超长/随机输入测试。
+- [x] `lib.rs`：0.24 builder 文档、无 `install_default`、
+      `FipsStatus::Unvalidated` 语义。
+
+P1 验证结果（本机）：
+
+- `cargo test -p ferritls-core --locked`：全绿。
+- `cargo test -p ferritls-rustls --locked`：26 lib + 21 api + 4 doc
+  全绿。
+- `cargo test -p ferritls-rustls --locked --no-default-features`：全绿。
+- `cargo test -p ferritls-rustls --locked --features fips`：全绿。
+- `cargo clippy -p ferritls-rustls --locked --all-targets -- -D warnings`：
+  全绿。
+- `cargo test -p ferritls-rustls --test api public_key_spki_matches_core_all_key_types`：
+  P-256/P-384/Ed25519/RSA SPKI 与 core 公钥逐字节一致。
+
+P1 **不包含** interop 端到端握手：rustls 0.24 的连接 API 也改成了
+sans-I/O 形态（`Connection::read_tls` / `MessageHandler` / `write`），
+`ferritls-interop` 的端口属于 P2。0.10 线在 P1 结束时 adapter 自身
+可编译、可单测，但 `cargo test --workspace` 仍会因 interop 的 0.23
+调用而失败。
 
 ### P2：全量 interop
 
