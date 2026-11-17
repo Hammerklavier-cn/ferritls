@@ -10,8 +10,9 @@
 //!   nonce = sample 后 12 字节的单块密钥流（§5.4.3）。掩码对包头
 //!   的位应用（长头 4 位 / 短头 5 位、包号长度自首字节还原）与
 //!   rustls 内置 ring 参考实现逐行同构。
-//! - **multipath**（draft-ietf-quic-multipath-11）：`*_for_path` 的
-//!   96 位序号 = path_id(4B 大端) ‖ pn(8B 大端) 后与 IV 异或。
+//! - **multipath**（draft-ietf-quic-multipath-11）：`PacketKey` 的
+//!   `path_id` 参数使 96 位序号 = path_id(4B 大端) ‖ pn(8B 大端)，
+//!   再与 IV 异或（rustls `Nonce::quic`）。
 //!
 //! 限制值：GCM 按 RFC 9001 §B.1.1/§B.1.2（2¹⁶ 字节最大包口径）
 //! confidentiality 2²³ / integrity 2⁵²；ChaCha20-Poly1305 沿
@@ -25,6 +26,7 @@ use std::boxed::Box;
 
 use rustls::Error;
 use rustls::crypto::cipher::{AeadKey, Iv, Nonce};
+use rustls::pki_types::FipsStatus;
 use rustls::quic;
 
 use ferritls_core::aes::{Aes128, Aes256};
@@ -79,9 +81,15 @@ pub(crate) struct QuicPacketKey {
 }
 
 impl QuicPacketKey {
-    fn seal(&self, pn: u64, header: &[u8], payload: &mut [u8]) -> Result<quic::Tag, Error> {
-        let nonce = Nonce::new(&Iv::from(self.iv), pn);
-        let sealed = self.aead.seal(&nonce.0, header, payload);
+    fn seal(
+        &self,
+        pn: u64,
+        header: &[u8],
+        payload: &mut [u8],
+        path_id: Option<u32>,
+    ) -> Result<quic::Tag, Error> {
+        let nonce: [u8; 12] = Nonce::quic(path_id, &Iv::from(self.iv), pn).to_array()?;
+        let sealed = self.aead.seal(&nonce, header, payload);
         payload.copy_from_slice(&sealed[..payload.len()]);
         Ok(quic::Tag::from(&sealed[payload.len()..]))
     }
@@ -91,11 +99,12 @@ impl QuicPacketKey {
         pn: u64,
         header: &[u8],
         payload: &'a mut [u8],
+        path_id: Option<u32>,
     ) -> Result<&'a [u8], Error> {
-        let nonce = Nonce::new(&Iv::from(self.iv), pn);
+        let nonce: [u8; 12] = Nonce::quic(path_id, &Iv::from(self.iv), pn).to_array()?;
         let plain = self
             .aead
-            .open(&nonce.0, header, payload)
+            .open(&nonce, header, payload)
             .map_err(|_| Error::DecryptError)?;
         let plain_len = plain.len();
         payload[..plain_len].copy_from_slice(&plain);
@@ -109,8 +118,9 @@ impl quic::PacketKey for QuicPacketKey {
         packet_number: u64,
         header: &[u8],
         payload: &mut [u8],
+        path_id: Option<u32>,
     ) -> Result<quic::Tag, Error> {
-        self.seal(packet_number, header, payload)
+        self.seal(packet_number, header, payload, path_id)
     }
 
     fn decrypt_in_place<'a>(
@@ -118,38 +128,9 @@ impl quic::PacketKey for QuicPacketKey {
         packet_number: u64,
         header: &[u8],
         payload: &'a mut [u8],
+        path_id: Option<u32>,
     ) -> Result<&'a [u8], Error> {
-        self.open_payload(packet_number, header, payload)
-    }
-
-    fn encrypt_in_place_for_path(
-        &self,
-        path_id: u32,
-        packet_number: u64,
-        header: &[u8],
-        payload: &mut [u8],
-    ) -> Result<quic::Tag, Error> {
-        let nonce = Nonce::for_path(path_id, &Iv::from(self.iv), packet_number);
-        let sealed = self.aead.seal(&nonce.0, header, payload);
-        payload.copy_from_slice(&sealed[..payload.len()]);
-        Ok(quic::Tag::from(&sealed[payload.len()..]))
-    }
-
-    fn decrypt_in_place_for_path<'a>(
-        &self,
-        path_id: u32,
-        packet_number: u64,
-        header: &[u8],
-        payload: &'a mut [u8],
-    ) -> Result<&'a [u8], Error> {
-        let nonce = Nonce::for_path(path_id, &Iv::from(self.iv), packet_number);
-        let plain = self
-            .aead
-            .open(&nonce.0, header, payload)
-            .map_err(|_| Error::DecryptError)?;
-        let plain_len = plain.len();
-        payload[..plain_len].copy_from_slice(&plain);
-        Ok(&payload[..plain_len])
+        self.open_payload(packet_number, header, payload, path_id)
     }
 
     fn tag_len(&self) -> usize {
@@ -350,9 +331,9 @@ macro_rules! quic_algorithm {
                 $key_len
             }
 
-            fn fips(&self) -> bool {
-                // 规则 3：CMVP 认证落地前恒 false（含 QUIC Algorithm 钩子）
-                false
+            fn fips(&self) -> FipsStatus {
+                // 规则 3：CMVP 认证落地前恒 Unvalidated（含 QUIC Algorithm 钩子）
+                FipsStatus::Unvalidated
             }
         }
     };
@@ -395,7 +376,7 @@ mod vectors;
 
 #[cfg(test)]
 mod tests {
-    use rustls::Side;
+    use rustls::quic::Side;
     use rustls::quic::{HeaderProtectionKey, PacketKey, Suite, Version};
 
     use super::*;
@@ -420,6 +401,10 @@ mod tests {
         assert_eq!(rendered, expected_hex);
     }
 
+    pub(super) fn suite_of(inner: &'static rustls::Tls13CipherSuite) -> Suite {
+        Suite::try_from(inner).expect("suite must be QUIC-capable")
+    }
+
     // ---- RFC 9001 §A.5：ChaCha20 短头包（key/iv/hp/sample/mask/包全锚定） ----
 
     #[test]
@@ -430,7 +415,7 @@ mod tests {
         let header = hex(vectors::A5_HEADER); // 4200bff4（短头 + 3 字节包号）
         let mut payload = vec![0x01u8]; // PING 帧
         let tag = pk
-            .encrypt_in_place(654360564, &header, &mut payload)
+            .encrypt_in_place(654360564, &header, &mut payload, None)
             .unwrap();
 
         let mut packet = header;
@@ -455,7 +440,7 @@ mod tests {
             .unwrap();
         assert_hex(&packet[..4], vectors::A5_HEADER);
         let plain = pk
-            .decrypt_in_place(654360564, &hex(vectors::A5_HEADER), &mut packet[4..])
+            .decrypt_in_place(654360564, &hex(vectors::A5_HEADER), &mut packet[4..], None)
             .unwrap();
         assert_eq!(plain, &[0x01u8]);
     }
@@ -492,18 +477,18 @@ mod tests {
 
     #[test]
     fn rfc9001_a2_client_initial_aes128() {
-        let keys = Suite {
-            suite: &crate::cipher::TLS13_AES_128_GCM_SHA256,
-            quic: &QUIC_AES_128_GCM,
-        }
-        .keys(&hex("8394c8f03e515708"), Side::Client, Version::V1);
+        let keys = suite_of(&crate::cipher::TLS13_AES_128_GCM_SHA256).keys(
+            &hex("8394c8f03e515708"),
+            Side::Client,
+            Version::V1,
+        );
 
         let header = hex("c300000001088394c8f03e5157080000449e00000002");
         let mut payload = A2_PAYLOAD_PLAIN.to_vec();
         let tag = keys
             .local
             .packet
-            .encrypt_in_place(2, &header, &mut payload)
+            .encrypt_in_place(2, &header, &mut payload, None)
             .unwrap();
 
         let mut packet = header;
@@ -522,18 +507,18 @@ mod tests {
 
     #[test]
     fn rfc9001_a3_server_initial_aes128() {
-        let keys = Suite {
-            suite: &crate::cipher::TLS13_AES_128_GCM_SHA256,
-            quic: &QUIC_AES_128_GCM,
-        }
-        .keys(&hex("8394c8f03e515708"), Side::Server, Version::V1);
+        let keys = suite_of(&crate::cipher::TLS13_AES_128_GCM_SHA256).keys(
+            &hex("8394c8f03e515708"),
+            Side::Server,
+            Version::V1,
+        );
 
         let header = hex("c1000000010008f067a5502a4262b50040750001");
         let mut payload = A3_PAYLOAD_PLAIN.to_vec();
         let tag = keys
             .local
             .packet
-            .encrypt_in_place(1, &header, &mut payload)
+            .encrypt_in_place(1, &header, &mut payload, None)
             .unwrap();
 
         let mut packet = header;
@@ -560,23 +545,25 @@ mod tests {
         );
         let header = b"header".to_vec();
         let mut payload = b"payload".to_vec();
-        let tag = pk.encrypt_in_place(7, &header, &mut payload).unwrap();
+        let tag = pk.encrypt_in_place(7, &header, &mut payload, None).unwrap();
 
         let mut ct = payload;
         ct.extend_from_slice(tag.as_ref());
         ct[2] ^= 0x40;
         assert!(matches!(
-            pk.decrypt_in_place(7, &header, &mut ct),
+            pk.decrypt_in_place(7, &header, &mut ct, None),
             Err(Error::DecryptError)
         ));
 
         // AAD（包头）篡改同样拒绝
         let mut payload2 = b"payload".to_vec();
-        let tag2 = pk.encrypt_in_place(7, &header, &mut payload2).unwrap();
+        let tag2 = pk
+            .encrypt_in_place(7, &header, &mut payload2, None)
+            .unwrap();
         let mut ct2 = payload2;
         ct2.extend_from_slice(tag2.as_ref());
         assert!(matches!(
-            pk.decrypt_in_place(7, b"HEADERR", &mut ct2),
+            pk.decrypt_in_place(7, b"HEADERR", &mut ct2, None),
             Err(Error::DecryptError)
         ));
     }
@@ -616,20 +603,20 @@ mod tests {
     }
 
     // ---- multipath（draft-ietf-quic-multipath-11）：nonce 构造由 rustls
-    // 公开的 `Nonce::for_path` 定义，此处验证非碰撞与往返。 ----
+    // 公开的 `Nonce::quic` 定义，此处验证非碰撞与往返。 ----
 
     #[test]
-    fn multipath_for_path_roundtrip() {
+    fn multipath_path_id_roundtrip() {
         let pk = packet_key_chacha(&hex_arr(vectors::A5_KEY), Iv::from(hex_arr(vectors::A5_IV)));
         let header = b"hdr0".to_vec();
         let mut payload = b"the quick brown fox".to_vec();
         let tag = pk
-            .encrypt_in_place_for_path(2, 12345, &header, &mut payload)
+            .encrypt_in_place(12345, &header, &mut payload, Some(2))
             .unwrap();
         let mut ct = payload;
         ct.extend_from_slice(tag.as_ref());
         let plain = pk
-            .decrypt_in_place_for_path(2, 12345, &header, &mut ct.clone())
+            .decrypt_in_place(12345, &header, &mut ct.clone(), Some(2))
             .unwrap()
             .to_vec();
         assert_eq!(plain, b"the quick brown fox");
@@ -638,7 +625,7 @@ mod tests {
         let enc = |path: u32, pn: u64| {
             let mut p = b"the quick brown fox".to_vec();
             let t = pk
-                .encrypt_in_place_for_path(path, pn, &header, &mut p)
+                .encrypt_in_place(pn, &header, &mut p, Some(path))
                 .unwrap();
             let mut out = p;
             out.extend_from_slice(t.as_ref());
@@ -657,9 +644,10 @@ mod tests {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod aes256_tests {
-    use rustls::Side;
-    use rustls::quic::{HeaderProtectionKey, PacketKey, Suite, Version};
+    use rustls::quic::Side;
+    use rustls::quic::{HeaderProtectionKey, PacketKey, Version};
 
+    use super::tests::suite_of;
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
@@ -678,7 +666,7 @@ mod aes256_tests {
 
     /// AES-256 packet key：seal/open 往返、密文/AAD/序号篡改拒绝、
     /// 限制值与 tag 长度、nonce 递增性质（不同 pn → 不同密文）与
-    /// multipath for_path 的分离性质。
+    /// multipath path_id 的分离性质。
     #[test]
     fn aes256_packet_key_roundtrip_tamper_and_nonce_separation() {
         let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(1));
@@ -698,12 +686,14 @@ mod aes256_tests {
 
         // 往返
         let mut payload = PAYLOAD.to_vec();
-        let tag = pk.encrypt_in_place(1234, HEADER, &mut payload).unwrap();
+        let tag = pk
+            .encrypt_in_place(1234, HEADER, &mut payload, None)
+            .unwrap();
         assert_eq!(tag.as_ref().len(), 16);
         let mut ct = payload;
         ct.extend_from_slice(tag.as_ref());
         assert_eq!(
-            pk.decrypt_in_place(1234, HEADER, &mut ct).unwrap(),
+            pk.decrypt_in_place(1234, HEADER, &mut ct, None).unwrap(),
             PAYLOAD,
             "seal/open 往返"
         );
@@ -711,44 +701,44 @@ mod aes256_tests {
         // 密文篡改 → DecryptError
         let mut ct = {
             let mut p = PAYLOAD.to_vec();
-            let t = pk.encrypt_in_place(1234, HEADER, &mut p).unwrap();
+            let t = pk.encrypt_in_place(1234, HEADER, &mut p, None).unwrap();
             p.extend_from_slice(t.as_ref());
             p
         };
         ct[2] ^= 0x40;
         assert!(matches!(
-            pk.decrypt_in_place(1234, HEADER, &mut ct),
+            pk.decrypt_in_place(1234, HEADER, &mut ct, None),
             Err(Error::DecryptError)
         ));
 
         // AAD（包头）篡改 → DecryptError
         let mut ct = {
             let mut p = PAYLOAD.to_vec();
-            let t = pk.encrypt_in_place(1234, HEADER, &mut p).unwrap();
+            let t = pk.encrypt_in_place(1234, HEADER, &mut p, None).unwrap();
             p.extend_from_slice(t.as_ref());
             p
         };
         assert!(matches!(
-            pk.decrypt_in_place(1234, b"HEADERR", &mut ct),
+            pk.decrypt_in_place(1234, b"HEADERR", &mut ct, None),
             Err(Error::DecryptError)
         ));
 
         // 序号不符（nonce 错）→ DecryptError
         let mut ct = {
             let mut p = PAYLOAD.to_vec();
-            let t = pk.encrypt_in_place(1234, HEADER, &mut p).unwrap();
+            let t = pk.encrypt_in_place(1234, HEADER, &mut p, None).unwrap();
             p.extend_from_slice(t.as_ref());
             p
         };
         assert!(matches!(
-            pk.decrypt_in_place(1235, HEADER, &mut ct),
+            pk.decrypt_in_place(1235, HEADER, &mut ct, None),
             Err(Error::DecryptError)
         ));
 
         // nonce 递增性质：不同 pn → 不同密文（同密钥同明文）
         let enc = |pn: u64| {
             let mut p = PAYLOAD.to_vec();
-            let t = pk.encrypt_in_place(pn, HEADER, &mut p).unwrap();
+            let t = pk.encrypt_in_place(pn, HEADER, &mut p, None).unwrap();
             let mut out = p;
             out.extend_from_slice(t.as_ref());
             out
@@ -756,34 +746,30 @@ mod aes256_tests {
         assert_ne!(enc(1234), enc(1235), "不同包号 → 不同 nonce → 不同密文");
         assert_ne!(enc(1234), enc(1233));
 
-        // multipath for_path：往返 + 篡改拒绝 + path/pn 任一不同 → 密文不同
+        // multipath path_id：往返 + 篡改拒绝 + path/pn 任一不同 → 密文不同
         let mut p = PAYLOAD.to_vec();
-        let t = pk
-            .encrypt_in_place_for_path(2, 12345, HEADER, &mut p)
-            .unwrap();
+        let t = pk.encrypt_in_place(12345, HEADER, &mut p, Some(2)).unwrap();
         let mut ct = p;
         ct.extend_from_slice(t.as_ref());
         assert_eq!(
-            pk.decrypt_in_place_for_path(2, 12345, HEADER, &mut ct.clone())
+            pk.decrypt_in_place(12345, HEADER, &mut ct.clone(), Some(2))
                 .unwrap()
                 .to_vec(),
             PAYLOAD,
-            "for_path 往返"
+            "path_id 往返"
         );
         // 篡改密文 → 拒绝
         ct[0] ^= 0x01;
         assert!(
             matches!(
-                pk.decrypt_in_place_for_path(2, 12345, HEADER, &mut ct),
+                pk.decrypt_in_place(12345, HEADER, &mut ct, Some(2)),
                 Err(Error::DecryptError)
             ),
-            "for_path 篡改拒绝"
+            "path_id 篡改拒绝"
         );
         let enc_path = |path: u32, pn: u64| {
             let mut p = PAYLOAD.to_vec();
-            let t = pk
-                .encrypt_in_place_for_path(path, pn, HEADER, &mut p)
-                .unwrap();
+            let t = pk.encrypt_in_place(pn, HEADER, &mut p, Some(path)).unwrap();
             let mut out = p;
             out.extend_from_slice(t.as_ref());
             out
@@ -838,16 +824,16 @@ mod aes256_tests {
     #[test]
     fn aes256_initial_keys_full_chain_cross_direction() {
         let dcid: [u8; 8] = hex_arr("00a1a2a3a4a5a6a7"); // 任意 DCID（非官方向量）
-        let client = Suite {
-            suite: &crate::cipher::TLS13_AES_256_GCM_SHA384,
-            quic: &QUIC_AES_256_GCM,
-        }
-        .keys(&dcid, Side::Client, Version::V1);
-        let server = Suite {
-            suite: &crate::cipher::TLS13_AES_256_GCM_SHA384,
-            quic: &QUIC_AES_256_GCM,
-        }
-        .keys(&dcid, Side::Server, Version::V1);
+        let client = suite_of(&crate::cipher::TLS13_AES_256_GCM_SHA384).keys(
+            &dcid,
+            Side::Client,
+            Version::V1,
+        );
+        let server = suite_of(&crate::cipher::TLS13_AES_256_GCM_SHA384).keys(
+            &dcid,
+            Side::Server,
+            Version::V1,
+        );
 
         const HEADER: &[u8] = b"aes256 initial header";
         const PAYLOAD: &[u8] = b"aes256 initial payload";
@@ -857,7 +843,7 @@ mod aes256_tests {
         let tag = client
             .local
             .packet
-            .encrypt_in_place(9, HEADER, &mut payload)
+            .encrypt_in_place(9, HEADER, &mut payload, None)
             .unwrap();
         let mut ct = payload;
         ct.extend_from_slice(tag.as_ref());
@@ -865,7 +851,7 @@ mod aes256_tests {
             server
                 .remote
                 .packet
-                .decrypt_in_place(9, HEADER, &mut ct.clone())
+                .decrypt_in_place(9, HEADER, &mut ct.clone(), None)
                 .unwrap()
                 .to_vec(),
             PAYLOAD,
@@ -873,7 +859,10 @@ mod aes256_tests {
         );
         ct[0] ^= 0x01;
         assert!(matches!(
-            server.remote.packet.decrypt_in_place(9, HEADER, &mut ct),
+            server
+                .remote
+                .packet
+                .decrypt_in_place(9, HEADER, &mut ct, None),
             Err(Error::DecryptError)
         ));
 
@@ -882,7 +871,7 @@ mod aes256_tests {
         let tag = server
             .local
             .packet
-            .encrypt_in_place(8, HEADER, &mut payload)
+            .encrypt_in_place(8, HEADER, &mut payload, None)
             .unwrap();
         let mut ct = payload;
         ct.extend_from_slice(tag.as_ref());
@@ -890,7 +879,7 @@ mod aes256_tests {
             client
                 .remote
                 .packet
-                .decrypt_in_place(8, HEADER, &mut ct)
+                .decrypt_in_place(8, HEADER, &mut ct, None)
                 .unwrap(),
             PAYLOAD,
             "server.local 加密必须由 client.remote 解开"

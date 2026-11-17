@@ -1,9 +1,9 @@
 //! # ferritls-rustls
 //!
-//! A [rustls](https://docs.rs/rustls) 0.23 `CryptoProvider` backed by
+//! A [rustls](https://docs.rs/rustls) 0.24 `CryptoProvider` backed by
 //! [`ferritls_core`]: a pure-Rust cryptographic core with no C, no
 //! assembly and no `unsafe` code, organized as a FIPS 140-3 module
-//! boundary.
+//! boundary. (The `0.9.x` line of this crate targets rustls 0.23.)
 //!
 //! This crate sits **outside** the FIPS boundary: it only assembles
 //! rustls traits from core primitives and contains no cryptography
@@ -11,37 +11,18 @@
 //!
 //! ## Getting started
 //!
-//! Install the provider once per process, then use rustls as usual:
-//!
-//! ```no_run
-//! ferritls_rustls::default_provider()
-//!     .install_default()
-//!     .expect("ferritls is the first CryptoProvider installed");
-//!
-//! // `ClientConfig::builder()` / `ServerConfig::builder()` now pick up
-//! // the process-default provider:
-//! let config = rustls::ClientConfig::builder()
-//!     .with_root_certificates(rustls::RootCertStore::empty())
-//!     .with_no_client_auth();
-//! ```
-//!
-//! `install_default()` fails if another provider has already claimed the
-//! process default (for example a `ring`/`aws-lc-rs` default pulled in
-//! by another dependency — see the [reqwest notes](#using-with-reqwest)
-//! below).
-//!
-//! To avoid process-global state, pass the provider explicitly:
+//! rustls 0.24 requires an explicit provider; there is no process-global
+//! default and therefore no `install_default()`:
 //!
 //! ```no_run
 //! use std::sync::Arc;
 //!
 //! let provider = Arc::new(ferritls_rustls::default_provider());
 //!
-//! let client_config = rustls::ClientConfig::builder_with_provider(provider.clone())
-//!     .with_safe_default_protocol_versions()
-//!     .expect("rustls defaults")
+//! let client_config = rustls::ClientConfig::builder(provider)
 //!     .with_root_certificates(rustls::RootCertStore::empty())
-//!     .with_no_client_auth();
+//!     .with_no_client_auth()
+//!     .expect("valid client configuration");
 //! ```
 //!
 //! Server side (certificate chain and private key loaded from your own
@@ -54,12 +35,14 @@
 //! #     key: rustls::pki_types::PrivateKeyDer<'static>,
 //! # ) {
 //! let provider = Arc::new(ferritls_rustls::default_provider());
+//! let identity = Arc::new(
+//!     rustls::crypto::Identity::from_cert_chain(certs)
+//!         .expect("non-empty certificate chain"),
+//! );
 //!
-//! let server_config = rustls::ServerConfig::builder_with_provider(provider)
-//!     .with_safe_default_protocol_versions()
-//!     .expect("rustls defaults")
+//! let server_config = rustls::ServerConfig::builder(provider)
 //!     .with_no_client_auth()
-//!     .with_single_cert(certs, key)
+//!     .with_single_cert(identity, key)
 //!     .expect("valid server certificate chain");
 //! # }
 //! ```
@@ -105,26 +88,26 @@
 //!
 //! **`fips()` semantics (important)**: ferritls is **not yet
 //! CMVP-validated**, so every `fips()` hook on this provider returns
-//! `false`. [`fips_mode_provider()`] means "runs in the approved
-//! algorithm mode", not a certification claim. Once validation lands, a
-//! separate `fips-validated` feature on a locked source snapshot will
-//! flip that semantics (see `docs/FIPS.md`, phase C).
+//! `pki_types::FipsStatus::Unvalidated`. [`fips_mode_provider()`] means
+//! "runs in the approved algorithm mode", not a certification claim.
+//! Once validation lands, a separate `fips-validated` feature on a locked
+//! source snapshot will return `FipsStatus::Certified` (see
+//! `docs/FIPS.md`, phase C).
 //!
 //! ## QUIC
 //!
 //! The AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 suites implement
 //! `rustls::quic::Algorithm` (RFC 9001 packet protection: packet keys,
-//! header protection and multipath `for_path`), so they can be used
+//! header protection and multipath `path_id`), so they can be used
 //! with QUIC stacks such as quinn:
 //!
 //! ```no_run
 //! let provider = std::sync::Arc::new(ferritls_rustls::default_provider());
-//! let mut config = rustls::ClientConfig::builder_with_provider(provider)
-//!     .with_safe_default_protocol_versions()
-//!     .expect("rustls defaults")
+//! let mut config = rustls::ClientConfig::builder(provider)
 //!     .with_root_certificates(rustls::RootCertStore::empty())
-//!     .with_no_client_auth();
-//! config.alpn_protocols = vec![b"h3".to_vec()];
+//!     .with_no_client_auth()
+//!     .expect("valid client configuration");
+//! config.alpn_protocols = vec![b"h3".to_vec().into()];
 //! // Feed `config` to your QUIC stack (e.g. quinn::crypto::rustls).
 //! ```
 //!
@@ -133,37 +116,11 @@
 //!
 //! ## Using with reqwest
 //!
-//! reqwest 0.12 and 0.13 both depend on `rustls ^0.23` — the same
-//! version line as ferritls — so Cargo unifies everything into a single
-//! rustls instance and both generations work out of the box. Pick the
-//! **no-provider feature variants**; otherwise reqwest compiles in
-//! ring/aws-lc, which may claim the process default provider first
-//! (after which `install_default()` fails):
-//!
-//! ```toml
-//! # reqwest 0.13 (rustls is the default TLS backend; system roots via
-//! # rustls-platform-verifier)
-//! reqwest = { version = "0.13", default-features = false,
-//!             features = ["rustls-no-provider", "http2", "charset"] }
-//!
-//! # reqwest 0.12 (rustls is opt-in; bundled webpki root store)
-//! reqwest = { version = "0.12", default-features = false,
-//!             features = ["rustls-tls-webpki-roots-no-provider", "http2", "charset"] }
-//! # For system root stores use rustls-tls-native-roots-no-provider.
-//! ```
-//!
-//! ```ignore
-//! // Install before creating the first Client:
-//! ferritls_rustls::default_provider().install_default()?;
-//! let client = reqwest::Client::new();
-//! ```
-//!
-//! To avoid process-global state, build a `ClientConfig` explicitly and
-//! inject it via `use_preconfigured_tls` (supported in both 0.12 and
-//! 0.13). The trust roots and **ALPN** must then be set on the
-//! `ClientConfig` yourself: reqwest does not modify a preconfigured
-//! config, and a missing ALPN list silently disables HTTP/2. Note that
-//! ferritls currently ships TLS 1.3 suites only.
+//! reqwest 0.12 and 0.13 currently depend on `rustls ^0.23`, so they
+//! **cannot** use this 0.10 / rustls 0.24 provider. Use the 0.9.x line
+//! of `ferritls-rustls` with reqwest until reqwest moves to rustls 0.24.
+//! For direct rustls use, build a `ClientConfig` explicitly as shown
+//! above; there is no process-global provider to install.
 //!
 //! ## Build requirements (`simd` default feature)
 //!
@@ -204,6 +161,7 @@
 //! | [`verify`] | webpki signature-verification algorithms |
 //! | [`sign`] | `SigningKey`/`Signer` adapters and the rustls key provider |
 //! | [`random`] | `SecureRandom` implementations (OS entropy / CTR-DRBG) |
+//! | [`ticketer`] | stateless session-ticket factory (AES-256-GCM + rotation) |
 //! | [`quic`] | `rustls::quic::Algorithm` packet/header protection |
 
 #![forbid(unsafe_code)]
@@ -214,6 +172,7 @@ pub mod provider;
 pub mod quic;
 pub mod random;
 pub mod sign;
+pub mod ticketer;
 pub mod verify;
 
 pub use provider::{default_provider, fips_mode_provider};
