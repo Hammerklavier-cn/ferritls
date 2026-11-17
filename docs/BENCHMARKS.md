@@ -193,6 +193,28 @@ comb——注意 `scalar_mult` 的标量是秘密，窗口表须按 AGENTS §5.1
 §5.1；SHA-512 的 VSHA512* 属 x86_64 后端排期素材）。实验代码在本地
 stash，复述本节即可再推导。
 
+### 5.8 rustls 0.23 / 0.24 双线握手基线（2026-11-18，P0）
+
+0.24 预适配（`feat/rustls-0.24`）的对照基线：0.9/rustls 0.23 线在
+基线提交 `45c894e` 上执行
+
+```bash
+cargo bench -p ferritls-interop --bench handshake -- --save-baseline rustls-023
+```
+
+软件路径、同机同会话的 criterion 均值：
+
+| 用例 | 0.9 / rustls 0.23 |
+|---|---|
+| ferritls-x25519 | 973.22 µs |
+| ferritls-x25519-mlkem768 | 1.1647 ms |
+| ferritls-p256 | 2.5783 ms |
+| ring-baseline-x25519 | 115.52 µs |
+
+0.10 / rustls 0.24 完成后用同名 bench ID、同机同参数保存
+`rustls-024`，并在本节补前后对比；record 层微基准单独列出。
+计划与状态见 `docs/RUSTLS-024.md`。
+
 ## 6. Windows（msys2/windows-gnu）本地注意
 
 带 C 构建依赖的 dev-deps（criterion 0.8 → `alloca`）要求 ucrt64 在

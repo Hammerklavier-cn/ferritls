@@ -13,6 +13,7 @@
 | `docs/ARCHITECTURE.md` | 模块分层、数据流、Ops 后端模式、rustls 接口映射 |
 | `docs/FIPS.md` | FIPS 边界、依赖白名单、认证三阶段、安全策略底稿 |
 | `docs/ROADMAP.md` | 里程碑 M0–M8 状态、性能轮结论与数字 |
+| `docs/RUSTLS-024.md` | rustls 0.24 双线适配计划、API 差异、P0–P4 状态与基线 |
 | `docs/VECTOR-PROVENANCE.md` | 全部测试向量的官方来源与核对记录 |
 | `docs/BENCHMARKS.md` | 基准体系：运行方式、基线工作流、历史 A/B 记录 |
 
@@ -20,8 +21,9 @@
 
 ## 1. 项目是什么、为什么
 
-**ferritls** = 纯 Rust（无 C、无汇编）的 rustls 0.23
-`CryptoProvider`——密码学核心 crate 全程 `#![forbid(unsafe_code)]`；
+**ferritls** = 纯 Rust（无 C、无汇编）的 rustls `CryptoProvider`
+（0.9 线 = rustls 0.23；0.10 线 = rustls 0.24）——密码学核心 crate
+全程 `#![forbid(unsafe_code)]`；
 可选的 AES-NI 硬件后端 crate 在边界外，把 `unsafe` 限制在唯一的
 叶子模块（§5.5、docs/ARCHITECTURE.md §4）。目标：
 
@@ -113,6 +115,10 @@ rustls（应用层）
 ---
 
 ## 4. rustls 对接层速查（0.23.46 实测，防坑清单）
+
+> 本节记录 **0.9 / rustls 0.23 线**事实。0.10 / rustls 0.24 的差异
+> （7 字段 provider、Record* 层、SPKI、FipsStatus、verifier 重构、
+> ticketer 等）见 `docs/RUSTLS-024.md` §2；修改 0.10 线前同时阅读。
 
 以下事实均已核实，写代码时直接查表，不要再猜：
 
@@ -475,13 +481,17 @@ job）：
 ## 9. 当前状态（2026-11）
 
 M0–M7 与 M8.1–M8.5 全部完成（含 P1/P2 性能轮、参数化收口轮、CI/发布
-加固轮、测试加固轮）；workspace 版本 0.9.1（**尚未发布**——下个 tag
-即 v0.9.1，crates.io 已发至 v0.6.0）。CI 已从 GitHub Actions 迁移到
-Codeberg/Forgejo Actions（`.forgejo/workflows/ci.yml`），只保留
-Linux x86_64 腿；Windows/macOS 退出 CI 门禁。逐项记录与数字见
-`docs/ROADMAP.md`；下一步 = M8 余项按需排期（TLS 1.2 / aarch64 后端；
-候选 X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
-动手前先细化）与 FIPS 阶段 B 准备（docs/FIPS.md §3）。
+加固轮、测试加固轮）。**0.9 线** workspace 版本 0.9.1（尚未发布——
+下个 tag 即 v0.9.1，crates.io 已发至 v0.6.0）；**0.10 线**在
+`feat/rustls-0.24` 分支开发，workspace 版本 0.10.0-alpha.0，
+对应 rustls 0.24.0-dev.3（P0 完成：分支/版本/依赖/基线）。CI 已从
+GitHub Actions 迁移到 Codeberg/Forgejo Actions
+（`.forgejo/workflows/ci.yml`），只保留 Linux x86_64 腿；
+Windows/macOS 退出 CI 门禁。逐项记录与数字见 `docs/ROADMAP.md`；
+rustls 0.24 计划见 `docs/RUSTLS-024.md`；下一步 = 0.10 线 P1–P4、
+M8 余项按需排期（TLS 1.2 / aarch64 后端；候选 X448 / P-521 / Ed448，
+出口条件草案见 ROADMAP「M8 发布后方向」，动手前先细化）与 FIPS
+阶段 B 准备（docs/FIPS.md §3）。
 
 **实现级注记**（修订对应实现前必读；只记不变式、陷阱与守护测试）：
 
