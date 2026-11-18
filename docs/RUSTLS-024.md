@@ -1,7 +1,7 @@
 # rustls 0.24 双线适配计划（0.10 线）
 
-状态：**P0 完成（2026-11-18）；P1 完成（2026-11-18）**；
-P2 起在 `feat/rustls-0.24` 分支继续实施。
+状态：**P0 完成（2026-11-18）；P1 完成（2026-11-18）；
+P2 完成（2026-11-18）**；P3 起在 `feat/rustls-0.24` 分支继续。
 
 本文档记录 ferritls 对 rustls 0.24 的预适配方案、上游 API 差异、
 测试/CI/基准矩阵与各阶段状态。0.24 在撰写时仍是预发布版本
@@ -201,18 +201,66 @@ sans-I/O 形态（`Connection::read_tls` / `MessageHandler` / `write`），
 可编译、可单测，但 `cargo test --workspace` 仍会因 interop 的 0.23
 调用而失败。
 
-### P2：全量 interop
+### P2：全量 interop（完成 2026-11-18）
 
-- `common/mod.rs`：`ServerVerifier` / `ClientVerifier` 新 trait、
-  `Identity`、`rustls-ring` provider、`with_no_client_auth` 的
-  `Result` 处理。
-- `interop.rs` / `interop_ni.rs`：套件 × 组 × 证书类型矩阵。
-- `webpki.rs`：0.24 verifier builder + 真实链。
-- `mtls.rs`：`WebPkiClientVerifier` 新 builder。
-- `session.rs`：adapter ticketer、KeyLog、CCM `extract_keys` Err。
-- `quic.rs` / `common/quic.rs`：`tls13_cipher_suites`、`PathId`。
-- `failures.rs` / `records.rs` / `negotiation.rs`。
-- `reqwest.rs`：不在 0.10 线。
+- [x] `common/mod.rs`：`ServerVerifier` / `ClientVerifier` 新 trait、
+      `Identity`、`rustls-ring` 的 `DEFAULT_PROVIDER`、
+      `with_no_client_auth` 的 `Result` 处理。
+- [x] 新增阻塞式 `TlsStream` 驱动层：把 0.24 的
+      `ClientHandshake`/`ServerHandshake` 状态机与 `MessageHandler`
+      封装成 `Read + Write`，测试语义与 0.23 `StreamOwned` 对齐。
+- [x] `interop.rs` / `interop_ni.rs`：套件 × 组 × 证书类型矩阵
+      （19 + 8 用例）。
+- [x] `webpki.rs`：0.24 verifier builder + 真实 P-256/RSA/Ed25519/P-384
+      链（12 用例）。
+- [x] `mtls.rs`：`WebPkiClientVerifier::builder(roots, &provider)` 新
+      builder（3 用例）。
+- [x] `session.rs`：adapter ticketer（`TicketRotator` +
+      AES-256-GCM）、KeyLog、CCM `extract_keys` Err（5 用例）。
+- [x] `quic.rs` / `common/quic.rs`：迁移到 `QuicEvent` 事件流 API
+      （`Message` 按事件层级保护、`KeyChange` 升级密钥），三套件
+      自互操作 + ring 交叉 + CCM 拒绝（4 用例）。
+- [x] `failures.rs` / `records.rs` / `negotiation.rs`：记录层失败
+      注入、16 KiB/分片、套件偏好与 fips/TLS 1.2 协商面拒绝
+      （8 + 3 + 7 用例）。
+- [x] `reqwest.rs`：不在 0.10 线。
+
+#### P2 实现注记（修订前必读）
+
+- **握手后首读必须先消费 `VecInput` 缓冲**：TLS 1.3 客户端
+  Finished 与首条应用数据可能合并在同一 TCP 段；`TlsStream` 若
+  直接读套接字会丢弃已缓冲的应用记录并双向阻塞（并发测试下必现）。
+  `fill_plain` 现按「缓冲非空先跑 `read_tls`，无进展才读套接字」
+  推进。
+- **错误路径的 fatal alert 在 `tls` 输出缓冲中**：`process` /
+  `choose_config` 返回 `Err` 时 alert 已追加到调用方的 `tls` Vec，
+  驱动层必须在返回错误前 `write_all` 送出，否则对端只看到 EOF
+  （协商面负例曾因此报 `eof during client handshake`）。
+- **协议版本面由套件列表决定**：0.24 没有
+  `with_safe_default_protocol_versions`；TLS 1.2-only 客户端 =
+  provider 的 `tls13_cipher_suites` 清空（ring 套件）。
+- **服务端偏好**：`ServerConfig::cipher_suite_selector` 换成
+  `&rustls::server::PreferServerOrder`（对应 0.23 的
+  `ignore_client_order = true`）。
+- **ticketer 接线**：`CryptoProvider::ticketer_factory` 在
+  `0.24.0-dev.3` 尚未被 `ServerConfig` builder 消费；会话恢复测试
+  显式 `server_cfg.ticketer = Some(TICKETER_FACTORY.ticketer()?)`，
+  final 发布后需复核该接线是否已自动化。
+
+P2 验证结果（本机）：
+
+- `cargo test --workspace --locked`：全绿（连跑两轮）。
+- `cargo test --workspace --locked --all-features`：全绿。
+- `cargo test -p ferritls-interop --locked --no-default-features`：
+  全绿。
+- `FERRITLS_TEST_NI=1 cargo test -p ferritls-rustls -p ferritls-interop`：
+  全绿（AES-NI + SHA-NI 腿）。
+- `cargo clippy -p ferritls-interop --tests --locked -- -D warnings`：
+  全绿；`cargo fmt --all --check`：通过。
+
+0.10 线 interop 用例计数：failures 8 + interop 19 + interop_ni 8 +
+mtls 3 + negotiation 7 + quic 4 + records 3 + session 5 + webpki 12
+= **69**。`cargo bench` 目标（P3）尚未迁移。
 
 ### P3：基准
 
