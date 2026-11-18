@@ -1,8 +1,8 @@
 //! mTLS（客户端认证）互操作测试。
 //!
-//! 覆盖适配层此前从未在握手层执行过的路径：服务端 CertificateRequest →
-//! 客户端证书链上报（`ResolvesClientCert`）→ 客户端 CertificateVerify
-//! 签名（`SigningKey::choose_scheme` → `sign`，ferritls KeyProvider 从
+//! 覆盖适配层在握手层执行的路径：服务端 CertificateRequest →
+//! 客户端证书链上报 → 客户端 CertificateVerify 签名（
+//! `SigningKey::choose_scheme` → `sign`，ferritls KeyProvider 从
 //! PKCS#8 加载）→ 服务端 webpki 客户端验证器校验（信任
 //! tests/certs/client_root.pem）。
 //!
@@ -19,25 +19,25 @@ mod common;
 use std::sync::Arc;
 
 use common::{
-    cert_from_certs_dir, client_config, client_config_with_certs, drive_client, drive_server,
-    ferritls_pinned, key_from_certs_dir, server_config_with_client_auth,
+    cert_from_certs_dir, client_config, client_config_with_certs, ferritls_pinned,
+    key_from_certs_dir, server_config_with_client_auth,
 };
+use rustls::crypto::CipherSuite;
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{CipherSuite, ClientConnection, ServerConnection};
 
 /// ferritls provider 钉扎到 TLS13_AES_128_GCM_SHA256 + X25519。
 fn pinned() -> rustls::crypto::CryptoProvider {
     let base = ferritls_rustls::default_provider();
     let suite = base
-        .cipher_suites
+        .tls13_cipher_suites
         .iter()
-        .find(|s| s.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256)
+        .find(|s| s.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256)
         .copied()
         .expect("TLS13_AES_128_GCM_SHA256");
     let group = base
         .kx_groups
         .iter()
-        .find(|g| g.name() == rustls::NamedGroup::X25519)
+        .find(|g| g.name() == rustls::crypto::kx::NamedGroup::X25519)
         .copied()
         .expect("X25519");
     ferritls_pinned(suite, group)
@@ -47,15 +47,14 @@ fn pinned() -> rustls::crypto::CryptoProvider {
 fn client_cert_verifier(
     provider: rustls::crypto::CryptoProvider,
     trust_root: CertificateDer<'static>,
-) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
+) -> Arc<dyn rustls::server::danger::ClientVerifier> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(trust_root).expect("add root");
-    rustls::server::WebPkiClientVerifier::builder_with_provider(
-        Arc::new(roots),
-        Arc::new(provider.clone()),
+    Arc::new(
+        rustls::server::WebPkiClientVerifier::builder(Arc::new(roots), &provider)
+            .build()
+            .expect("verifier"),
     )
-    .build()
-    .expect("verifier")
 }
 
 fn client_leaf_chain() -> (
@@ -68,8 +67,8 @@ fn client_leaf_chain() -> (
     )
 }
 
-/// 正例：客户端证书被服务端接受，服务端能看到对端证书链，
-/// 数据面 ping/pong 正常（客户端 CertificateVerify 由 ferritls 签发）。
+/// 正例：客户端证书被服务端接受，服务端能看到对端证书，数据面
+/// ping/pong 正常（客户端 CertificateVerify 由 ferritls 签发）。
 #[test]
 fn mtls_client_cert_accepted_and_visible_to_server() {
     let provider = pinned();
@@ -86,10 +85,11 @@ fn mtls_client_cert_accepted_and_visible_to_server() {
         client_cfg,
         CipherSuite::TLS13_AES_128_GCM_SHA256,
         |conn| {
-            let certs = conn
-                .peer_certificates()
-                .unwrap_or_else(|| panic!("server must observe client certificate"));
-            assert!(!certs.is_empty(), "client cert chain empty");
+            let identity = conn
+                .peer_identity()
+                .unwrap_or_else(|| panic!("server must observe client identity"));
+            let leaf = common::peer_leaf(identity);
+            assert!(!leaf.as_ref().is_empty(), "client cert chain empty");
         },
         |_| {},
     )
@@ -136,51 +136,30 @@ fn mtls_untrusted_client_cert_rejected() {
 ///
 /// 注意 TLS 1.3 的时序：客户端在收到服务端首次飞行（含 Finished）后
 /// 即单侧完成握手，服务端对客户端证书的裁决发生在其后——所以客户端
-/// 侧的断言是「握手完成后继续驱动，alert 必须显式浮出」，不能断言
-/// 握手阶段本身报错。
+/// 侧的断言是「握手完成后继续读，alert 必须显式浮出」。
 fn expect_rejected(
     build: impl FnOnce(rustls::crypto::CryptoProvider) -> (rustls::ServerConfig, rustls::ClientConfig),
 ) {
     let (server_cfg, client_cfg) = build(pinned());
+    let (server_io, client_io) = common::tcp_pair();
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let server_io = std::net::TcpStream::connect(addr).expect("connect");
-    let client_io = listener
-        .incoming()
-        .next()
-        .expect("incoming")
-        .expect("accept");
-
-    let server = std::thread::spawn(move || -> Result<(), rustls::Error> {
-        let mut conn = ServerConnection::new(Arc::new(server_cfg))?;
-        let mut io = server_io;
-        while conn.is_handshaking() {
-            drive_server(&mut conn, &mut io)?;
-        }
-        Err(rustls::Error::General(
-            "server handshake completed — client auth was not enforced".into(),
-        ))
+    let server = std::thread::spawn(move || {
+        common::TlsStream::accept(server_io, Arc::new(server_cfg)).map(|_| ())
     });
 
-    let mut conn = ClientConnection::new(
+    let client_err = match common::TlsStream::connect(
+        client_io,
         Arc::new(client_cfg),
         ServerName::try_from("localhost".to_string()).expect("name"),
-    )
-    .expect("client conn");
-    let mut io = client_io;
-    let mut rounds = 0;
-    let client_err = loop {
-        rounds += 1;
-        assert!(rounds < 50, "client never observed the rejection");
-        match drive_client(&mut conn, &mut io) {
-            Err(e) => break e,
-            Ok(()) if conn.is_handshaking() => {}
-            Ok(()) => {
-                // 客户端单侧完成：只继续读（服务端 alert 已在途）。
-                // 不能写应用数据——它会滞留在已退出的服务端接收缓冲，
-                // 触发 RST 把在途 alert 一起毁掉（实测）。
-                std::thread::sleep(std::time::Duration::from_millis(2));
+    ) {
+        Err(e) => e,
+        Ok(mut stream) => {
+            // 客户端单侧完成：继续读到服务端 alert 浮出。
+            let mut buf = [0u8; 16];
+            match std::io::Read::read(&mut stream, &mut buf) {
+                Ok(0) => panic!("client saw EOF before the fatal alert"),
+                Ok(_) => panic!("client accepted application data"),
+                Err(e) => common::unpack_tls_error(e),
             }
         }
     };

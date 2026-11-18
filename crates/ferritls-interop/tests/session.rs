@@ -20,7 +20,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use rustls::KeyLog;
-use rustls::{CipherSuite, ClientConnection, Connection, Error, HandshakeKind, ServerConnection};
+use rustls::crypto::CipherSuite;
+use rustls::{Error, HandshakeKind};
 
 const SUITE: CipherSuite = CipherSuite::TLS13_AES_128_GCM_SHA256;
 
@@ -50,7 +51,11 @@ impl KeyLog for CaptureLog {
 fn tls13_session_resumption_full_then_resumed() {
     let provider = ferritls_rustls::default_provider();
     let mut server_cfg = common::server_config(provider.clone()).expect("server config");
-    server_cfg.ticketer = rustls::crypto::ring::Ticketer::new().expect("ticketer");
+    server_cfg.ticketer = Some(
+        ferritls_rustls::ticketer::TICKETER_FACTORY
+            .ticketer()
+            .expect("ferritls ticketer"),
+    );
     let mut client_cfg = common::client_config(provider);
     client_cfg.resumption = rustls::client::Resumption::in_memory_sessions(16);
 
@@ -58,10 +63,10 @@ fn tls13_session_resumption_full_then_resumed() {
         server_cfg.clone(),
         client_cfg.clone(),
         SUITE,
-        |server: &mut ServerConnection| {
+        |server: &mut common::ServerConn| {
             assert_eq!(server.handshake_kind(), Some(HandshakeKind::Full));
         },
-        |client: &mut ClientConnection| {
+        |client: &mut common::ClientConn| {
             assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
         },
     )
@@ -71,10 +76,10 @@ fn tls13_session_resumption_full_then_resumed() {
         server_cfg,
         client_cfg,
         SUITE,
-        |server: &mut ServerConnection| {
+        |server: &mut common::ServerConn| {
             assert_eq!(server.handshake_kind(), Some(HandshakeKind::Resumed));
         },
-        |client: &mut ClientConnection| {
+        |client: &mut common::ClientConn| {
             assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
         },
     )
@@ -126,7 +131,7 @@ fn keylog_receives_tls13_traffic_secrets_via_extract_keys() {
 }
 
 /// 钉扎 CCM 家族套件的 provider（X25519 组）。
-fn ccm_provider(suite: rustls::SupportedCipherSuite) -> rustls::crypto::CryptoProvider {
+fn ccm_provider(suite: &'static rustls::Tls13CipherSuite) -> rustls::crypto::CryptoProvider {
     common::ferritls_pinned(suite, ferritls_rustls::kx::X25519_GROUP)
 }
 
@@ -138,18 +143,22 @@ fn ccm_session_resumption_full_then_resumed() {
     let suite = ferritls_rustls::cipher::tls13_aes_128_ccm_sha256();
     let provider = ccm_provider(suite);
     let mut server_cfg = common::server_config(provider.clone()).expect("server config");
-    server_cfg.ticketer = rustls::crypto::ring::Ticketer::new().expect("ticketer");
+    server_cfg.ticketer = Some(
+        ferritls_rustls::ticketer::TICKETER_FACTORY
+            .ticketer()
+            .expect("ferritls ticketer"),
+    );
     let mut client_cfg = common::client_config(provider);
     client_cfg.resumption = rustls::client::Resumption::in_memory_sessions(16);
 
     common::handshake_ping_pong_with(
         server_cfg.clone(),
         client_cfg.clone(),
-        suite.suite(),
-        |server: &mut ServerConnection| {
+        suite.common.suite,
+        |server: &mut common::ServerConn| {
             assert_eq!(server.handshake_kind(), Some(HandshakeKind::Full));
         },
-        |client: &mut ClientConnection| {
+        |client: &mut common::ClientConn| {
             assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
         },
     )
@@ -158,11 +167,11 @@ fn ccm_session_resumption_full_then_resumed() {
     common::handshake_ping_pong_with(
         server_cfg,
         client_cfg,
-        suite.suite(),
-        |server: &mut ServerConnection| {
+        suite.common.suite,
+        |server: &mut common::ServerConn| {
             assert_eq!(server.handshake_kind(), Some(HandshakeKind::Resumed));
         },
-        |client: &mut ClientConnection| {
+        |client: &mut common::ClientConn| {
             assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
         },
     )
@@ -185,7 +194,7 @@ fn keylog_receives_tls13_secrets_for_ccm_too() {
     let mut client_cfg = common::client_config(provider);
     client_cfg.key_log = log.clone();
 
-    common::handshake_ping_pong_with(server_cfg, client_cfg, suite.suite(), |_| {}, |_| {})
+    common::handshake_ping_pong_with(server_cfg, client_cfg, suite.common.suite, |_| {}, |_| {})
         .expect("ccm handshake");
 
     let entries = log.0.lock().unwrap();
@@ -214,29 +223,18 @@ fn keylog_receives_tls13_secrets_for_ccm_too() {
 #[test]
 fn ccm_extract_secrets_unsupported_while_gcm_supported() {
     fn extract_secrets_after_handshake(
-        suite: rustls::SupportedCipherSuite,
+        suite: &'static rustls::Tls13CipherSuite,
     ) -> (Result<(), Error>, Result<(), Error>) {
         let provider = common::ferritls_pinned(suite, ferritls_rustls::kx::X25519_GROUP);
         let mut server_cfg = common::server_config(provider.clone()).expect("server config");
         server_cfg.enable_secret_extraction = true;
         let mut client_cfg = common::client_config(provider);
         client_cfg.enable_secret_extraction = true;
-        let (mut server_io, mut client_io) = common::raw_tcp_pair();
-        let mut client = Connection::from(
-            ClientConnection::new(
-                Arc::new(client_cfg),
-                rustls::pki_types::ServerName::try_from("localhost".to_string())
-                    .expect("server name"),
-            )
-            .expect("client conn"),
-        );
-        let mut server =
-            Connection::from(ServerConnection::new(Arc::new(server_cfg)).expect("server conn"));
-        common::drive_handshake_pair(&mut client, &mut client_io, &mut server, &mut server_io)
-            .expect("baseline handshake");
+        let (server, client) =
+            common::establish_pair(server_cfg, client_cfg).expect("baseline handshake");
         (
-            client.dangerous_extract_secrets().map(|_| ()),
-            server.dangerous_extract_secrets().map(|_| ()),
+            client.into_conn().dangerous_extract_secrets().map(|_| ()),
+            server.into_conn().dangerous_extract_secrets().map(|_| ()),
         )
     }
 

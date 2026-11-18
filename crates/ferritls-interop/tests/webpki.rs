@@ -2,7 +2,7 @@
 //!
 //! 以 rustls 内建的 webpki 验证器（`with_root_certificates` 路径）走
 //! 完整 X.509 链校验：本仓库 `verify.rs` 的 9 个
-//! `SignatureVerificationAlgorithm` 首次在真实证书链下被 webpki 驱动
+//! `SignatureVerificationAlgorithm` 在真实证书链下被 webpki 驱动
 //! （链上签名、CertificateVerify、时间与 EKU/SAN 校验）。
 //!
 //! 证书链（tests/certs/，openssl 生成，profile 与再生成命令见
@@ -14,18 +14,17 @@
 //!   （CN=localhost，SAN DNS:localhost）——驱动 6 条 RSA 验证路径
 //!   （PKCS#1 v1.5 / PSS × SHA-256/384/512）在真实 webpki 链校验下执行。
 //! - Ed25519 链（ed25519_*）与 P-384 链（p384_*）：补齐默认表其余两条
-//!   签名族的真实链校验（此前 Ed25519/P-384 verifier 只有单元级覆盖，
-//!   未被 webpki 驱动过完整链）。
+//!   签名族的真实链校验。
 
 mod common;
 
-use std::io::Read;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
+use rustls::crypto::Identity;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConnection, ServerConnection};
+use rustls::{ClientConfig, ServerConfig};
 
 const CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/certs");
 
@@ -63,12 +62,12 @@ fn provider() -> rustls::crypto::CryptoProvider {
 }
 
 /// 服务端配置（P-256 链）：叶 + 中间证书，ferritls provider 签名。
-fn server_config() -> rustls::ServerConfig {
+fn server_config() -> ServerConfig {
     server_config_from(vec![pem("leaf.pem"), pem("int.pem")], leaf_key())
 }
 
 /// 服务端配置（RSA 链）。
-fn server_config_rsa() -> rustls::ServerConfig {
+fn server_config_rsa() -> ServerConfig {
     server_config_from(
         vec![pem("rsa_leaf.pem"), pem("rsa_int.pem")],
         rsa_leaf_key(),
@@ -76,7 +75,7 @@ fn server_config_rsa() -> rustls::ServerConfig {
 }
 
 /// 服务端配置（Ed25519 链）。
-fn server_config_ed25519() -> rustls::ServerConfig {
+fn server_config_ed25519() -> ServerConfig {
     server_config_from(
         vec![pem("ed25519_leaf.pem"), pem("ed25519_int.pem")],
         ed25519_leaf_key(),
@@ -84,7 +83,7 @@ fn server_config_ed25519() -> rustls::ServerConfig {
 }
 
 /// 服务端配置（P-384 链）。
-fn server_config_p384() -> rustls::ServerConfig {
+fn server_config_p384() -> ServerConfig {
     server_config_from(
         vec![pem("p384_leaf.pem"), pem("p384_int.pem")],
         p384_leaf_key(),
@@ -94,172 +93,67 @@ fn server_config_p384() -> rustls::ServerConfig {
 fn server_config_from(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
-) -> rustls::ServerConfig {
-    rustls::ServerConfig::builder_with_provider(Arc::new(provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
+) -> ServerConfig {
+    let identity = Arc::new(Identity::from_cert_chain(chain).expect("non-empty chain"));
+    ServerConfig::builder(Arc::new(provider()))
         .with_no_client_auth()
-        .with_single_cert(chain, key)
+        .with_single_cert(identity, key)
         .expect("server config")
 }
 
 /// 客户端配置：webpki 验证器 + 指定信任根（ferritls provider 的验证算法）。
-fn client_config(root: &str) -> rustls::ClientConfig {
+fn client_config(root: &str) -> ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(pem(root)).expect("add root");
-    rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
+    ClientConfig::builder(Arc::new(provider()))
         .with_root_certificates(roots)
         .with_no_client_auth()
+        .expect("client config")
 }
 
 /// 驱动一次完整握手并交换 ping/pong；任何失败即 panic。
-fn assert_handshake_ok(client_cfg: rustls::ClientConfig) {
+fn assert_handshake_ok(client_cfg: ClientConfig) {
     assert_handshake_ok_with(client_cfg, server_config())
 }
 
-fn assert_handshake_ok_with(client_cfg: rustls::ClientConfig, server_cfg: rustls::ServerConfig) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let server_io = std::net::TcpStream::connect(addr).expect("connect");
-    let client_io = listener
-        .incoming()
-        .next()
-        .expect("incoming")
-        .expect("accept");
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || -> std::io::Result<()> {
-        let r = (|| -> std::io::Result<()> {
-            let mut conn = ServerConnection::new(Arc::new(server_cfg))
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            let mut server_io = server_io;
-            while conn.is_handshaking() {
-                conn.complete_io(&mut server_io)?;
-            }
-            let mut buf = [0u8; 4];
-            let mut got = 0;
-            loop {
-                match conn.reader().read(&mut buf[got..]) {
-                    Ok(0) => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "eof",
-                        ));
-                    }
-                    Ok(n) => {
-                        got += n;
-                        if got == 4 {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        conn.complete_io(&mut server_io)?;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            assert_eq!(&buf, b"ping");
-            conn.writer().write_all(b"pong")?;
-            while conn.wants_write() {
-                conn.complete_io(&mut server_io)?;
-            }
-            Ok(())
-        })();
-        let _ = tx.send(r);
-        Ok(())
-    });
-
-    let mut conn = ClientConnection::new(
-        Arc::new(client_cfg),
-        ServerName::try_from("localhost".to_string()).unwrap(),
-    )
-    .expect("client conn");
-    let mut client_io = client_io;
-    let server_err = || {
-        rx.try_recv()
-            .ok()
-            .and_then(|r: std::io::Result<()>| r.err())
-    };
-    while conn.is_handshaking() {
-        if let Err(e) = conn.complete_io(&mut client_io) {
-            let msg = match server_err() {
-                Some(se) => format!("client: {e}; server: {se}"),
-                None => format!("client: {e}"),
-            };
-            server.join().ok();
-            panic!("handshake failed: {msg}");
-        }
-    }
-    conn.writer().write_all(b"ping").expect("write");
+fn assert_handshake_ok_with(client_cfg: ClientConfig, server_cfg: ServerConfig) {
+    let (mut server, mut client) =
+        common::establish_pair(server_cfg, client_cfg).expect("handshake");
+    // 数据面同样可用（握手与记录层共用同一组密钥）。
+    client.write_all(b"ping").expect("client write");
     let mut buf = [0u8; 4];
-    loop {
-        match conn.reader().read(&mut buf) {
-            Ok(4) => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                conn.complete_io(&mut client_io)
-                    .unwrap_or_else(|e| panic!("drive: {e}; server: {:?}", server_err()));
-            }
-            Err(e) => panic!("read: {e}; server: {:?}", server_err()),
-        }
-    }
+    server.read_exact(&mut buf).expect("server read");
+    assert_eq!(&buf, b"ping");
+    server.write_all(b"pong").expect("server write");
+    client.read_exact(&mut buf).expect("client read");
     assert_eq!(&buf, b"pong");
-    server.join().expect("server thread").expect("server io");
 }
 
 /// 驱动握手直到客户端返回证书错误；返回该错误。
-fn assert_handshake_rejected(client_cfg: rustls::ClientConfig, what: &str) -> std::io::Error {
+fn assert_handshake_rejected(client_cfg: ClientConfig, what: &str) -> rustls::Error {
     assert_handshake_rejected_with(client_cfg, server_config(), what)
 }
 
 fn assert_handshake_rejected_with(
-    client_cfg: rustls::ClientConfig,
-    server_cfg: rustls::ServerConfig,
+    client_cfg: ClientConfig,
+    server_cfg: ServerConfig,
     what: &str,
-) -> std::io::Error {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let server_io = std::net::TcpStream::connect(addr).expect("connect");
-    let client_io = listener
-        .incoming()
-        .next()
-        .expect("incoming")
-        .expect("accept");
-
-    // 负例中服务端的结果无关紧要：只管驱动到出错/关闭。
+) -> rustls::Error {
+    let (server_io, client_io) = common::tcp_pair();
     let server = std::thread::spawn(move || {
-        if let Ok(mut conn) = ServerConnection::new(Arc::new(server_cfg)) {
-            let mut server_io = server_io;
-            for _ in 0..100 {
-                match conn.complete_io(&mut server_io) {
-                    Ok(_) if conn.is_handshaking() => continue,
-                    _ => break,
-                }
-            }
-        }
+        common::TlsStream::accept(server_io, Arc::new(server_cfg)).map(|_| ())
     });
 
-    let mut conn = ClientConnection::new(
+    let err = match common::TlsStream::connect(
+        client_io,
         Arc::new(client_cfg),
-        ServerName::try_from("localhost".to_string()).unwrap(),
-    )
-    .expect("client conn");
-    let mut client_io = client_io;
-    let mut err = None;
-    for _ in 0..100 {
-        match conn.complete_io(&mut client_io) {
-            Ok(_) if conn.is_handshaking() => continue,
-            Ok(_) => panic!("{what}: handshake unexpectedly completed"),
-            Err(e) => {
-                err = Some(e);
-                break;
-            }
-        }
-    }
+        ServerName::try_from("localhost".to_string()).expect("name"),
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("{what}: handshake unexpectedly completed"),
+    };
     server.join().ok();
-    err.unwrap_or_else(|| panic!("{what}: no rejection observed"))
+    err
 }
 
 #[test]
@@ -284,52 +178,17 @@ fn webpki_rejects_tampered_leaf() {
     leaf[n - 1] ^= 0x01;
     let leaf = CertificateDer::from(leaf);
 
-    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
+    let identity = Arc::new(Identity::from_cert_chain(vec![leaf, pem("int.pem")]).expect("chain"));
+    let server_cfg = ServerConfig::builder(Arc::new(provider()))
         .with_no_client_auth()
-        .with_single_cert(vec![leaf, pem("int.pem")], leaf_key())
+        .with_single_cert(identity, leaf_key())
         .expect("tampered cert still DER-parsable at config time");
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let server_io = std::net::TcpStream::connect(addr).expect("connect");
-    let client_io = listener
-        .incoming()
-        .next()
-        .expect("incoming")
-        .expect("accept");
-    let server = std::thread::spawn(move || {
-        if let Ok(mut conn) = ServerConnection::new(Arc::new(server_cfg)) {
-            let mut server_io = server_io;
-            for _ in 0..100 {
-                match conn.complete_io(&mut server_io) {
-                    Ok(_) if conn.is_handshaking() => continue,
-                    _ => break,
-                }
-            }
-        }
-    });
-
-    let mut conn = ClientConnection::new(
-        Arc::new(client_config("root.pem")),
-        ServerName::try_from("localhost".to_string()).unwrap(),
-    )
-    .expect("client conn");
-    let mut client_io = client_io;
-    let mut rejected = false;
-    for _ in 0..100 {
-        match conn.complete_io(&mut client_io) {
-            Ok(_) if conn.is_handshaking() => continue,
-            Ok(_) => panic!("tampered leaf accepted"),
-            Err(_) => {
-                rejected = true;
-                break;
-            }
-        }
-    }
-    server.join().ok();
-    assert!(rejected, "tampered leaf was not rejected");
+    let e = assert_handshake_rejected_with(client_config("root.pem"), server_cfg, "tampered leaf");
+    assert!(
+        format!("{e}").to_lowercase().contains("cert"),
+        "expected certificate error, got: {e}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -364,11 +223,11 @@ fn webpki_rsa_rejects_tampered_leaf() {
     leaf[n - 1] ^= 0x01;
     let leaf = CertificateDer::from(leaf);
 
-    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
+    let identity =
+        Arc::new(Identity::from_cert_chain(vec![leaf, pem("rsa_int.pem")]).expect("chain"));
+    let server_cfg = ServerConfig::builder(Arc::new(provider()))
         .with_no_client_auth()
-        .with_single_cert(vec![leaf, pem("rsa_int.pem")], rsa_leaf_key())
+        .with_single_cert(identity, rsa_leaf_key())
         .expect("tampered cert still DER-parsable at config time");
 
     let e = assert_handshake_rejected_with(
@@ -413,11 +272,11 @@ fn webpki_ed25519_rejects_tampered_leaf() {
     leaf[n - 1] ^= 0x01;
     let leaf = CertificateDer::from(leaf);
 
-    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
+    let identity =
+        Arc::new(Identity::from_cert_chain(vec![leaf, pem("ed25519_int.pem")]).expect("chain"));
+    let server_cfg = ServerConfig::builder(Arc::new(provider()))
         .with_no_client_auth()
-        .with_single_cert(vec![leaf, pem("ed25519_int.pem")], ed25519_leaf_key())
+        .with_single_cert(identity, ed25519_leaf_key())
         .expect("tampered cert still DER-parsable at config time");
 
     let e = assert_handshake_rejected_with(
@@ -461,11 +320,11 @@ fn webpki_p384_rejects_tampered_leaf() {
     leaf[n - 1] ^= 0x01;
     let leaf = CertificateDer::from(leaf);
 
-    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
+    let identity =
+        Arc::new(Identity::from_cert_chain(vec![leaf, pem("p384_int.pem")]).expect("chain"));
+    let server_cfg = ServerConfig::builder(Arc::new(provider()))
         .with_no_client_auth()
-        .with_single_cert(vec![leaf, pem("p384_int.pem")], p384_leaf_key())
+        .with_single_cert(identity, p384_leaf_key())
         .expect("tampered cert still DER-parsable at config time");
 
     let e = assert_handshake_rejected_with(

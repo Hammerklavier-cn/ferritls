@@ -110,8 +110,8 @@ fn ni_fips_mode_matrix() {
 // ---------- ring ↔ ferritls(Ni) 双向交叉 ----------
 
 fn ferritls_ni_pinned(
-    suite: rustls::SupportedCipherSuite,
-    group: &'static dyn rustls::crypto::SupportedKxGroup,
+    suite: &'static rustls::Tls13CipherSuite,
+    group: &'static dyn rustls::crypto::kx::SupportedKxGroup,
 ) -> CryptoProvider {
     // install 已由 setup() 完成；此处 provider 构造经 core 公开 API
     // 取到 Ni 执行核心。
@@ -127,7 +127,7 @@ fn ni_ring_client_ferritls_server_aes128gcm() {
     cross_handshake(
         ring_pinned(s),
         ferritls_ni_pinned(s, ferritls_rustls::kx::X25519_GROUP),
-        s.suite(),
+        s.common.suite,
     );
 }
 
@@ -140,7 +140,7 @@ fn ni_ring_client_ferritls_server_aes256gcm() {
     cross_handshake(
         ring_pinned(s),
         ferritls_ni_pinned(s, ferritls_rustls::kx::X25519_GROUP),
-        s.suite(),
+        s.common.suite,
     );
 }
 
@@ -153,7 +153,7 @@ fn ni_ferritls_client_ring_server_aes128gcm() {
     cross_handshake(
         ferritls_ni_pinned(s, ferritls_rustls::kx::X25519_GROUP),
         ring_pinned(s),
-        s.suite(),
+        s.common.suite,
     );
 }
 
@@ -166,6 +166,6 @@ fn ni_ferritls_client_ring_server_aes256gcm() {
     cross_handshake(
         ferritls_ni_pinned(s, ferritls_rustls::kx::X25519_GROUP),
         ring_pinned(s),
-        s.suite(),
+        s.common.suite,
     );
 }
