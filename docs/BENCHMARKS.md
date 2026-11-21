@@ -18,7 +18,8 @@ dev-dependency 挂在 `ferritls-core` / `ferritls-interop` /
 | `sign` | ferritls-core | ECDSA P-256/384（RFC 6979）、Ed25519、RSA-2048（PKCS#1 v1.5 与 PSS）sign/verify | — |
 | `drbg` | ferritls-core | CTR-DRBG 生成 32 B——**含每次 generate 的 128 位 OS 熵重播种**（AGENTS.md §5.3 策略），即真实部署成本 | — |
 | `kem` | ferritls-core | ML-KEM-512/768/1024 三参数集的 keygen / encaps / decaps（确定性入口） | — |
-| `handshake` | ferritls-interop | TLS 1.3 内存全握手（进程内管道驱动）：ferritls × X25519 / P-256 + **ring 同套件基线**，AES-128-GCM。**软件路径**（不安装后端） | Elements |
+| `handshake` | ferritls-interop | TLS 1.3 内存全握手（sans-I/O 方向缓冲驱动）：ferritls × X25519 / P-256 / X25519MLKEM768 + **ring 同套件基线**，AES-128-GCM。**软件路径**（不安装后端） | Elements |
+| `records` | ferritls-interop | 记录层微基准：真实握手导出 traffic secret 后直接驱动 `RecordEncrypter`/`RecordDecrypter`（GCM-128 / ChaCha20-Poly1305 / CCM M=16 / CCM_8 M=8，1350 B 与 16 KiB）；CCM 无 `ConnectionTrafficSecrets` 变体，用固定测试密钥 | Bytes |
 | `aead_ni` | ferritls-backend-x86_64 | 软/Ni 逐记录对照：AES-128/256-GCM seal/open（Ni 侧经 token 直构，两路径同进程独立测） | Bytes |
 | `hash_ni` | ferritls-backend-x86_64 | SHA-256 软/Ni 对照（同 core `hash` 案例，分安装前后） | Bytes |
 | `handshake_ni` | ferritls-interop | 与 `handshake` 同法，**启动时安装 AES-NI 后端**（仅 x86_64；分属二进制，互不污染） | Elements |
@@ -193,27 +194,45 @@ comb——注意 `scalar_mult` 的标量是秘密，窗口表须按 AGENTS §5.1
 §5.1；SHA-512 的 VSHA512* 属 x86_64 后端排期素材）。实验代码在本地
 stash，复述本节即可再推导。
 
-### 5.8 rustls 0.23 / 0.24 双线握手基线（2026-11-18，P0）
+### 5.8 rustls 0.23 / 0.24 双线握手基线（P0 记录，P3 补齐 0.24）
 
-0.24 预适配（`feat/rustls-0.24`）的对照基线：0.9/rustls 0.23 线在
-基线提交 `45c894e` 上执行
+0.9/rustls 0.23 线在基线提交 `45c894e` 上保存：
 
 ```bash
 cargo bench -p ferritls-interop --bench handshake -- --save-baseline rustls-023
 ```
 
-软件路径、同机同会话的 criterion 均值：
+0.10/rustls 0.24 线（P3，2026-11-21）用同名 bench ID、同机同工具链保存：
 
-| 用例 | 0.9 / rustls 0.23 |
-|---|---|
-| ferritls-x25519 | 973.22 µs |
-| ferritls-x25519-mlkem768 | 1.1647 ms |
-| ferritls-p256 | 2.5783 ms |
-| ring-baseline-x25519 | 115.52 µs |
+```bash
+cargo bench -p ferritls-interop --bench handshake -- --save-baseline rustls-024
+cargo bench -p ferritls-interop --bench records -- --save-baseline rustls-024-records
+```
 
-0.10 / rustls 0.24 完成后用同名 bench ID、同机同参数保存
-`rustls-024`，并在本节补前后对比；record 层微基准单独列出。
-计划与状态见 `docs/RUSTLS-024.md`。
+软件路径、同机 criterion 均值（0.24 握手驱动改为 sans-I/O 方向缓冲，
+不含 0.23 `complete_io` 的管道/系统调用开销）：
+
+| 用例 | 0.9 / rustls 0.23 | 0.10 / rustls 0.24 | 变化 |
+|---|---|---|---|
+| ferritls-x25519 | 973.22 µs | 954.66 µs | −1.9% |
+| ferritls-x25519-mlkem768 | 1.1647 ms | 1.1430 ms | −1.9% |
+| ferritls-p256 | 2.5783 ms | 2.5478 ms | −1.2% |
+| ring-baseline-x25519 | 115.52 µs | 112.80 µs | −2.4% |
+
+0.24 AES-NI 腿（`handshake_ni --quick`）：x25519 844.91 µs、p256
+2.5193 ms（quick 档仅作冒烟，回归判定用默认档）。
+
+记录层微基准（`records`，默认档，2026-11-21）：
+
+| 套件 | 操作 | 1350 B | 16 KiB |
+|---|---|---|---|
+| AES-128-GCM | seal / open | 21.25 / 21.15 µs | 233.94 / 233.88 µs |
+| ChaCha20-Poly1305 | seal / open | 1.66 / 1.66 µs | 16.92 / 16.89 µs |
+| AES-128-CCM (M=16) | seal / open | 85.41 / 85.71 µs | 1.0436 / 1.0389 ms |
+| AES-128-CCM_8 (M=8) | seal / open | 85.72 / 85.67 µs | 1.0451 / 1.0397 ms |
+
+`tools/bench_matrix.py --quick` 三配置 × OpenSSL 复跑通过（腿 A 标量、
+腿 B simd + simd+Ni；跨实现交叉自检 all green，OpenSSL 3.5.9）。
 
 ## 6. Windows（msys2/windows-gnu）本地注意
 

@@ -1,7 +1,7 @@
 # rustls 0.24 双线适配计划（0.10 线）
 
-状态：**P0 完成（2026-11-18）；P1 完成（2026-11-18）；
-P2 完成（2026-11-18）**；P3 起在 `feat/rustls-0.24` 分支继续。
+状态：**P0–P3 完成（2026-11-18 / P3 2026-11-21）**；
+P4 起在 `feat/rustls-0.24` 分支继续。
 
 本文档记录 ferritls 对 rustls 0.24 的预适配方案、上游 API 差异、
 测试/CI/基准矩阵与各阶段状态。0.24 在撰写时仍是预发布版本
@@ -262,13 +262,37 @@ P2 验证结果（本机）：
 mtls 3 + negotiation 7 + quic 4 + records 3 + session 5 + webpki 12
 = **69**。`cargo bench` 目标（P3）尚未迁移。
 
-### P3：基准
+### P3：基准（完成 2026-11-21）
 
-- 端口 `handshake`、`handshake_ni`、`openssl_matrix`。
-- 新增 record 层微基准：握手后经 `dangerous_extract_secrets`
-  取得 `AeadKey`/`Iv`，直接测 `RecordEncrypter/Decrypter`。
-- 同机同工具链保存 `rustls-023` / `rustls-024` 两套 baseline。
-- `tools/bench_matrix.py` 三配置 × OpenSSL 复跑。
+- [x] `handshake` / `handshake_ni` 端口：bench 支持层改为
+      sans-I/O 方向缓冲驱动（`SliceInput` 交替推进两端，无线程/系统
+      调用）；`handshake_ni` 仍独立二进制安装 AES-NI/SHA-NI。
+- [x] 新增 `records` 记录层微基准：真实握手后
+      `dangerous_extract_secrets()` 取 client tx / server rx 的
+      `AeadKey`/`Iv`，直接驱动 `RecordEncrypter`/`RecordDecrypter`；
+      GCM-128 / ChaCha20-Poly1305 / CCM M=16 / CCM_8，1350 B 与
+      16 KiB。CCM 无 traffic-secret 变体，用固定测试密钥。
+- [x] `openssl_matrix` 复核：`tools/bench_matrix.py --quick` 两腿
+      三配置 × OpenSSL 3.5.9，跨实现交叉自检 all green。
+- [x] 同机同工具链保存 `rustls-024` / `rustls-024-records` 基线
+      （0.9 的 `rustls-023` 基线来自 P0）。
+
+握手均值（软件路径，同机）：
+
+| 用例 | 0.23 | 0.24 | 变化 |
+|---|---|---|---|
+| ferritls-x25519 | 973.22 µs | 954.66 µs | −1.9% |
+| ferritls-x25519-mlkem768 | 1.1647 ms | 1.1430 ms | −1.9% |
+| ferritls-p256 | 2.5783 ms | 2.5478 ms | −1.2% |
+| ring-baseline-x25519 | 115.52 µs | 112.80 µs | −2.4% |
+
+记录层（默认档）：GCM-128 21.25/21.15 µs @1350 B、233.94/233.88 µs
+@16 KiB；ChaCha 1.66 µs / 16.9 µs；CCM 85.4–85.7 µs / 1.044 ms；
+CCM_8 同 CCM。完整表格与复跑命令见 `docs/BENCHMARKS.md` §5.8。
+
+**方法学差异**：0.24 握手驱动是 sans-I/O 方向缓冲（无 0.23
+`complete_io` 的 PipeEnd/Mutex 与系统调用）；两线数值差异应视为
+「协议栈 + 驱动」合计，不单独归因于 provider。
 
 ### P4：CI、文档、发布
 

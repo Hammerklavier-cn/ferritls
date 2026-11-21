@@ -484,14 +484,15 @@ M0–M7 与 M8.1–M8.5 全部完成（含 P1/P2 性能轮、参数化收口轮�
 加固轮、测试加固轮）。**0.9 线** workspace 版本 0.9.1（尚未发布——
 下个 tag 即 v0.9.1，crates.io 已发至 v0.6.0）；**0.10 线**在
 `feat/rustls-0.24` 分支开发，workspace 版本 0.10.0-alpha.0，
-对应 rustls 0.24.0-dev.3（P0–P2 完成：分支/版本/依赖/基线；适配层
+对应 rustls 0.24.0-dev.3（P0–P3 完成：分支/版本/依赖/基线；适配层
 provider / kx / sign+SPKI / verify / random / record / QUIC /
 ticketer 已移植；interop 全量迁到 sans-I/O 连接 API 并通过 69 个
-用例，含 Ni 腿）。
+用例，含 Ni 腿；握手/记录层基准与 openssl 矩阵已复跑并保存
+`rustls-024` 基线）。
 CI 已从 GitHub Actions 迁移到 Codeberg/Forgejo Actions
 （`.forgejo/workflows/ci.yml`），只保留 Linux x86_64 腿；
 Windows/macOS 退出 CI 门禁。逐项记录与数字见 `docs/ROADMAP.md`；
-rustls 0.24 计划见 `docs/RUSTLS-024.md`；下一步 = 0.10 线 P3–P4、
+rustls 0.24 计划见 `docs/RUSTLS-024.md`；下一步 = 0.10 线 P4、
 M8 余项按需排期（TLS 1.2 / aarch64 后端；候选 X448 / P-521 / Ed448，
 出口条件草案见 ROADMAP「M8 发布后方向」，动手前先细化）与 FIPS
 阶段 B 准备（docs/FIPS.md §3）。
