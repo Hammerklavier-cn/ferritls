@@ -451,6 +451,14 @@ jobs:
         run: |
           set -euo pipefail
           TOKEN="${RELEASE_TOKEN:-$FORGEJO_TOKEN}"
+          # 预发布 tag（如 v0.10.0-alpha.0）必须标记为 prerelease，
+          # 否则 Codeberg Release 会被当成正式版本展示。
+          VERSION="${TAG#v}"
+          case "$VERSION" in
+            *-*) PRERELEASE=true ;;
+            *)   PRERELEASE=false ;;
+          esac
+          echo "Version: ${VERSION} / prerelease: ${PRERELEASE}"
           PREV=$(git describe --tags --abbrev=0 --match 'v*' "${TAG}^" 2>/dev/null || true)
           if [ -n "$PREV" ]; then
             RANGE="${PREV}..${TAG}"
@@ -473,7 +481,8 @@ jobs:
             "${API}/tags/${TAG}" 2>/dev/null | jq -r '.id // empty' 2>/dev/null || true)
 
           jq -n --arg tag "${TAG}" --arg body "$(cat release-notes.md)" \
-            '{tag_name:$tag, name:$tag, body:$body, draft:false, prerelease:false}' \
+            --argjson prerelease "${PRERELEASE}" \
+            '{tag_name:$tag, name:$tag, body:$body, draft:false, prerelease:$prerelease}' \
             > release.json
 
           if [ -n "${RELEASE_ID}" ]; then
