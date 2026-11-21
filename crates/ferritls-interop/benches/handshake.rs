@@ -15,8 +15,8 @@ mod support;
 use std::sync::Arc;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use rustls::NamedGroup;
 use rustls::crypto::CryptoProvider;
+use rustls::crypto::kx::NamedGroup;
 use rustls::pki_types::ServerName;
 use support::{client_config, full_handshake, pinned_provider, server_config};
 
@@ -47,7 +47,7 @@ fn bench_handshake(c: &mut Criterion) {
         ),
         (
             "ring-baseline-x25519",
-            rustls::crypto::ring::default_provider,
+            || rustls_ring::DEFAULT_PROVIDER.clone(),
             NamedGroup::X25519,
         ),
     ];

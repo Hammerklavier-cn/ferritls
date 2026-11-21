@@ -16,8 +16,8 @@ mod bench {
     use std::sync::Arc;
 
     use criterion::{Criterion, Throughput, criterion_group};
-    use rustls::NamedGroup;
     use rustls::crypto::CryptoProvider;
+    use rustls::crypto::kx::NamedGroup;
     use rustls::pki_types::ServerName;
 
     use super::support::{client_config, full_handshake, pinned_provider, server_config};

@@ -43,6 +43,12 @@ ctor.workspace = true
 openssl = "0.10"
 
 # 全握手基准（含 ring 基线对照；软件路径，不安装后端）。
+# 记录层微基准：握手导出 traffic secret 后直接驱动
+# RecordEncrypter/RecordDecrypter（GCM/ChaCha/CCM/CCM_8）。
+[[bench]]
+name = "records"
+harness = false
+
 [[bench]]
 name = "handshake"
 harness = false
