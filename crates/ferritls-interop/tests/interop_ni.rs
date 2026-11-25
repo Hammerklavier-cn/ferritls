@@ -95,6 +95,32 @@ fn ni_ping_pong_aes256gcm_x25519() {
     );
 }
 
+/// TLS 1.2 GCM 也走 Ni 的 AES-GCM 执行核心；CCM/ChaCha 不经该路径，
+/// 仍由软件矩阵与 OpenSSL 仲裁覆盖。
+#[cfg(feature = "tls12")]
+#[test]
+fn ni_ping_pong_tls12_aes128gcm_x25519() {
+    if !setup() {
+        return;
+    }
+    assert_handshake(
+        ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
+        ferritls_rustls::kx::X25519_GROUP,
+    );
+}
+
+#[cfg(feature = "tls12")]
+#[test]
+fn ni_ping_pong_tls12_aes256gcm_x25519() {
+    if !setup() {
+        return;
+    }
+    assert_handshake(
+        ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_256_gcm_sha384(),
+        ferritls_rustls::kx::X25519_GROUP,
+    );
+}
+
 #[test]
 fn ni_fips_mode_matrix() {
     if !setup() {

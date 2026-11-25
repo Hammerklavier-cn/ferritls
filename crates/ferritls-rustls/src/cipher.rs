@@ -135,7 +135,7 @@ pub(crate) static SHA384_HASH: &dyn Hash = &Sha384Hash;
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct HmacSha256Impl;
+pub(crate) struct HmacSha256Impl;
 
 #[derive(Debug)]
 struct HmacSha256Key(Vec<u8>);
@@ -167,7 +167,7 @@ impl Hmac for HmacSha256Impl {
 }
 
 #[derive(Debug)]
-struct HmacSha384Impl;
+pub(crate) struct HmacSha384Impl;
 
 #[derive(Debug)]
 struct HmacSha384Key(Vec<u8>);
@@ -198,8 +198,8 @@ impl Hmac for HmacSha384Impl {
     }
 }
 
-static HMAC_SHA256_IMPL: HmacSha256Impl = HmacSha256Impl;
-static HMAC_SHA384_IMPL: HmacSha384Impl = HmacSha384Impl;
+pub(crate) static HMAC_SHA256_IMPL: HmacSha256Impl = HmacSha256Impl;
+pub(crate) static HMAC_SHA384_IMPL: HmacSha384Impl = HmacSha384Impl;
 static HKDF_USING_HMAC_SHA256: HkdfUsingHmac<'static> = HkdfUsingHmac(&HMAC_SHA256_IMPL);
 static HKDF_USING_HMAC_SHA384: HkdfUsingHmac<'static> = HkdfUsingHmac(&HMAC_SHA384_IMPL);
 
@@ -213,36 +213,49 @@ pub(crate) static HKDF_SHA384_PROVIDER: &dyn rustls::crypto::tls13::Hkdf = &HKDF
 const TAG_LEN: usize = 16;
 
 /// 从 `AeadKey` 提取定长密钥字节。
+///
+/// 生产路径中 rustls 经 `AeadKey::with_length(enc_key_len)` 构造
+/// `used` 恰为套件密钥长度的键；测试代码只能用公开的
+/// `From<[u8; 32]>`，故按前 `N` 字节截取（与 `with_length` 语义
+/// 一致）。短于 `N` 仍是 provider 内部不变式破坏，显式 panic。
 pub(crate) fn key_bytes<const N: usize>(key: &AeadKey) -> [u8; N] {
+    let key = key.as_ref();
+    assert!(key.len() >= N, "AeadKey shorter than the suite key length");
     let mut out = [0u8; N];
-    out.copy_from_slice(key.as_ref());
+    out.copy_from_slice(&key[..N]);
     out
 }
 
 /// GCM 实例（按密钥长度选择 AES-128/256）。
-enum GcmInstance {
+pub(crate) enum GcmInstance {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),
 }
 
 impl GcmInstance {
-    fn seal(&self, nonce: &Nonce, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    pub(crate) fn seal_in_place(&self, nonce: &Nonce, aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
         match self {
-            GcmInstance::Aes128(g) => g.seal(&nonce.0, aad, plaintext),
-            GcmInstance::Aes256(g) => g.seal(&nonce.0, aad, plaintext),
+            GcmInstance::Aes128(g) => g.seal_in_place(&nonce.0, aad, buf),
+            GcmInstance::Aes256(g) => g.seal_in_place(&nonce.0, aad, buf),
         }
     }
 
-    fn open(&self, nonce: &Nonce, aad: &[u8], ct_tag: &[u8]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn open_in_place(
+        &self,
+        nonce: &Nonce,
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), Error> {
         match self {
-            GcmInstance::Aes128(g) => g.open(&nonce.0, aad, ct_tag),
-            GcmInstance::Aes256(g) => g.open(&nonce.0, aad, ct_tag),
+            GcmInstance::Aes128(g) => g.open_in_place(&nonce.0, aad, buf, tag),
+            GcmInstance::Aes256(g) => g.open_in_place(&nonce.0, aad, buf, tag),
         }
         .map_err(|_| Error::DecryptError)
     }
 }
 
-fn gcm_of<const N: usize>(key: &AeadKey) -> GcmInstance {
+pub(crate) fn gcm_of<const N: usize>(key: &AeadKey) -> GcmInstance {
     // 套件宏只以 16/32 实例化；编译期拦截未来错误的新增档位——
     // 此前的 else 分支会把任意 N≠32 静默按 AES-128 处理。
     const {
@@ -270,18 +283,6 @@ struct GcmDecrypter<const N: usize> {
     _n: std::marker::PhantomData<[u8; N]>,
 }
 
-impl<const N: usize> GcmEncrypter<N> {
-    fn seal(&self, nonce: &Nonce, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-        self.gcm.seal(nonce, aad, plaintext)
-    }
-}
-
-impl<const N: usize> GcmDecrypter<N> {
-    fn open(&self, nonce: &Nonce, aad: &[u8], ct_tag: &[u8]) -> Result<Vec<u8>, Error> {
-        self.gcm.open(nonce, aad, ct_tag)
-    }
-}
-
 impl<const N: usize> MessageEncrypter for GcmEncrypter<N> {
     fn encrypt(
         &mut self,
@@ -292,12 +293,13 @@ impl<const N: usize> MessageEncrypter for GcmEncrypter<N> {
         let nonce = Nonce::new(&self.iv, seq);
         let aad = make_tls13_aad(total_len);
 
-        let mut plain = msg.payload.to_vec();
-        plain.push(msg.typ.to_array()[0]);
-        let sealed = self.seal(&nonce, &aad, &plain);
-
+        // 内层明文 = payload || content type（1 B）：一次拷入记录
+        // 缓冲后就地密封，标签追加在末尾（零中间 Vec）。
         let mut payload = PrefixedPayload::with_capacity(total_len);
-        payload.extend_from_slice(&sealed);
+        payload.extend_from_chunks(&msg.payload);
+        payload.extend_from_slice(&msg.typ.to_array());
+        let tag = self.gcm.seal_in_place(&nonce, &aad, payload.as_mut());
+        payload.extend_from_slice(&tag);
         Ok(rustls::crypto::cipher::OutboundOpaqueMessage::new(
             ContentType::ApplicationData,
             // RFC 8446 §5.1：TLS 1.3 应用数据记录沿用 legacy 版本 0x0303
@@ -323,11 +325,9 @@ impl<const N: usize> MessageDecrypter for GcmDecrypter<N> {
         }
         let nonce = Nonce::new(&self.iv, seq);
         let aad = make_tls13_aad(payload.len());
-        let plain = self
-            .open(&nonce, &aad, payload)
-            .map_err(|_| Error::DecryptError)?;
-        let plain_len = plain.len();
-        payload[..plain_len].copy_from_slice(&plain);
+        let plain_len = payload.len() - TAG_LEN;
+        let (ct, tag) = payload.split_at_mut(plain_len);
+        self.gcm.open_in_place(&nonce, &aad, ct, tag)?;
         payload.truncate(plain_len);
         msg.into_tls13_unpadded_message()
     }
@@ -401,12 +401,11 @@ impl MessageEncrypter for ChachaEncrypter {
         let nonce = Nonce::new(&self.iv, seq);
         let aad = make_tls13_aad(total_len);
 
-        let mut plain = msg.payload.to_vec();
-        plain.push(msg.typ.to_array()[0]);
-        let sealed = self.aead.seal(&nonce.0, &aad, &plain);
-
         let mut payload = PrefixedPayload::with_capacity(total_len);
-        payload.extend_from_slice(&sealed);
+        payload.extend_from_chunks(&msg.payload);
+        payload.extend_from_slice(&msg.typ.to_array());
+        let tag = self.aead.seal_in_place(&nonce.0, &aad, payload.as_mut());
+        payload.extend_from_slice(&tag);
         Ok(rustls::crypto::cipher::OutboundOpaqueMessage::new(
             ContentType::ApplicationData,
             ProtocolVersion::TLSv1_2,
@@ -431,12 +430,11 @@ impl MessageDecrypter for ChachaDecrypter {
         }
         let nonce = Nonce::new(&self.iv, seq);
         let aad = make_tls13_aad(payload.len());
-        let plain = self
-            .aead
-            .open(&nonce.0, &aad, payload)
+        let plain_len = payload.len() - TAG_LEN;
+        let (ct, tag) = payload.split_at_mut(plain_len);
+        self.aead
+            .open_in_place(&nonce.0, &aad, ct, tag)
             .map_err(|_| Error::DecryptError)?;
-        let plain_len = plain.len();
-        payload[..plain_len].copy_from_slice(&plain);
         payload.truncate(plain_len);
         msg.into_tls13_unpadded_message()
     }
@@ -509,15 +507,14 @@ impl<const M: usize> MessageEncrypter for CcmEncrypter<M> {
         let nonce = Nonce::new(&self.iv, seq);
         let aad = make_tls13_aad(total_len);
 
-        let mut plain = msg.payload.to_vec();
-        plain.push(msg.typ.to_array()[0]);
-        let sealed = self
-            .ccm
-            .seal(&nonce.0, &aad, &plain)
-            .map_err(|_| Error::EncryptError)?;
-
         let mut payload = PrefixedPayload::with_capacity(total_len);
-        payload.extend_from_slice(&sealed);
+        payload.extend_from_chunks(&msg.payload);
+        payload.extend_from_slice(&msg.typ.to_array());
+        let mut tag = [0u8; M];
+        self.ccm
+            .seal_in_place(&nonce.0, &aad, payload.as_mut(), &mut tag)
+            .map_err(|_| Error::EncryptError)?;
+        payload.extend_from_slice(&tag);
         Ok(rustls::crypto::cipher::OutboundOpaqueMessage::new(
             ContentType::ApplicationData,
             ProtocolVersion::TLSv1_2,
@@ -542,12 +539,11 @@ impl<const M: usize> MessageDecrypter for CcmDecrypter<M> {
         }
         let nonce = Nonce::new(&self.iv, seq);
         let aad = make_tls13_aad(payload.len());
-        let plain = self
-            .ccm
-            .open(&nonce.0, &aad, payload)
+        let plain_len = payload.len() - M;
+        let (ct, tag) = payload.split_at_mut(plain_len);
+        self.ccm
+            .open_in_place(&nonce.0, &aad, ct, tag)
             .map_err(|_| Error::DecryptError)?;
-        let plain_len = plain.len();
-        payload[..plain_len].copy_from_slice(&plain);
         payload.truncate(plain_len);
         msg.into_tls13_unpadded_message()
     }

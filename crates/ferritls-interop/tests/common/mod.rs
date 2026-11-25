@@ -136,6 +136,40 @@ pub fn server_config(provider: CryptoProvider) -> Result<ServerConfig, Box<dyn s
         .map_err(|e| format!("server config: {e}").into())
 }
 
+/// 用 `tests/certs/` 下任意 leaf 证书与 PKCS#8 DER 私钥构造服务端配置
+/// （TLS 1.2 矩阵的 ECDSA/RSA/P-384/Ed25519 变体）。
+pub fn server_config_with_cert(
+    provider: CryptoProvider,
+    cert_name: &str,
+    key_name: &str,
+) -> Result<ServerConfig, Box<dyn std::error::Error>> {
+    let certs = vec![cert_from_certs_dir(cert_name)];
+    let key = key_from_certs_dir(key_name);
+    ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("server config: {e}").into())
+}
+
+/// 同 [`server_config_with_cert`]，但版本面钉到 TLS 1.2（webpki 与
+/// OpenSSL 互操作腿用）。
+pub fn server_config_tls12_with_cert(
+    provider: CryptoProvider,
+    cert_name: &str,
+    key_name: &str,
+) -> Result<ServerConfig, Box<dyn std::error::Error>> {
+    let certs = vec![cert_from_certs_dir(cert_name)];
+    let key = key_from_certs_dir(key_name);
+    ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .expect("provider must offer TLS 1.2")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("server config: {e}").into())
+}
+
 /// 带客户端认证的服务端配置：客户端证书由调用方提供的验证器校验
 /// （`WebPkiClientVerifier::builder_with_provider(roots, provider)`，
 /// 验证算法面取自 ferritls provider）。
@@ -191,16 +225,25 @@ pub fn client_config(provider: CryptoProvider) -> ClientConfig {
         .with_no_client_auth()
 }
 
-/// 版本面收窄到 TLS 1.2 的客户端配置：provider 必须自带 TLS 1.2 套件
-/// （ferritls 只有 TLS 1.3，此类客户端用 ring 装配）。用于钉扎
-/// ferritls 服务端「无任何 TLS 1.2 套件 → 协商层拒绝」的协议版本面。
+/// 版本面收窄到 TLS 1.2 的客户端配置：provider 必须自带 TLS 1.2 套件。
+/// ferritls 默认 provider（`tls12` feature）与 ring 均可用于该配置；
+/// 跨实现握手测试用 ring，钉扎 TLS 1.2 记录层/PRF 的互操作。
 pub fn client_config_tls12_only(provider: Arc<CryptoProvider>) -> ClientConfig {
-    ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS12])
-        .expect("provider 必须提供 TLS 1.2 套件")
+    try_client_config_tls12_only(provider).expect("provider 必须提供 TLS 1.2 套件")
+}
+
+/// [`client_config_tls12_only`] 的可失败版本：没有 TLS 1.2 可用组时
+/// 由 rustls 在配置构建阶段返回错误，供 PQ 门禁负例区分「配置拒绝」
+/// 与「握手失败」。
+pub fn try_client_config_tls12_only(
+    provider: Arc<CryptoProvider>,
+) -> Result<ClientConfig, rustls::Error> {
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS12])?;
+    Ok(builder
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAll))
-        .with_no_client_auth()
+        .with_no_client_auth())
 }
 
 /// 跑一次完整握手 + ping/pong；断言协商出的套件。
@@ -438,6 +481,28 @@ pub fn drive_handshake_pair(
         step_connection(server, server_io)?;
     }
     Ok(())
+}
+
+/// 驱动一次必须失败的握手，返回首个观察到的 rustls 错误；任一侧
+/// 完成握手则 panic。用于「无公共套件/组」这类协商层负例。
+pub fn expect_handshake_failure(
+    server_cfg: ServerConfig,
+    client_cfg: ClientConfig,
+) -> rustls::Error {
+    let (mut server_io, mut client_io) = raw_tcp_pair();
+    let mut client = rustls::Connection::from(
+        ClientConnection::new(
+            Arc::new(client_cfg),
+            ServerName::try_from("localhost".to_string()).expect("server name"),
+        )
+        .expect("client conn"),
+    );
+    let mut server =
+        rustls::Connection::from(ServerConnection::new(Arc::new(server_cfg)).expect("server conn"));
+    match drive_handshake_pair(&mut client, &mut client_io, &mut server, &mut server_io) {
+        Ok(()) => panic!("handshake unexpectedly completed"),
+        Err(e) => e,
+    }
 }
 
 /// 从 rustls reader 读满 `buf`（解密后的流没有消息边界；

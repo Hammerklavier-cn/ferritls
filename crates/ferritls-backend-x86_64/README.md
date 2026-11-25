@@ -1,6 +1,7 @@
 # ferritls-backend-x86_64
 
-x86_64 hardware execution core (AES-NI + CLMUL GHASH + SHA-NI) for
+x86_64 hardware execution core (AES-NI + CLMUL GHASH + AES-NI CCM +
+SHA-NI) for
 [`ferritls-core`](https://crates.io/crates/ferritls-core). It contains
 no cryptography policy of its own: it only supplies faster execution
 cores that [`ferritls-core::ops`](https://docs.rs/ferritls-core) swaps
@@ -32,7 +33,9 @@ ferritls_rustls::default_provider().install_default()?;
 ```
 
 After installation, newly created `ferritls_core::gcm::{Aes128Gcm,
-Aes256Gcm}` instances run on the AES-NI/CLMUL path and SHA-256
+Aes256Gcm}` instances run on the AES-NI/CLMUL path,
+`ferritls_core::ccm::{Aes128CcmAny, Aes256CcmAny}` (and their
+fixed-parameter wrappers) run on the AES-NI CCM path, and SHA-256
 compression runs on SHA-NI; instances created before installation are
 unaffected.
 
@@ -40,9 +43,10 @@ Install semantics:
 
 - Probes `aes` + `pclmulqdq`; if either is missing, returns
   `Error::Unsupported` — no silent fallback, nothing is installed.
-- Runs a known-answer self-test (McGrew–Viega TC5/TC16) on its own
-  execution core first; on failure returns `Error::SelfTestFailed`
-  and refuses to install.
+- Runs known-answer self-tests on its own execution cores first
+  (GCM: McGrew–Viega TC5/TC16; CCM: the core self-test fixed answers
+  for AES-128/256 M=16 plus RFC 3610 §8 Packet Vector #1 for M=8);
+  on failure returns `Error::SelfTestFailed` and refuses to install.
 - Under the approved-mode (`fips` feature) build of `ferritls-core`,
   installation is refused by core.
 - Process-wide, exactly once; a second install is refused by core.
@@ -56,7 +60,7 @@ Crate root is `#![deny(unsafe_code)]`. `unsafe` exists only in the
 single private leaf module plus one trampoline per kernel entry point;
 each kernel carries `#[target_feature(...)]` and calls its intrinsic
 directly in-context (the fearless_simd pattern, reimplemented here
-with zero dependencies). Everything else is safe code. AES/GCM
+with zero dependencies). Everything else is safe code. AES/GCM/CCM
 instructions are fixed-latency and data-independent; tag comparison
 stays in `ferritls-core`.
 

@@ -52,19 +52,25 @@ enum PacketAead {
 }
 
 impl PacketAead {
-    fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
         match self {
-            PacketAead::Aes128(a) => a.seal(nonce, aad, plaintext),
-            PacketAead::Aes256(a) => a.seal(nonce, aad, plaintext),
-            PacketAead::Chacha(a) => a.seal(nonce, aad, plaintext),
+            PacketAead::Aes128(a) => a.seal_in_place(nonce, aad, buf),
+            PacketAead::Aes256(a) => a.seal_in_place(nonce, aad, buf),
+            PacketAead::Chacha(a) => a.seal_in_place(nonce, aad, buf),
         }
     }
 
-    fn open(&self, nonce: &[u8; 12], aad: &[u8], ct_and_tag: &[u8]) -> Result<Vec<u8>, Error> {
+    fn open_in_place(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), Error> {
         match self {
-            PacketAead::Aes128(a) => a.open(nonce, aad, ct_and_tag),
-            PacketAead::Aes256(a) => a.open(nonce, aad, ct_and_tag),
-            PacketAead::Chacha(a) => a.open(nonce, aad, ct_and_tag),
+            PacketAead::Aes128(a) => a.open_in_place(nonce, aad, buf, tag),
+            PacketAead::Aes256(a) => a.open_in_place(nonce, aad, buf, tag),
+            PacketAead::Chacha(a) => a.open_in_place(nonce, aad, buf, tag),
         }
         .map_err(|_| Error::DecryptError)
     }
@@ -81,9 +87,8 @@ pub(crate) struct QuicPacketKey {
 impl QuicPacketKey {
     fn seal(&self, pn: u64, header: &[u8], payload: &mut [u8]) -> Result<quic::Tag, Error> {
         let nonce = Nonce::new(&Iv::from(self.iv), pn);
-        let sealed = self.aead.seal(&nonce.0, header, payload);
-        payload.copy_from_slice(&sealed[..payload.len()]);
-        Ok(quic::Tag::from(&sealed[payload.len()..]))
+        let tag = self.aead.seal_in_place(&nonce.0, header, payload);
+        Ok(quic::Tag::from(tag.as_slice()))
     }
 
     fn open_payload<'a>(
@@ -92,13 +97,13 @@ impl QuicPacketKey {
         header: &[u8],
         payload: &'a mut [u8],
     ) -> Result<&'a [u8], Error> {
+        if payload.len() < TAG_LEN {
+            return Err(Error::DecryptError);
+        }
         let nonce = Nonce::new(&Iv::from(self.iv), pn);
-        let plain = self
-            .aead
-            .open(&nonce.0, header, payload)
-            .map_err(|_| Error::DecryptError)?;
-        let plain_len = plain.len();
-        payload[..plain_len].copy_from_slice(&plain);
+        let plain_len = payload.len() - TAG_LEN;
+        let (ct, tag) = payload.split_at_mut(plain_len);
+        self.aead.open_in_place(&nonce.0, header, ct, tag)?;
         Ok(&payload[..plain_len])
     }
 }
@@ -130,9 +135,8 @@ impl quic::PacketKey for QuicPacketKey {
         payload: &mut [u8],
     ) -> Result<quic::Tag, Error> {
         let nonce = Nonce::for_path(path_id, &Iv::from(self.iv), packet_number);
-        let sealed = self.aead.seal(&nonce.0, header, payload);
-        payload.copy_from_slice(&sealed[..payload.len()]);
-        Ok(quic::Tag::from(&sealed[payload.len()..]))
+        let tag = self.aead.seal_in_place(&nonce.0, header, payload);
+        Ok(quic::Tag::from(tag.as_slice()))
     }
 
     fn decrypt_in_place_for_path<'a>(
@@ -142,13 +146,13 @@ impl quic::PacketKey for QuicPacketKey {
         header: &[u8],
         payload: &'a mut [u8],
     ) -> Result<&'a [u8], Error> {
+        if payload.len() < TAG_LEN {
+            return Err(Error::DecryptError);
+        }
         let nonce = Nonce::for_path(path_id, &Iv::from(self.iv), packet_number);
-        let plain = self
-            .aead
-            .open(&nonce.0, header, payload)
-            .map_err(|_| Error::DecryptError)?;
-        let plain_len = plain.len();
-        payload[..plain_len].copy_from_slice(&plain);
+        let plain_len = payload.len() - TAG_LEN;
+        let (ct, tag) = payload.split_at_mut(plain_len);
+        self.aead.open_in_place(&nonce.0, header, ct, tag)?;
         Ok(&payload[..plain_len])
     }
 

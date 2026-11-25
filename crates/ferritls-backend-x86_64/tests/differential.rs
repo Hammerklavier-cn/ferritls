@@ -149,3 +149,123 @@ fn differential_clone_box() {
     assert_eq!(a, b);
     assert_eq!(t1, t2);
 }
+// —— 追加到 ferritls-backend-x86_64/tests/differential.rs ——
+
+/// Ni 与软件在 AES-128-CCM 上逐字节一致：M ∈ {4..16 偶数} ×
+/// nonce 长度 7..=13 × 边界长度 × 双向交叉 open。
+#[test]
+fn differential_ccm128() {
+    use ferritls_core::ccm::Aes128CcmAny;
+
+    let Some(tok) = AesNi::detect() else {
+        eprintln!("AES-NI/CLMUL unavailable; skipping");
+        return;
+    };
+    let mut rng = Rng(0x853c_49e6_748f_ea9b_u64 ^ 0xC128);
+    const MS: [usize; 7] = [4, 6, 8, 10, 12, 14, 16];
+    for round in 0..1000u32 {
+        let mut key = [0u8; 16];
+        rng.fill(&mut key);
+        let m = MS[(round as usize) % MS.len()];
+        let nonce_len = 7 + (round as usize / MS.len()) % 7;
+        let mut nonce = vec![0u8; nonce_len];
+        rng.fill(&mut nonce);
+        let aad = rand_bytes(&mut rng, AAD_LENS[(round as usize + 2) % AAD_LENS.len()]);
+        let pt = rand_bytes(
+            &mut rng,
+            PT_LENS[(round as usize / (MS.len() * 7)) % PT_LENS.len()],
+        );
+
+        let soft = Aes128CcmAny::new(&key, m).unwrap();
+        let ni = tok.ccm128(&key, m);
+
+        let soft_sealed = soft.seal(&nonce, &aad, &pt).unwrap();
+        let mut ni_buf = pt.clone();
+        let mut ni_tag = vec![0u8; m];
+        ni.seal(&nonce, &aad, &mut ni_buf, &mut ni_tag);
+        assert_eq!(ni_buf, soft_sealed[..pt.len()], "ccm128 ct round {round}");
+        assert_eq!(ni_tag, soft_sealed[pt.len()..], "ccm128 tag round {round}");
+
+        // 交叉 open：Ni 密文由软件打开，反之亦然。
+        let mut ni_record = ni_buf.clone();
+        ni_record.extend_from_slice(&ni_tag);
+        assert_eq!(soft.open(&nonce, &aad, &ni_record).unwrap(), pt);
+        let mut via_ni = soft_sealed[..pt.len()].to_vec();
+        let mut computed = vec![0u8; m];
+        ni.open_compute_tag(&nonce, &aad, &mut via_ni, &mut computed);
+        assert_eq!(
+            computed,
+            soft_sealed[pt.len()..],
+            "ccm128 open tag round {round}"
+        );
+        assert_eq!(via_ni, pt);
+    }
+}
+
+/// Ni 与软件在 AES-256-CCM 上逐字节一致（同 [`differential_ccm128`]）。
+#[test]
+fn differential_ccm256() {
+    use ferritls_core::ccm::Aes256CcmAny;
+
+    let Some(tok) = AesNi::detect() else {
+        eprintln!("AES-NI/CLMUL unavailable; skipping");
+        return;
+    };
+    let mut rng = Rng(0x243F_6A88_85A3_08D3_u64 ^ 0xC256);
+    const MS: [usize; 7] = [4, 6, 8, 10, 12, 14, 16];
+    for round in 0..1000u32 {
+        let mut key = [0u8; 32];
+        rng.fill(&mut key);
+        let m = MS[(round as usize + 3) % MS.len()];
+        let nonce_len = 7 + (round as usize / MS.len() + 2) % 7;
+        let mut nonce = vec![0u8; nonce_len];
+        rng.fill(&mut nonce);
+        let aad = rand_bytes(&mut rng, AAD_LENS[(round as usize + 5) % AAD_LENS.len()]);
+        let pt = rand_bytes(
+            &mut rng,
+            PT_LENS[(round as usize / (MS.len() * 7) + 4) % PT_LENS.len()],
+        );
+
+        let soft = Aes256CcmAny::new(&key, m).unwrap();
+        let ni = tok.ccm256(&key, m);
+
+        let soft_sealed = soft.seal(&nonce, &aad, &pt).unwrap();
+        let mut ni_buf = pt.clone();
+        let mut ni_tag = vec![0u8; m];
+        ni.seal(&nonce, &aad, &mut ni_buf, &mut ni_tag);
+        assert_eq!(ni_buf, soft_sealed[..pt.len()], "ccm256 ct round {round}");
+        assert_eq!(ni_tag, soft_sealed[pt.len()..], "ccm256 tag round {round}");
+
+        let mut ni_record = ni_buf.clone();
+        ni_record.extend_from_slice(&ni_tag);
+        assert_eq!(soft.open(&nonce, &aad, &ni_record).unwrap(), pt);
+        let mut via_ni = soft_sealed[..pt.len()].to_vec();
+        let mut computed = vec![0u8; m];
+        ni.open_compute_tag(&nonce, &aad, &mut via_ni, &mut computed);
+        assert_eq!(
+            computed,
+            soft_sealed[pt.len()..],
+            "ccm256 open tag round {round}"
+        );
+        assert_eq!(via_ni, pt);
+    }
+}
+
+/// CCM Clone 的执行核心与原核心输出一致。
+#[test]
+fn differential_ccm_clone_box() {
+    let Some(tok) = AesNi::detect() else {
+        eprintln!("AES-NI/CLMUL unavailable; skipping");
+        return;
+    };
+    let ni = tok.ccm256(&[0x77; 32], 16);
+    let cloned = ni.clone_box();
+    let mut a = b"clone consistency check ...".to_vec();
+    let mut b = a.clone();
+    let mut ta = [0u8; 16];
+    let mut tb = [0u8; 16];
+    ni.seal(&[9u8; 12], b"aad", &mut a, &mut ta);
+    cloned.seal(&[9u8; 12], b"aad", &mut b, &mut tb);
+    assert_eq!(a, b);
+    assert_eq!(ta, tb);
+}

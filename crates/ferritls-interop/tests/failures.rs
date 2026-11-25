@@ -177,3 +177,78 @@ fn ccm8_garbage_ciphertext_fails() {
         &opaque_record(&garbage(200)),
     );
 }
+
+// ---------- TLS 1.2（EivDecrypter / ChaChaDecrypter） ----------
+//
+// TLS 1.2 的 GCM/CCM 短记录下界是 explicit nonce(8) + tag(16/8)，
+// ChaCha 是 tag(16)；与 TLS 1.3 的 CcmDecrypter 守卫参数不同。rustls
+// 对两代协议的解密失败都映射为 bad_record_mac；若实测有差异，按实际
+// 变体修正断言（不要放宽）。
+#[cfg(feature = "tls12")]
+mod tls12 {
+    use super::*;
+
+    #[test]
+    fn gcm128_short_record_below_tag_bound_fails() {
+        inject_and_expect_decrypt_error(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
+            &opaque_record(&[0xa5; 5]),
+        );
+    }
+
+    #[test]
+    fn gcm128_garbage_ciphertext_fails() {
+        inject_and_expect_decrypt_error(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
+            &opaque_record(&garbage(200)),
+        );
+    }
+
+    #[test]
+    fn ccm128_m16_short_record_below_tag_bound_fails() {
+        inject_and_expect_decrypt_error(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_ccm(),
+            &opaque_record(&[0xa5; 5]),
+        );
+    }
+
+    #[test]
+    fn ccm128_m16_garbage_ciphertext_fails() {
+        inject_and_expect_decrypt_error(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_ccm(),
+            &opaque_record(&garbage(200)),
+        );
+    }
+
+    #[test]
+    fn ccm128_m8_short_record_below_tag_bound_fails() {
+        inject_and_expect_decrypt_error(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_ccm_8(),
+            &opaque_record(&[0xa5; 5]),
+        );
+    }
+
+    #[test]
+    fn ccm128_m8_garbage_ciphertext_fails() {
+        inject_and_expect_decrypt_error(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_ccm_8(),
+            &opaque_record(&garbage(200)),
+        );
+    }
+
+    #[test]
+    fn chacha_short_record_below_tag_bound_fails() {
+        inject_and_expect_decrypt_error(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_chacha20_poly1305_sha256(),
+            &opaque_record(&[0xa5; 5]),
+        );
+    }
+
+    #[test]
+    fn chacha_garbage_ciphertext_fails() {
+        inject_and_expect_decrypt_error(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_chacha20_poly1305_sha256(),
+            &opaque_record(&garbage(200)),
+        );
+    }
+}

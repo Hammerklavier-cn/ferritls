@@ -11,8 +11,10 @@
 //! - 「不可信客户端证书」负例复用 Ed25519 服务器链（对 client_root
 //!   而言 issuer 未知，无新证书）。
 //!
-//! 正例钉扎 TLS13_AES_128_GCM_SHA256 + X25519（客户端认证与套件/组
-//! 选择正交，不需要矩阵）。
+//! 正例分别钉扎 TLS13_AES_128_GCM_SHA256 与 TLS 1.2
+//! ECDHE_ECDSA_AES_128_GCM_SHA256 + X25519（客户端认证与套件/组选择
+//! 正交，不需要矩阵）；TLS 1.2 腿在 RFC 5246 记录层上覆盖
+//! CertificateRequest/CertificateVerify。
 
 mod common;
 
@@ -24,6 +26,15 @@ use common::{
 };
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{CipherSuite, ClientConnection, ServerConnection};
+
+/// ferritls provider 钉扎到 TLS 1.2 ECDHE-ECDSA AES-128-GCM + X25519。
+#[cfg(feature = "tls12")]
+fn pinned_tls12() -> rustls::crypto::CryptoProvider {
+    ferritls_pinned(
+        ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
+        ferritls_rustls::kx::X25519_GROUP,
+    )
+}
 
 /// ferritls provider 钉扎到 TLS13_AES_128_GCM_SHA256 + X25519。
 fn pinned() -> rustls::crypto::CryptoProvider {
@@ -96,11 +107,40 @@ fn mtls_client_cert_accepted_and_visible_to_server() {
     .unwrap_or_else(|e| panic!("mtls handshake failed: {e}"));
 }
 
+/// TLS 1.2 正例：客户端证书被服务端接受，服务端能看到对端证书链，
+/// 数据面 ping/pong 正常（TLS 1.2 CertificateVerify 由 ferritls 签发）。
+#[cfg(feature = "tls12")]
+#[test]
+fn mtls_client_cert_accepted_tls12() {
+    let provider = pinned_tls12();
+    let (chain, key) = client_leaf_chain();
+    let server_cfg = server_config_with_client_auth(
+        provider.clone(),
+        client_cert_verifier(provider.clone(), cert_from_certs_dir("client_root.pem")),
+    )
+    .expect("server config");
+    let client_cfg = client_config_with_certs(provider, chain, key);
+
+    common::handshake_ping_pong_with(
+        server_cfg,
+        client_cfg,
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        |conn| {
+            let certs = conn
+                .peer_certificates()
+                .unwrap_or_else(|| panic!("server must observe client certificate"));
+            assert!(!certs.is_empty(), "client cert chain empty");
+        },
+        |_| {},
+    )
+    .unwrap_or_else(|e| panic!("tls12 mtls handshake failed: {e}"));
+}
+
 /// 负例：客户端不带证书 → 服务端要求客户端认证，握手必须失败
 /// （客户端收到 alert；服务端停在验证错误上）。
 #[test]
 fn mtls_client_without_cert_rejected() {
-    expect_rejected(|provider| {
+    expect_rejected(pinned(), |provider| {
         let server_cfg = server_config_with_client_auth(
             provider.clone(),
             client_cert_verifier(provider.clone(), cert_from_certs_dir("client_root.pem")),
@@ -114,7 +154,42 @@ fn mtls_client_without_cert_rejected() {
 /// client_root 信任锚）→ 握手必须失败。
 #[test]
 fn mtls_untrusted_client_cert_rejected() {
-    expect_rejected(|provider| {
+    expect_rejected(pinned(), |provider| {
+        let server_cfg = server_config_with_client_auth(
+            provider.clone(),
+            client_cert_verifier(provider.clone(), cert_from_certs_dir("client_root.pem")),
+        )
+        .expect("server config");
+        let chain = vec![
+            cert_from_certs_dir("ed25519_leaf.pem"),
+            cert_from_certs_dir("ed25519_int.pem"),
+        ];
+        let client_cfg =
+            client_config_with_certs(provider, chain, key_from_certs_dir("ed25519_leaf.key.der"));
+        (server_cfg, client_cfg)
+    });
+}
+
+/// TLS 1.2 负例：客户端不带证书 → 服务端拒绝（TLS 1.2 无 TLS 1.3 的
+/// 「客户端先单侧完成」时序，alert 在握手中浮出）。
+#[cfg(feature = "tls12")]
+#[test]
+fn mtls_client_without_cert_rejected_tls12() {
+    expect_rejected(pinned_tls12(), |provider| {
+        let server_cfg = server_config_with_client_auth(
+            provider.clone(),
+            client_cert_verifier(provider.clone(), cert_from_certs_dir("client_root.pem")),
+        )
+        .expect("server config");
+        (server_cfg, client_config(provider))
+    });
+}
+
+/// TLS 1.2 负例：不可信客户端证书（issuer 不在信任锚内）→ 服务端拒绝。
+#[cfg(feature = "tls12")]
+#[test]
+fn mtls_untrusted_client_cert_rejected_tls12() {
+    expect_rejected(pinned_tls12(), |provider| {
         let server_cfg = server_config_with_client_auth(
             provider.clone(),
             client_cert_verifier(provider.clone(), cert_from_certs_dir("client_root.pem")),
@@ -134,14 +209,15 @@ fn mtls_untrusted_client_cert_rejected() {
 /// 客户端必须收到 alert（TLS 层拒绝，而非传输层挂断），
 /// 服务端停在客户端证书验证错误上。
 ///
-/// 注意 TLS 1.3 的时序：客户端在收到服务端首次飞行（含 Finished）后
-/// 即单侧完成握手，服务端对客户端证书的裁决发生在其后——所以客户端
-/// 侧的断言是「握手完成后继续驱动，alert 必须显式浮出」，不能断言
-/// 握手阶段本身报错。
+/// 时序：TLS 1.3 下客户端在收到服务端首次飞行（含 Finished）后即单侧
+/// 完成握手，服务端对客户端证书的裁决发生在其后——客户端侧的断言是
+/// 「握手完成后继续驱动，alert 必须显式浮出」；TLS 1.2 下 alert 在
+/// 握手过程中返回。下方循环兼容两种时序。
 fn expect_rejected(
+    provider: rustls::crypto::CryptoProvider,
     build: impl FnOnce(rustls::crypto::CryptoProvider) -> (rustls::ServerConfig, rustls::ClientConfig),
 ) {
-    let (server_cfg, client_cfg) = build(pinned());
+    let (server_cfg, client_cfg) = build(provider);
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");

@@ -5,6 +5,9 @@
 
 #![allow(dead_code)]
 
+#[cfg(feature = "tls12")]
+pub mod tls12;
+
 use std::io::{ErrorKind, Read, Write};
 use std::sync::{Arc, Mutex};
 

@@ -1,8 +1,8 @@
 //! # ferritls-backend-x86_64
 //!
 //! [`ferritls-core`] 的 x86_64 硬件执行核心（AES-NI + CLMUL GHASH +
-//! SHA-NI）。**FIPS 边界外** crate（docs/FIPS.md §1），仅 x86_64——
-//! 其余目标编译为空 crate。
+//! AES-NI CCM + SHA-NI）。**FIPS 边界外** crate（docs/FIPS.md §1），
+//! 仅 x86_64——其余目标编译为空 crate。
 //!
 //! ## 用法
 //!
@@ -15,7 +15,8 @@
 //!     ferritls_backend_x86_64::install()?;
 //! }
 //! // 此后 ferritls_core::gcm::{Aes128Gcm, Aes256Gcm} 的新实例走
-//! // AES-NI/CLMUL 路径；已构造的实例与未安装的环境不受影响。
+//! // AES-NI/CLMUL 路径，ccm::{Aes128CcmAny, Aes256CcmAny}（及其固定
+//! // 参数集包装）走 AES-NI CCM 路径；已构造的实例与未安装的环境不受影响。
 //! # Ok(())
 //! # }
 //! ```
@@ -52,6 +53,7 @@
 #![cfg(target_arch = "x86_64")]
 #![deny(unsafe_code)]
 
+mod ccm;
 mod gcm;
 mod raw;
 mod sha;
@@ -96,6 +98,28 @@ impl ops::AeadOps for Backend {
     }
 }
 
+impl ops::AeadCcmOps for Backend {
+    fn name(&self) -> &'static str {
+        "aesni-ccm"
+    }
+
+    fn aes128_ccm(&self, key: &[u8; 16], tag_len: usize) -> Box<dyn ops::AeadCcm> {
+        let tok = self
+            .tok
+            .get()
+            .expect("backend token set before registration");
+        Box::new(ccm::NiCcm::<11>::new(tok, key, tag_len))
+    }
+
+    fn aes256_ccm(&self, key: &[u8; 32], tag_len: usize) -> Box<dyn ops::AeadCcm> {
+        let tok = self
+            .tok
+            .get()
+            .expect("backend token set before registration");
+        Box::new(ccm::NiCcm::<15>::new(tok, key, tag_len))
+    }
+}
+
 /// 探测 AES-NI + CLMUL（不安装）。
 ///
 /// 供需要自定义装配/诊断的调用方使用；常规路径直接 [`install`]。
@@ -137,15 +161,22 @@ pub fn install_hash() -> Result<(), ferritls_core::Error> {
     ferritls_core::ops::install_hash(&SHA_BACKEND)
 }
 
-/// 探测 → 上电 KAT 自检 → 安装到 ferritls-core（进程级一次）。
+/// 探测 → 上电 KAT 自检（GCM + CCM）→ 安装到 ferritls-core（进程级
+/// 一次，GCM 与 CCM 两个注册表同时装配）。
 ///
 /// CPU 不支持返回 [`Unsupported`](ferritls_core::Error::Unsupported)；
 /// KAT 失败返回 [`SelfTestFailed`](ferritls_core::Error::SelfTestFailed)；
 /// 批准模式或重复安装由 core 拒绝（同样表现为
-/// [`Unsupported`](ferritls_core::Error::Unsupported)）。
+/// [`Unsupported`](ferritls_core::Error::Unsupported)）。任一 AEAD
+/// 注册表已被占用时整体拒绝，不做部分安装。
 pub fn install() -> Result<(), ferritls_core::Error> {
     let tok = AesNi::detect().ok_or(ferritls_core::Error::Unsupported)?;
     gcm::power_up_kat(&tok)?;
+    ccm::power_up_kat(&tok)?;
+    if ops::installed_aead().is_some() || ops::installed_ccm().is_some() {
+        return Err(ferritls_core::Error::Unsupported);
+    }
     let _ = BACKEND.tok.set(tok);
-    ops::install(&BACKEND)
+    ops::install(&BACKEND)?;
+    ops::install_ccm(&BACKEND)
 }

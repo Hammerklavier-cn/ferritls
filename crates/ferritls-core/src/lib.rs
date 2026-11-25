@@ -60,6 +60,12 @@
 //! assert!(cipher.open(&nonce, b"aad", &tampered).is_err());
 //! ```
 //!
+//! Every AEAD also exposes an in-place API (`seal_in_place` /
+//! `open_in_place`) for record-layer hot paths: the buffer is sealed or
+//! opened without intermediate allocations, with the tag returned or
+//! verified separately (CCM writes/reads its runtime-length M tag via a
+//! caller slice). The `Vec` API above is a convenience wrapper over it.
+//!
 //! Key agreement, signatures, KEMs and the DRBG follow the same pattern:
 //! typed keys, explicit errors (no panics on attacker-controlled input),
 //! and zeroization of secret material on drop.
@@ -83,10 +89,11 @@
 //!
 //! All modules are fully implemented and covered by official
 //! NIST/RFC/CAVP vectors, Wycheproof and the RFC 8448 key schedule (see
-//! `docs/VECTOR-PROVENANCE.md` for sources). AES-GCM and SHA-256 public
-//! types dispatch through [`ops`]: the default is a zero-overhead direct
-//! software path, and an optional out-of-boundary hardware backend crate
-//! can be installed to replace the execution core (see [`ops`]).
+//! `docs/VECTOR-PROVENANCE.md` for sources). AES-GCM, AES-CCM and
+//! SHA-256 public types dispatch through [`ops`]: the default is a
+//! zero-overhead direct software path, and an optional out-of-boundary
+//! hardware backend crate can be installed to replace the execution
+//! core (see [`ops`]).
 
 #![forbid(unsafe_code)]
 // Default feature `simd`: explicit core::simd (portable_simd) paths — std

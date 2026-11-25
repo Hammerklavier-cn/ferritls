@@ -61,20 +61,30 @@ macro_rules! gcm_impl {
             }
 
             /// 加密：返回 `密文 || 标签`（长度 = `plaintext.len() + 16`）。
+            ///
+            /// [`Self::seal_in_place`] 的便利包装（一次分配 + 拷贝）；
+            /// 记录层等热路径直接用就地 API。
             pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
                 let mut out = plaintext.to_vec();
-                let tag = match &self.inner {
-                    $inner::Soft(s) => s.seal(nonce, aad, &mut out),
-                    $inner::Ext(c) => c.seal(nonce, aad, &mut out),
-                };
+                let tag = self.seal_in_place(nonce, aad, &mut out);
                 out.extend_from_slice(&tag);
                 out
+            }
+
+            /// 就地加密：`buf` 明文输入、密文输出（长度不变），返回
+            /// 16 字节标签。nonce 唯一性由协议层保证。
+            pub fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+                match &self.inner {
+                    $inner::Soft(s) => s.seal(nonce, aad, buf),
+                    $inner::Ext(c) => c.seal(nonce, aad, buf),
+                }
             }
 
             /// 解密并验证；任何失败（含输入过短）统一返回
             /// [`Error::VerificationFailed`](crate::Error::VerificationFailed)。
             ///
-            /// 明文在标签验证通过前不返回；验证失败时解密缓冲被零化。
+            /// [`Self::open_in_place`] 的便利包装。明文在标签验证通过前
+            /// 不返回；验证失败时解密缓冲被零化。
             pub fn open(
                 &self,
                 nonce: &[u8; 12],
@@ -84,19 +94,32 @@ macro_rules! gcm_impl {
                 if ct_and_tag.len() < 16 {
                     return Err(crate::Error::VerificationFailed);
                 }
-                let split = ct_and_tag.len() - 16;
-                let (ct, tag_bytes) = ct_and_tag.split_at(split);
-
+                let (ct, tag_bytes) = ct_and_tag.split_at(ct_and_tag.len() - 16);
                 let mut pt = ct.to_vec();
+                self.open_in_place(nonce, aad, &mut pt, tag_bytes)?;
+                Ok(pt)
+            }
+
+            /// 就地解密并验证：`buf` 密文输入、明文输出（长度不变），
+            /// `tag` 为收到的标签（长度非 16 统一验证失败）。
+            ///
+            /// 先验后出：标签验证失败时 `buf` 被零化，不返回明文。
+            pub fn open_in_place(
+                &self,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                buf: &mut [u8],
+                tag: &[u8],
+            ) -> Result<(), crate::Error> {
                 let computed = match &self.inner {
-                    $inner::Soft(s) => s.open_compute_tag(nonce, aad, &mut pt),
-                    $inner::Ext(c) => c.open_compute_tag(nonce, aad, &mut pt),
+                    $inner::Soft(s) => s.open_compute_tag(nonce, aad, buf),
+                    $inner::Ext(c) => c.open_compute_tag(nonce, aad, buf),
                 };
-                if crate::ct::verify_tag(&computed, tag_bytes).is_err() {
-                    pt.zeroize();
+                if crate::ct::verify_tag(&computed, tag).is_err() {
+                    buf.zeroize();
                     return Err(crate::Error::VerificationFailed);
                 }
-                Ok(pt)
+                Ok(())
             }
         }
 

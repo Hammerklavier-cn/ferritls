@@ -70,7 +70,7 @@
 //!
 //! ## Capabilities
 //!
-//! **Cipher suites (TLS 1.3 only)** — order equals preference:
+//! **Cipher suites (TLS 1.3)** — order equals preference:
 //!
 //! | Suite | Default mode | Approved mode | QUIC |
 //! |---|---|---|---|
@@ -89,6 +89,12 @@
 //! **Signature verification**: ECDSA P-256/384 (SHA-256/384/512),
 //! RSA-PSS and RSA PKCS#1 v1.5 (SHA-256/384/512), Ed25519 (default
 //! mode only — EdDSA is not a FIPS-approved signature algorithm).
+//!
+//! **TLS 1.2 suites (`tls12` feature, default)** — [`tls12`] provides
+//! ten ECDHE AEAD suites (AES-GCM×4, ChaCha20-Poly1305×2, AES-CCM×4;
+//! approved subset = GCM×4 + CCM M=16×2) together with the TLS 1.2
+//! record layer and PRF. Both bundled providers append these after the
+//! TLS 1.3 suites when the feature is enabled.
 //!
 //! ## Approved ("FIPS") mode
 //!
@@ -163,7 +169,8 @@
 //! 0.13). The trust roots and **ALPN** must then be set on the
 //! `ClientConfig` yourself: reqwest does not modify a preconfigured
 //! config, and a missing ALPN list silently disables HTTP/2. Note that
-//! ferritls currently ships TLS 1.3 suites only.
+//! ferritls ships TLS 1.3 and (with the default `tls12` feature) TLS 1.2
+//! suites.
 //!
 //! ## Build requirements (`simd` default feature)
 //!
@@ -205,6 +212,7 @@
 //! | [`sign`] | `SigningKey`/`Signer` adapters and the rustls key provider |
 //! | [`random`] | `SecureRandom` implementations (OS entropy / CTR-DRBG) |
 //! | [`quic`] | `rustls::quic::Algorithm` packet/header protection |
+//! | [`tls12`] | TLS 1.2 suite adapters (`tls12` feature) |
 
 #![forbid(unsafe_code)]
 
@@ -214,6 +222,8 @@ pub mod provider;
 pub mod quic;
 pub mod random;
 pub mod sign;
+#[cfg(feature = "tls12")]
+pub mod tls12;
 pub mod verify;
 
 pub use provider::{default_provider, fips_mode_provider};

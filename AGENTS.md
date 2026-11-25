@@ -56,9 +56,10 @@ ferritls/
 │   ├── ferritls-core/       # 密码学核心 = FIPS 模块边界（#![forbid(unsafe_code)]）
 │   ├── ferritls-rustls/     # rustls CryptoProvider 适配层（边界外，无密码学）
 │   ├── ferritls-interop/    # 互操作/E2E 测试宿主（publish=false，依赖不受白名单约束）
-│   └── ferritls-backend-x86_64/ # AES-NI + CLMUL GHASH + SHA-NI 硬件后端
-│                            #   （边界外、仅 x86_64；unsafe 限于叶子模块
-│                            #   与 kernel trampoline，经 core::ops 注册）
+│   └── ferritls-backend-x86_64/ # AES-NI + CLMUL GHASH + AES-NI CCM +
+│                            #   SHA-NI 硬件后端（边界外、仅 x86_64；
+│                            #   unsafe 限于叶子模块与 kernel trampoline，
+│                            #   经 core::ops 注册）
 ├── docs/                    # ARCHITECTURE / FIPS / ROADMAP / VECTOR-PROVENANCE / BENCHMARKS
 ├── .forgejo/workflows/ci.yml # Codeberg/Forgejo Actions：fmt / clippy(-D warnings)
 │                            #   / Linux x86_64 test / cargo-deny / fuzz 冒烟
@@ -144,6 +145,24 @@ rustls（应用层）
 - **复用 rustls 内建辅助器**：`crypto::tls13::HkdfUsingHmac` 与
   `crypto::tls12::PrfUsingHmac`（TLS 1.2 用）。我们只实现薄薄的
   `crypto::hmac::Hmac`，**不要**手写密钥调度。
+- **TLS 1.2 适配（0.23.46 实测）**：`Tls12CipherSuite` 共 5 个字段
+  `common` / `prf_provider` / `kx` / `sign` / `aead_alg`；
+  `Tls12AeadAlgorithm::encrypter(key, iv, extra)` 中 `iv` = fixed IV
+  （GCM/CCM 4 B，ChaCha 12 B）、`extra` = explicit nonce（GCM/CCM
+  8 B，ChaCha 0）。GCM/CCM nonce = salt‖explicit（记录携带
+  nonce[4..]）、ChaCha nonce = IV⊕seq；AAD 统一
+  `make_tls12_aad(seq,typ,version,plen)`，记录保留原 typ/version。
+  `KeyBlockShape` 不支持非零 mac_key_length（CBC 套件在 rustls 层面
+  不可实现）。rustls 的 `tls12` cargo feature 必须显式启用（本仓经
+  ferritls-rustls `tls12` feature 转发）。`AeadKey` 的 16 字节构造
+  是 `pub(crate)`——测试用 `From<[u8;32]>` 后按套件长度截取
+  （`cipher::key_bytes`，与 `with_length` 同语义）。ring/aws-lc 均
+  未实现 TLS 1.2 CCM（0xc0ac–0xc0af），CCM 以 OpenSSL 仲裁。
+  **AES-CCM 的 PRF 固定 HMAC-SHA-256（RFC 6655 §3）**，与 AES 密钥
+  长度无关；AES-256-GCM 才是 SHA-384。曾把 AES-256-CCM/CCM_8 写成
+  SHA-384，自互操作无法发现，由 OpenSSL 握手仲裁以 bad_record_mac
+  拦截（`tls12.rs` 两个静态已修正，测试 `fips_provider_negotiates_
+  tls12_ccm` 与 `openssl_tls12.rs` 守护）。
 - `SupportedKxGroup::start_and_complete()` 有默认实现（start+complete），
   经典 ECDH 不必覆写；KEM/混合组才需要。
 - `ActiveKeyExchange::complete(self: Box<Self>, ...)` **消费 self**；
@@ -317,14 +336,19 @@ targets 在 `fuzz/`），零 panic。
   provider 冒烟；common 仅承载 Ni 预 main 安装钩子（`FERRITLS_TEST_NI=1`
   时经 ctor 在测试 harness 入口前完成 AES-NI + SHA-NI 双安装）。
 - `crates/ferritls-interop/tests/`：互操作矩阵、ring 交叉互操作与
-  webpki 真实链校验、内存 QUIC 回环（`quic.rs`）、Ni 后端 A/B 握手
-  （`interop_ni.rs`）、mTLS（`mtls.rs`）、会话恢复 + KeyLog
-  （`session.rs`）、记录层边界（`records.rs`）、套件协商顺序含 fips
-  协商面拒绝（`negotiation.rs`）、reqwest 应用层集成（`reqwest.rs`，
-  0.12 线回环，覆盖 install_default 与 use_preconfigured_tls 双路径）、
-  损坏/截断记录失败路径 + TLS 1.2-only 拒绝（`failures.rs`，驱动
-  适配层 MessageDecrypter 短记录 guard 并钉住 DecryptError→
-  bad_record_mac 映射）。
+  webpki 真实链校验 TLS 1.3/1.2（`webpki.rs`）、内存 QUIC 回环
+  （`quic.rs`）、Ni 后端 A/B 握手含 TLS 1.2 GCM 锚点
+  （`interop_ni.rs`）、mTLS TLS 1.2/1.3（`mtls.rs`）、会话恢复
+  TLS 1.2/1.3（session-ID 与 ticket）+ KeyLog（`session.rs`）、
+  记录层边界 TLS 1.3/1.2（`records.rs`）、TLS 1.2 全 10 套件 ×
+  经典组与 ring 双向交叉 + ring 记录差分 + PQ 门（`tls12.rs`）、
+  TLS 1.2 CCM 的 OpenSSL 双向握手仲裁（`openssl_tls12.rs`，linux
+  门控）、套件协商顺序含 fips 协商面拒绝与 TLS 1.2 跨实现握手
+  （`negotiation.rs`）、reqwest 应用层集成（`reqwest.rs`，0.12 线
+  回环，覆盖 install_default 与 use_preconfigured_tls 双路径）、
+  损坏/截断记录失败路径 TLS 1.3/1.2（`failures.rs`，驱动适配层
+  MessageDecrypter 短记录 guard 并钉住 DecryptError→bad_record_mac
+  映射）。
   `tests/certs/` 为 openssl 生成的测试专用链（root→intermediate→leaf
   + 无关根；P-256/RSA-2048/Ed25519/P-384 + mTLS 客户端链；再生成命令
   见该目录 README.md——EC leaf 私钥必须显式 `pkcs8 -topk8` 转 DER，
@@ -340,8 +364,9 @@ targets 在 `fuzz/`），零 panic。
   职责（Ni 安装后的矩阵 + ring 交叉裁决），其 `setup()` 先查
   `ops::installed_aead()` 以兼容 Ni 腿的预安装。
 - core 向量套件**不接** Ni 腿：`ops_default.rs`（默认态观测）与
-  `ops_dispatch.rs`（mock 安装）的语义会被自动安装打断；内核正确性由
-  backend 自带的安装 KAT + 2000 组软/Ni 差分兜底。
+  `ops_dispatch.rs`（mock 安装，含 GCM/CCM 两族）的语义会被自动安装
+  打断；内核正确性由 backend 自带的安装 KAT + GCM/CCM 各 2000 组
+  软/Ni 差分兜底。
 
 ### 6.2 里程碑的“测试完成”定义
 
@@ -364,6 +389,9 @@ targets 在 `fuzz/`），零 panic。
 cargo build --workspace
 cargo test --workspace                 # 全量（当前无 ignored 测试）
 cargo test -p ferritls-core --no-default-features   # 标量回退路径
+cargo test -p ferritls-rustls --no-default-features --features tls12
+cargo test -p ferritls-interop --no-default-features --features tls12
+cargo test -p ferritls-interop --test openssl_tls12  # Linux：TLS 1.2 CCM OpenSSL 仲裁
 cargo test -p ferritls-core --features fips
 FERRITLS_TEST_NI=1 cargo test -p ferritls-rustls -p ferritls-interop  # Ni 后端全量腿（x86_64；安装失败即 panic，不与 fips 叠加）
 cargo clippy --workspace --all-targets -- -D warnings
@@ -474,13 +502,13 @@ job）：
 
 ## 9. 当前状态（2026-11）
 
-M0–M7 与 M8.1–M8.5 全部完成（含 P1/P2 性能轮、参数化收口轮、CI/发布
-加固轮、测试加固轮）；workspace 版本 0.9.1（**尚未发布**——下个 tag
+M0–M8.6 全部完成（含 P1/P2 性能轮、P3 TLS 1.2 性能轮、参数化收口轮、
+CI/发布加固轮、测试加固轮）；workspace 版本 0.9.1（**尚未发布**——下个 tag
 即 v0.9.1，crates.io 已发至 v0.6.0）。CI 已从 GitHub Actions 迁移到
 Codeberg/Forgejo Actions（`.forgejo/workflows/ci.yml`），只保留
 Linux x86_64 腿；Windows/macOS 退出 CI 门禁。逐项记录与数字见
-`docs/ROADMAP.md`；下一步 = M8 余项按需排期（TLS 1.2 / aarch64 后端；
-候选 X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
+`docs/ROADMAP.md`；下一步 = M8 余项按需排期（aarch64 后端；候选
+X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
 动手前先细化）与 FIPS 阶段 B 准备（docs/FIPS.md §3）。
 
 **实现级注记**（修订对应实现前必读；只记不变式、陷阱与守护测试）：
@@ -600,7 +628,40 @@ Linux x86_64 腿；Windows/macOS 退出 CI 门禁。逐项记录与数字见
   偶数}）在 seal/open 双侧入口，open 侧非法参数返回 `InvalidInput`
   先于任何运算；固定类型（Aes128Ccm/Aes128CcmTls/Aes128Ccm8Tls）为
   薄包装、委托同一引擎——改引擎必须保既有 M=16 向量一行不改全绿
-  （回归 oracle）+ 官方 24 向量直跑。
+  （回归 oracle）+ 官方 24 向量直跑。引擎经私有 `CcmAes` trait 同时
+  服务 AES-128/256（`Aes128CcmAny`/`Aes256CcmAny`，2026-11-21）——
+  新密钥长度只加 trait 实现与类型化入口，构造/长度域/ct 纪律共用
+  一份。公开实例经 `Box<dyn ops::AeadCcm>` 持有执行核心——trait
+  对象默认不携带 auto trait，故 `AeadCcm` 的 `UnwindSafe +
+  RefUnwindSafe` 超 trait 是公开类型的 **semver 契约**：删除即让
+  `Aes128CcmAny` 等静默失去这两个 auto trait（0.9.2 触发
+  `auto_trait_impl_removed`、险被误升 0.10），由
+  `public_types_keep_unwind_safety` 守护。
+- `gcm.rs`/`ccm.rs`/`chacha20poly1305.rs`（就地 API，P3）：公开类型
+  同时提供 Vec 便利 API 与 `seal_in_place`/`open_in_place`，前者是
+  后者的包装；记录层（cipher.rs/tls12.rs/quic.rs）一律走就地——出站
+  仅剩 OutboundChunks→PrefixedPayload 一次拷贝（rustls 出站 API 为
+  借用切片，不可免），入站在借用 payload 内就地解密，TLS 1.2 EIV
+  解密经 `into_plain_message_range` 零回拷返回明文（rustls aws-lc-rs
+  provider 同款；解帧器按切片消费，对偏移透明）。CCM 的 tag_out/tag
+  切片长度必须恰为 M（seal 侧 `InvalidInput`、open 侧
+  `VerificationFailed`）；nonce/长度域/标签长度校验集中在公开类型，
+  引擎函数收已校验的 l。ChaCha open 仍先验后解密（失败时 buf 保持
+  密文原样，无需零化）；GCM/CCM 失败 open 零化 buf。改任一 seal/open
+  路径必须跑 `*_in_place_api` 等价性测试（就地/Vec 逐字节一致 +
+  失败零化 + 参数校验面）+ 既有向量套件一行不改。
+- `backend-x86_64/src/ccm.rs`（P3）：`NiCcm<N>` 持轮密钥 + tag_len
+  ——M 构造期固定（B0 的 M' 字段与截断依赖它），nonce 长度按调用
+  传入（公开类型已校验 7..=13）。CBC-MAC 是串行 AESENC 链（块间
+  依赖不可并行，属 CCM 算法下界，吞吐 ~GCM Ni 的 1/2.3）；CTR 4 块
+  交错隐藏轮延迟；密钥扩展复用 gcm.rs 的 `expand_128/256`
+  （pub(crate)）。分发经独立的 `ops::AeadCcmOps` 注册表（CCM 不需
+  CLMUL，与 GCM 族可分别装配）；`install()` 同时 KAT + 装配两注册表，
+  任一已占用整体拒绝。KAT = core 自检同源固定答案（128/256 M=16）
+  + RFC 3610 §8 PV#1（M=8 带 AAD，覆盖截断）；正确性由
+  `differential_ccm128/256`（全 M × nonce 7..=13 × 边界长度 × 双向
+  交叉 open）兜底。标签比较不在后端——core 公开类型经
+  `ct::verify_tag` 完成（后端只算不比）。
 - `quic.rs`（适配层，M8.5）：`quic::Algorithm` 的密钥材料入口是
   rustls 的 `AeadKey`（`pub(crate)` 构造，第三方不可构造）——自家
   PacketKey/HPKey 构造函数必须直接收裸字节 `&[u8; N]`，trait impl
@@ -633,6 +694,28 @@ Linux x86_64 腿；Windows/macOS 退出 CI 门禁。逐项记录与数字见
   0x01，salt 为其后任意长度）；MGF1 哈希仍固定同消息哈希（API 面
   约定，Wycheproof pss_misc 的 DistinctHash 组被裁剪过滤）。放宽
   只影响验证接受面（更合规）， wycheproof pss 组 18 例全绿钉住。
+- `tls12.rs`（适配层，M8.6）：TLS 1.2 记录层与 TLS 1.3 不同——GCM/
+  CCM 用 4B salt + 8B explicit nonce（记录携带 nonce[4..]；nonce =
+  key-block salt‖extra 再对末 8 字节 XOR seq，与 rustls 同式，空明文
+  记录合法且只剩 explicit+tag），ChaCha 用 12B IV⊕seq；短记录守卫在
+  `EivDecrypter`（< explicit+tag）与 `ChaChaDecrypter`（< tag）。
+  KeyLog 由 rustls 直接以 `CLIENT_RANDOM` + 48B master secret 记录，
+  不经 extract_keys；CCM 的 `extract_keys` 恒 Err。**批准模式的
+  ECDSA 套件必须是独立静态实例**（`TLS12_ECDSA_FIPS_SCHEMES`，无
+  Ed25519）：TLS 1.2 的服务端签名方案取自套件级 `sign` 清单
+  （`Tls12CipherSuite::resolve_sig_schemes`），复用默认实例会让 fips
+  provider 签发 EdDSA ServerKeyExchange（TLS 1.3 的批准面由 provider
+  级算法表排除，两者机制不同；由
+  `fips_provider_rejects_ed25519_tls12_server_auth` 守护）。**AES-CCM
+  的 PRF 固定 HMAC-SHA-256（RFC 6655 §3）**，与 AES 密钥长度无关——
+  AES-256-CCM/CCM_8 曾误用 SHA-384，自互操作无法发现，由
+  `openssl_tls12.rs` 的 OpenSSL 握手仲裁以 bad_record_mac 拦截。
+  ring 无 TLS 1.2 CCM；OpenSSL 是独立仲裁，现覆盖全部 10 套件双向
+  （GCM/ChaCha 另有 ring 记录差分）。OpenSSL 3.5 的 TLS 1.2 CCM
+  服务端对 X25519-only ClientHello 返回 no shared cipher
+  （OpenSSL-to-OpenSSL 同样复现），故仲裁腿固定 P-256。ring 记录
+  差分只覆盖 AES-256-GCM/ChaCha（`AeadKey` 只能由 32B 构造，16B
+  套件继续由 OpenSSL 固定向量锚定）。
 
 修订实现前重读 §5 与上述注记；下一步动手前先细化 ROADMAP「M8 发布后
 方向」的出口条件草案。

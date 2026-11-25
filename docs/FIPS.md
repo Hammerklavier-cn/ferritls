@@ -145,7 +145,7 @@ FIPS 140-3（ISO/IEC 19790）对软件模块的核心要求与对应物：
 | 算法 | 标准 | 状态（批准模式） | 证书 |
 |---|---|---|---|
 | AES-128/256-GCM | SP 800-38D | 批准 | 待 CAVP（阶段 B） |
-| AES-128-CCM | SP 800-38C | 批准（算法级支持全 M ∈ {4..16 偶数}；TLS 批准套件面仅 M=16——CCM_8 仅默认模式） | 待 CAVP |
+| AES-128/256-CCM | SP 800-38C | 批准（算法级支持全 M ∈ {4..16 偶数}；TLS 批准套件面仅 M=16——CCM_8 仅默认模式） | 待 CAVP |
 | SHA-256/384/512 | FIPS 180-4 | 批准 | 待 CAVP |
 | HMAC-SHA-2 | FIPS 198-1 / SP 800-107r1 | 批准 | 待 CAVP |
 | HKDF-SHA-2 | SP 800-56C r2 | 批准 | 待 CAVP |
@@ -157,6 +157,15 @@ FIPS 140-3（ISO/IEC 19790）对软件模块的核心要求与对应物：
 | ML-KEM-512/768/1024 | FIPS 203 | 批准（KEM；参数例外：512 的 η₁=3、1024 的 (du,dv)=(11,5)；混合组合批准规则见 SP 800-56C r2 与 SP 800-227） | 待 CAVP |
 | X25519、Ed25519、ChaCha20-Poly1305 | — | 非批准（Allowed but not approved；X25519 仅经 X25519MLKEM768 混合进入批准模式） | — |
 
+注（M8.6）：批准模式的 TLS 1.2 套件面 = GCM×4（ECDHE_RSA/ECDSA ×
+AES-128/256）+ AES-128/256-CCM M=16（仅 ECDSA）；ChaCha20-Poly1305 与
+CCM_8 仅默认模式。TLS 1.2 的 AES-CCM 套件按 RFC 6655 §3 使用默认 PRF
+（HMAC-SHA-256），与 AES 密钥长度无关；AES-256-GCM 套件使用 SHA-384。
+批准模式的 TLS 1.2 握手签名面同样排除 Ed25519（EdDSA 非批准）：TLS
+1.2 的 ServerKeyExchange/CertificateVerify 方案取自套件级 `sign`
+清单，故 4 个 ECDSA 套件使用独立的批准实例（仅 ECDSA P-256/P-384）；
+TLS 1.3 由 provider 级验证算法表排除，机制不同。
+
 注（M8.5）：QUIC 包保护（RFC 9001）不引入新算法——GCM 套件的 QUIC
 用途为同一 AEAD 于 §5.3 的 nonce 构造（IV ⊕ packet number）；AES
 头保护为 AES 单块 ECB（SP 800-38A 批准用途）；ChaCha20 头保护属
@@ -167,7 +176,7 @@ FIPS 140-3（ISO/IEC 19790）对软件模块的核心要求与对应物：
 
 - 密钥生成：ECDSA/ECDH 标量由 DRBG（批准 RBG）生成，私钥算术上处于
   [1, n−1]；RSA 密钥生成不在边界内（密钥经外部加载）。
-- 密钥建立：ECDH 短暂-短暂（TLS 1.3 语义），公钥做在曲线检查；
+- 密钥建立：ECDH 短暂-短暂（TLS 1.2/1.3 ECDHE），公钥做在曲线检查；
   共享秘密全零拒绝（小阶点）。
 - 密钥输入/输出：PKCS#8 DER 解析（边界内，申报为支撑功能）；明文
   密钥不出现在日志/错误（错误枚举不含秘密内容）。
@@ -181,9 +190,9 @@ FIPS 140-3（ISO/IEC 19790）对软件模块的核心要求与对应物：
 ### 6.9 自检（§9）
 
 - 上电自检（`selftest::ensure_passed`，任一失败进入错误状态拒绝服务
-  直至重置）：已知答案测试 **20 项**——SHA-256/384/512、
+  直至重置）：已知答案测试 **21 项**——SHA-256/384/512、
   SHA3-224/256/384/512、HMAC-SHA-256、HKDF-SHA-256/384、
-  AES-128/256-GCM（加解密+篡改检测）、AES-128-CCM（往返+篡改）、
+  AES-128/256-GCM（加解密+篡改检测）、AES-128/256-CCM（往返+篡改）、
   ECDSA P-256/P-384（RFC 6979）、RSA PKCS#1 v1.5、RSA-PSS/SPKI
   链路、ML-KEM 三参数集——另加 CTR-DRBG CAVP 流程 KAT（锚定见
   VECTOR-PROVENANCE.md selftest 行）；完整性测试阶段 B 送审形态为

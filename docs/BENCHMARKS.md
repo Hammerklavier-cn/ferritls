@@ -19,10 +19,12 @@ dev-dependency 挂在 `ferritls-core` / `ferritls-interop` /
 | `drbg` | ferritls-core | CTR-DRBG 生成 32 B——**含每次 generate 的 128 位 OS 熵重播种**（AGENTS.md §5.3 策略），即真实部署成本 | — |
 | `kem` | ferritls-core | ML-KEM-512/768/1024 三参数集的 keygen / encaps / decaps（确定性入口） | — |
 | `handshake` | ferritls-interop | TLS 1.3 内存全握手（进程内管道驱动）：ferritls × X25519 / P-256 + **ring 同套件基线**，AES-128-GCM。**软件路径**（不安装后端） | Elements |
-| `aead_ni` | ferritls-backend-x86_64 | 软/Ni 逐记录对照：AES-128/256-GCM seal/open（Ni 侧经 token 直构，两路径同进程独立测） | Bytes |
+| `tls12` | ferritls-interop | TLS 1.2（M8.6）：记录层 seal/open 经 `Tls12AeadAlgorithm` 公开面（GCM-128/256、ChaCha、CCM-128/256 M=16、CCM-128 M=8 × 1350 B / 16 KiB）+ 内存全握手（GCM-128 × X25519/P-256、CCM-128 × X25519 + ring 基线）。**软件路径**；`tls12` feature 门控 | Bytes / Elements |
+| `tls12_ni` | ferritls-interop | 与 `tls12` 同法，启动时安装 AES-NI + SHA-NI 后端（仅 x86_64；分属二进制，互不污染） | Bytes / Elements |
+| `aead_ni` | ferritls-backend-x86_64 | 软/Ni 逐记录对照：AES-128/256-GCM 与 AES-128/256-CCM（M=16）seal/open（Ni 侧经 token 直构，两路径同进程独立测） | Bytes |
 | `hash_ni` | ferritls-backend-x86_64 | SHA-256 软/Ni 对照（同 core `hash` 案例，分安装前后） | Bytes |
 | `handshake_ni` | ferritls-interop | 与 `handshake` 同法，**启动时安装 AES-NI 后端**（仅 x86_64；分属二进制，互不污染） | Elements |
-| `openssl_matrix` | ferritls-interop | 跨后端 × OpenSSL 原语对照（§8）：AEAD/哈希/ECDH/签名 33 案例 × {标量, simd, simd+Ni, openssl 锚点}；simd 与 simd+Ni 经组间安装桥同进程测，标量腿由 `tools/bench_matrix.py` 以 `--no-default-features` 驱动；启动时跨实现交叉自检 | Bytes / Elements |
+| `openssl_matrix` | ferritls-interop | 跨后端 × OpenSSL 原语对照（§8）：AEAD/哈希/ECDH/签名 33 案例 × {标量, simd, simd+Ni, openssl 锚点}；simd 与 simd+Ni 经组间安装桥同进程测，标量腿由 `tools/bench_matrix.py` 以 `--no-default-features --features tls12` 驱动；启动时跨实现交叉自检 | Bytes / Elements |
 
 要点：密钥/输入固定种子确定性构造，bench 循环内不调 OS 熵（唯一例外
 `drbg/generate-32b` 的重播种——那是被测语义的一部分）；`handshake`
@@ -193,6 +195,99 @@ comb——注意 `scalar_mult` 的标量是秘密，窗口表须按 AGENTS §5.1
 §5.1；SHA-512 的 VSHA512* 属 x86_64 后端排期素材）。实验代码在本地
 stash，复述本节即可再推导。
 
+### 5.8 TLS 1.2 性能轮（2026-11-22，同机同会话 A/B）
+
+M8.6 落地后的首轮 TLS 1.2 性能测量与优化。基线工具补齐：新增
+`tls12`/`tls12_ni` 基准（记录层 6 代表套件 × 1350 B/16 KiB + 全握手
+含 ring 基线；§1）。**基准有效性教训**：TLS 1.2 握手基准必须双侧
+禁用会话恢复——session ID 在 ServerHello 内交付，默认缓存下第二次
+迭代起测到的是恢复握手（无 ECDHE/签名，86 µs 假象 vs 真实 889 µs）；
+TLS 1.3 的 ticket 在握手后交付、duplex 驱动先退出，故不受影响。
+每案例 setup 断言协商版本/套件 + ping-pong。
+
+基线画像（软件默认 simd，记录层）：GCM-128 60 MiB/s、ChaCha
+763 MiB/s、**CCM-128 仅 15 MiB/s**（CBC-MAC 单块 AES 串行链 ~0.87 µs/块
+是绝对瓶颈）；安装 Ni 后端后 GCM 达 1.7–2.1 GiB/s，但 **CCM/ChaCha
+无后端覆盖、原速不变**——TLS 1.2 十套件中六个（CCM×4 + ChaCha×2）
+吃不到硬件。全握手由软 ECDH/ECDSA 主导（ferritls × X25519 889 µs vs
+ring 104 µs，~8.5×；Ni 仅加速记录/哈希 ~10%）。
+
+#### 5.8.1 就地 AEAD API + 记录层重写（已采纳）
+
+core 三类 AEAD 增 `seal_in_place`/`open_in_place`（Vec API 降为包装）；
+TLS 1.3/1.2/QUIC 记录层全部改走就地：出站仅剩 OutboundChunks→记录
+缓冲一次拷贝（rustls 出站 API 为借用切片，不可免），入站在借用
+payload 内就地解密；TLS 1.2 EIV 解密经 `into_plain_message_range`
+零回拷返回明文（rustls aws-lc-rs provider 同款）。CCM CBC-MAC 改
+逐块直接吸收，删除整段明文的堆缓冲。每记录分配：seal 2→1、open 1→0。
+
+| 用例（criterion 均值，before→after） | 变化 |
+|---|---|
+| tls12-records-ni gcm128/1350/seal | 738→658 ns（**−10.9%**） |
+| tls12-records-ni gcm128/1350/open | 697→641 ns（−8.0%） |
+| tls12-records-ni gcm256/1350/seal | 812→713 ns（**−12.3%**） |
+| tls12-records-ni gcm128/16384/seal | 7.42→7.04 µs（−5.2%） |
+| tls12-records-ni chacha/1350/seal | 1.68→1.61 µs（−4.0%） |
+| tls12-records（软件）gcm128/16384 | −1.2…−1.6% |
+| tls12-records（软件）chacha/1350 | −2.5…−3.9% |
+| tls12-records（软件）ccm* | ±0.5%（噪声；瓶颈在单块 AES 链） |
+| core aead（Vec API）全 16 用例 | ±1.5%（中性，包装无回归） |
+| handshake / tls12-handshake 全用例 | ±0.9%（中性） |
+
+常数时间形态不变：标签比较仍在 core（`ct::verify_tag`），失败 open
+零化缓冲，ChaCha 仍先验后解密。向量套件 simd/标量/fips/Ni 四腿一行
+不改全绿；新增 `*_in_place_api` 等价性测试（就地/Vec 逐字节一致 +
+失败零化 + 参数校验面）。
+
+#### 5.8.2 CCM AES-NI 后端（已采纳）
+
+`ops::AeadCcmOps` 独立注册表（CCM 只需 AES-NI，不依赖 CLMUL，与
+GCM 族可分别装配）；`Aes128CcmAny`/`Aes256CcmAny` 经
+`installed_ccm()` 分发，参数校验与标签比较留在公开类型。kernel：
+CBC-MAC 串行 AESENC 链（块间依赖不可并行）+ CTR 4 块交错（隐藏
+轮延迟），密钥扩展复用 GCM 的 AESKEYGENASSIST 路径。`install()`
+同时 KAT + 装配 GCM/CCM 两注册表（任一已占用整体拒绝）；CCM KAT =
+core 自检同源固定答案（128/256 M=16）+ RFC 3610 §8 PV#1（M=8 带
+AAD，覆盖截断）。
+
+tls12-records-ni（安装后端，before→after；before 的 CCM 即软件
+原速——此前无后端覆盖）：
+
+| 用例 | before | after | 提升 |
+|---|---|---|---|
+| ccm128/1350/seal | 86.1 µs | 1.53 µs | **56×**（−98.2%） |
+| ccm128/1350/open | 86.0 µs | 1.50 µs | 57× |
+| ccm128/16384/seal | 1.04 ms | 16.98 µs | **61×**（−98.4%） |
+| ccm128/16384/open | 1.04 ms | 16.98 µs | 61× |
+| ccm256/1350/seal | 118.5 µs | 1.83 µs | **65×** |
+| ccm256/16384/seal | 1.43 ms | 20.75 µs | **69×** |
+| ccm128-8（M=8） | 86 µs / 1.04 ms | 1.50 µs / 17.2 µs | 57× / 61× |
+
+CCM Ni 吞吐 ~840 MiB/s（1350 B）/ ~920 MiB/s（16 KiB）；约为
+GCM Ni（2.1 GiB/s）的 1/2.3——CBC-MAC 串行链的算法下界（每块
+~10 轮 AESENC 延迟），与 OpenSSL CCM 同量级。软件腿 CCM 不变
+（分发 enum 每消息一次分支，中性）。正确性：GCM/CCM 各 2000 组
+软/Ni 差分（全 M × nonce 7..=13 × 边界长度 × 双向交叉 open）+
+安装 KAT；全向量套件四腿一行不改全绿。
+
+aead_ni 同会话软/Ni 对照（token 直构，两路径同进程独立测）：
+CCM-128 **65–69×**（Ni ~880–940 MiB/s）、CCM-256 **74–78×**
+（Ni ~720–775 MiB/s）。tls12-handshake-ni 的 CCM-128 案例
+868→812 µs（−6.5%，握手内 CCM 记录转硬件）；其余握手案例与
+软件腿全用例中性（±1%）。
+
+#### 5.8.3 余留候选（未排期，动手前先细化出口条件）
+
+- **ChaCha20-Poly1305 硬件后端**：软件 simd 已 ~930 MiB/s（P2 通道），
+  AVX2/AVX-512 intrinsic 后端预期 3–5×；非 TLS 1.2 特有（1.3/QUIC
+  共享），需新 Ops trait + Poly1305 向量化，工作量大于 CCM 轮。
+- **Ni GCM 的 CTR 交错**：现 kernel 逐块串行 AESENC（延迟受限，
+  16 KiB ~2.1 GiB/s）；CCM kernel 的 4 块交错已验证形态，移植到
+  GCM keystream 预期再 1.5–2×。
+- **握手主差距 = ECDH/ECDSA 软件实现**（X25519 60 µs、P-256 ECDH
+  470 µs、ECDSA sign/verify 487/572 µs；ring 全握手快 ~8.5×）。
+  硬件加速属独立大轮（P-256 intrinsics/汇编与边界决策），不在本轮。
+
 ## 6. Windows（msys2/windows-gnu）本地注意
 
 带 C 构建依赖的 dev-deps（criterion 0.8 → `alloca`）要求 ucrt64 在
@@ -226,7 +321,7 @@ openssl 对照是整栈对比而非 provider 对比，故不放进 `handshake`�
 
 | 列 | 构建/形态 | 对应下游场景 |
 |---|---|---|
-| ferritls-标量 | `--no-default-features` | MSRV 可复现构建 / 不设 `RUSTC_BOOTSTRAP` |
+| ferritls-标量 | `--no-default-features --features tls12` | MSRV 可复现构建 / 不设 `RUSTC_BOOTSTRAP`；TLS 1.2 代码参与编译 |
 | ferritls-simd | 默认构建 | 可移植默认路径（无边界外依赖） |
 | ferritls-simd+Ni | 默认构建 + `install()`/`install_hash()` | x86_64 应用侧装硬件后端；未加速原语仍走 simd 软件路径（内含 SHA-256 的签名消息哈希亦走 Ni，故本列全量重测、不做「复制 simd」省略） |
 | openssl | 系统 libcrypto（linux 门控 dev-dep） | 锚点 |
@@ -244,7 +339,7 @@ python3 tools/bench_matrix.py              # 一键两腿 + Markdown 报告（�
 python3 tools/bench_matrix.py --quick      # 冒烟档（采样缩短，统计强度降低）
 python3 tools/bench_matrix.py --skip-run   # 只解析既有 criterion 数据再渲染
 # 手动单腿（脚本内部即此两条）：
-cargo bench -p ferritls-interop --bench openssl_matrix --no-default-features  # 腿 A
+cargo bench -p ferritls-interop --bench openssl_matrix --no-default-features --features tls12  # 腿 A
 cargo bench -p ferritls-interop --bench openssl_matrix                        # 腿 B
 ```
 

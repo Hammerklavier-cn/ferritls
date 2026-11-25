@@ -8,7 +8,7 @@
 //! ECDH 私钥生成熵需求为曲线阶长，风险敞口极小）。
 
 use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup};
-use rustls::{Error as RustlsError, NamedGroup, PeerMisbehaved};
+use rustls::{Error as RustlsError, NamedGroup, PeerMisbehaved, ProtocolVersion};
 
 use ferritls_core::ecdh::{p256, p384, x25519};
 use ferritls_core::mlkem;
@@ -229,6 +229,12 @@ impl SupportedKxGroup for X25519Mlkem768 {
         NamedGroup::X25519MLKEM768
     }
 
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        // 混合组仅在 TLS 1.3 的 key_share 语义下定义；TLS 1.2 的
+        // supported_groups 不得出现 PQ 组。
+        version == ProtocolVersion::TLSv1_3
+    }
+
     fn fips(&self) -> bool {
         // 认证（阶段 C）落地前恒 false（AGENTS.md 规则 3）。
         false
@@ -363,6 +369,11 @@ macro_rules! mlkem_pure_group {
 
             fn name(&self) -> NamedGroup {
                 $ng
+            }
+
+            fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+                // 纯 ML-KEM 组仅用于 TLS 1.3 key_share。
+                version == ProtocolVersion::TLSv1_3
             }
 
             fn fips(&self) -> bool {

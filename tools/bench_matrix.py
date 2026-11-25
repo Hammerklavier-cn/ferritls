@@ -4,7 +4,7 @@
 依次驱动 `openssl_matrix` 基准的两条腿并在每腿后解析 criterion 落盘，
 聚合出 Markdown 报告：
 
-- 腿 A：`--no-default-features` → ferritls-标量 + openssl 锚点；
+- 腿 A：`--no-default-features --features tls12` → ferritls-标量 + openssl 锚点；
 - 腿 B：默认构建 → ferritls-simd + ferritls-simd+Ni（组间安装桥）+ openssl 锚点。
 
 标量与 simd 是编译期 feature、无法同进程共存，故分两腿；simd 与 simd+Ni
@@ -151,7 +151,11 @@ def clean_matrix_dirs():
 
 
 def run_leg(label, no_default_features, extra_args):
-    features = ["--no-default-features"] if no_default_features else []
+    features = (
+        ["--no-default-features", "--features", "tls12"]
+        if no_default_features
+        else []
+    )
     cmd = ["cargo", "bench", "--locked", "-p", "ferritls-interop",
            "--bench", "openssl_matrix", *features, "--", *extra_args]
     print(f"[{label}] {' '.join(cmd)}", flush=True)

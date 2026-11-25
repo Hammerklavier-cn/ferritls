@@ -11,6 +11,9 @@ FIPS 140-3 模块边界组织。它是 `aws-lc-rs`（C/汇编、cmake、编译�
 
 - **TLS 1.3 套件**：AES-128/256-GCM、AES-128-CCM（含 CCM_8）、
   ChaCha20-Poly1305
+- **TLS 1.2** ECDHE AEAD 套件（默认 `tls12` feature）：AES-128/256-GCM、
+  ChaCha20-Poly1305、AES-128/256-CCM（含 CCM_8）；批准子集为
+  GCM×4 + CCM M=16×2
 - **密钥交换**：X25519、secp256r1、secp384r1、抗量子 **ML-KEM**
   512/768/1024（FIPS 203）与 X25519MLKEM768 混合
 - **证书签名**：ECDSA P-256/384、RSA-PSS / PKCS#1 v1.5、Ed25519
@@ -84,6 +87,13 @@ export RUSTC_BOOTSTRAP=1    # ① 保留 simd
 # ferritls-core = { version = "0.9", default-features = false }
 ```
 
+默认 `tls12` feature 与 `simd` 独立。关闭默认 feature 会同时关闭两者；
+若要在标量路径保留 TLS 1.2：
+
+```toml
+ferritls-rustls = { version = "0.9", default-features = false, features = ["tls12"] }
+```
+
 nightly 工具链无需该变量；portable_simd 稳定后此要求自动移除。
 
 ## 测试
@@ -91,6 +101,8 @@ nightly 工具链无需该变量；portable_simd 稳定后此要求自动移除�
 ```bash
 cargo test --workspace                 # 全量（加 --all-features 跑 ring 交叉互操作）
 cargo test -p ferritls-core --no-default-features   # 标量回退路径
+cargo test -p ferritls-rustls --no-default-features --features tls12
+cargo test -p ferritls-interop --no-default-features --features tls12
 cargo test -p ferritls-core --features fips         # 批准模式门控
 FERRITLS_TEST_NI=1 cargo test -p ferritls-rustls -p ferritls-interop  # x86_64：在 AES-NI/SHA-NI 后端上重跑
 cargo clippy --workspace --all-targets -- -D warnings
@@ -127,8 +139,9 @@ python3 tools/bench_matrix.py --quick  # 冒烟档
 
 ferritls 按 FIPS 140-3 密码模块边界组织（边界 = `ferritls-core`
 crate），**尚未通过 CMVP 认证**：一切 `fips()` 钩子返回 `false`，
-`fips` feature 表示“按批准模式运行”而非认证声明。路线见
-[docs/FIPS.md](docs/FIPS.md)。
+`fips` feature 表示“按批准模式运行”而非认证声明。批准模式的 TLS 1.2
+套件面为 GCM×4 + CCM M=16×2（ChaCha20-Poly1305 与 CCM_8 仅默认模式）。
+路线见 [docs/FIPS.md](docs/FIPS.md)。
 
 ## 许可
 

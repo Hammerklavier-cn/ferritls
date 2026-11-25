@@ -131,7 +131,8 @@ fn kx_group_names_are_stable() {
 fn default_provider_smoke() {
     let p = ferritls_rustls::default_provider();
     assert!(!p.fips(), "认证前 fips() 必须为 false");
-    assert_eq!(p.cipher_suites.len(), 5);
+    let expected = if cfg!(feature = "tls12") { 15 } else { 5 };
+    assert_eq!(p.cipher_suites.len(), expected);
     assert_eq!(p.kx_groups.len(), 7);
 }
 
@@ -140,12 +141,119 @@ fn fips_mode_provider_smoke() {
     let p = ferritls_rustls::fips_mode_provider();
     // 批准模式也必须为 false：批准模式 ≠ 已认证。
     assert!(!p.fips());
-    assert_eq!(p.cipher_suites.len(), 3, "批准模式无 ChaCha20-Poly1305");
+    let expected = if cfg!(feature = "tls12") { 9 } else { 3 };
+    assert_eq!(
+        p.cipher_suites.len(),
+        expected,
+        "批准模式无 ChaCha20-Poly1305"
+    );
     assert_eq!(
         p.kx_groups.len(),
         6,
         "批准模式：X25519MLKEM768 混合 + 纯 ML-KEM 三参数集 + P-256/384，无独立 X25519"
     );
+}
+
+/// TLS 1.2 套件面：10 个默认套件、6 个批准子集，且两个 provider 都已
+/// 装配（防止「模块存在但 provider 未接线」的漂移）。
+#[cfg(feature = "tls12")]
+#[test]
+fn tls12_suite_inventory_and_provider_assembly() {
+    use rustls::CipherSuite;
+
+    let all = ferritls_rustls::tls12::all_tls12_suites();
+    assert_eq!(all.len(), 10);
+    assert_eq!(ferritls_rustls::tls12::TLS12_SUITE_NAMES.len(), 10);
+    for (name, id) in [
+        ("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", 0xc02bu16),
+        ("TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", 0xc02c),
+        ("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", 0xc02f),
+        ("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", 0xc030),
+        ("TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", 0xcca9),
+        ("TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", 0xcca8),
+        ("TLS_ECDHE_ECDSA_WITH_AES_128_CCM", 0xc0ac),
+        ("TLS_ECDHE_ECDSA_WITH_AES_256_CCM", 0xc0ad),
+        ("TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8", 0xc0ae),
+        ("TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8", 0xc0af),
+    ] {
+        assert!(
+            ferritls_rustls::tls12::TLS12_SUITE_NAMES.contains(&name),
+            "TLS12_SUITE_NAMES missing {name}"
+        );
+        assert!(
+            all.iter().any(|s| u16::from(s.suite()) == id),
+            "suite list missing {name} (0x{id:04x})"
+        );
+    }
+    let fips = ferritls_rustls::tls12::fips_tls12_suites();
+    assert_eq!(fips.len(), 6);
+    for excluded in [
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8,
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8,
+    ] {
+        assert!(
+            fips.iter().all(|s| s.suite() != excluded),
+            "批准子集不得含 {excluded:?}"
+        );
+        assert!(
+            all.iter().any(|s| s.suite() == excluded),
+            "默认面必须含 {excluded:?}"
+        );
+    }
+
+    let def = ferritls_rustls::default_provider();
+    assert_eq!(def.cipher_suites.len(), 15);
+    let fips_p = ferritls_rustls::fips_mode_provider();
+    assert_eq!(fips_p.cipher_suites.len(), 9);
+    assert!(
+        def.cipher_suites
+            .iter()
+            .any(|s| s.suite() == CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM)
+    );
+    assert!(
+        fips_p
+            .cipher_suites
+            .iter()
+            .any(|s| s.suite() == CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM)
+    );
+}
+
+/// PQ 组必须只在 TLS 1.3 提供：TLS 1.2 的 supported_groups 不得出现
+/// X25519MLKEM768 / 纯 ML-KEM（否则协商层会选到无 TLS 1.2 语义的组）。
+#[test]
+fn pq_kx_groups_are_tls13_only() {
+    use rustls::ProtocolVersion;
+
+    for group in [
+        ferritls_rustls::kx::X25519MLKEM768_GROUP,
+        ferritls_rustls::kx::MLKEM512_GROUP,
+        ferritls_rustls::kx::MLKEM768_GROUP,
+        ferritls_rustls::kx::MLKEM1024_GROUP,
+    ] {
+        assert!(
+            !group.usable_for_version(ProtocolVersion::TLSv1_2),
+            "{:?} must not be offered for TLS 1.2",
+            group.name()
+        );
+        assert!(
+            group.usable_for_version(ProtocolVersion::TLSv1_3),
+            "{:?} must be offered for TLS 1.3",
+            group.name()
+        );
+    }
+    for group in [
+        ferritls_rustls::kx::X25519_GROUP,
+        ferritls_rustls::kx::SECP256R1_GROUP,
+        ferritls_rustls::kx::SECP384R1_GROUP,
+    ] {
+        assert!(
+            group.usable_for_version(ProtocolVersion::TLSv1_2),
+            "{:?} must be offered for TLS 1.2",
+            group.name()
+        );
+    }
 }
 
 /// 验证算法表形状防漂移：默认表 9 项（含 Ed25519），批准表 8 项且是

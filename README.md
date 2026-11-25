@@ -12,6 +12,9 @@ cmake, slow builds) and the unmaintained `rustls-rustcrypto`.
 
 - **TLS 1.3** cipher suites: AES-128/256-GCM, AES-128-CCM (and CCM_8),
   ChaCha20-Poly1305
+- **TLS 1.2** ECDHE AEAD suites (default `tls12` feature): AES-128/256-GCM,
+  ChaCha20-Poly1305, AES-128/256-CCM (including CCM_8); approved subset
+  is GCM×4 + CCM M=16×2
 - **Key exchange**: X25519, secp256r1, secp384r1, post-quantum
   **ML-KEM** 512/768/1024 (FIPS 203) and the X25519MLKEM768 hybrid
 - **Certificate signatures**: ECDSA P-256/384, RSA-PSS / PKCS#1 v1.5,
@@ -88,6 +91,13 @@ export RUSTC_BOOTSTRAP=1    # (a) keep simd
 # ferritls-core = { version = "0.9", default-features = false }
 ```
 
+The default `tls12` feature is independent of `simd`. Disabling default
+features turns both off; to keep TLS 1.2 with the scalar path:
+
+```toml
+ferritls-rustls = { version = "0.9", default-features = false, features = ["tls12"] }
+```
+
 Nightly toolchains need no variable; the requirement goes away once
 portable_simd stabilizes.
 
@@ -96,6 +106,8 @@ portable_simd stabilizes.
 ```bash
 cargo test --workspace                 # full suite (add --all-features for the ring cross-interop)
 cargo test -p ferritls-core --no-default-features   # scalar fallback path
+cargo test -p ferritls-rustls --no-default-features --features tls12
+cargo test -p ferritls-interop --no-default-features --features tls12
 cargo test -p ferritls-core --features fips         # approved-mode gates
 FERRITLS_TEST_NI=1 cargo test -p ferritls-rustls -p ferritls-interop  # x86_64: re-run on the AES-NI/SHA-NI backend
 cargo clippy --workspace --all-targets -- -D warnings
@@ -137,8 +149,9 @@ compile-checks the benches; measurements run locally.
 ferritls is organized as a FIPS 140-3 cryptographic module boundary
 (the `ferritls-core` crate); it is **not yet CMVP-validated**. Every
 `fips()` hook returns `false`, and the `fips` feature means "runs in
-the approved-algorithm mode", not a certification claim. Roadmap:
-[docs/FIPS.md](docs/FIPS.md).
+the approved-algorithm mode", not a certification claim. In approved
+mode the TLS 1.2 surface is GCM×4 + CCM M=16×2 (ChaCha20-Poly1305 and
+CCM_8 stay default-only). Roadmap: [docs/FIPS.md](docs/FIPS.md).
 
 ## License
 

@@ -3,7 +3,7 @@
 //! 同一批案例上测量 ferritls 三种真实部署配置与 OpenSSL（系统 libcrypto，
 //! 经 openssl crate 绑定）的差距：
 //!
-//! - `ferritls-scalar`：`--no-default-features` 构建（MSRV 可复现路径）；
+//! - `ferritls-scalar`：`--no-default-features --features tls12` 构建（MSRV 可复现路径）；
 //! - `ferritls-simd`：默认构建（core::simd 软件路径）；
 //! - `ferritls-simd-ni`：默认构建 + 组间安装 AES-NI/CLMUL 与 SHA-NI 后端
 //!   （未加速原语仍走 simd 软件路径；SHA-256 派生的 HMAC/HKDF/签名消息
@@ -15,7 +15,7 @@
 //! 依次驱动两条腿并聚合出 Markdown 报告；单腿手动运行：
 //!
 //! ```bash
-//! cargo bench -p ferritls-interop --bench openssl_matrix --no-default-features  # 标量 + openssl 锚点
+//! cargo bench -p ferritls-interop --bench openssl_matrix --no-default-features --features tls12  # 标量 + openssl 锚点
 //! cargo bench -p ferritls-interop --bench openssl_matrix                        # simd + simd+Ni + openssl 锚点
 //! ```
 //!

@@ -134,8 +134,8 @@ jobs:
       - name: Run tests (scalar fallback)
         run: |
           cargo test --locked -p ferritls-core --no-default-features
-          cargo test --locked -p ferritls-rustls --no-default-features
-          cargo test --locked -p ferritls-interop --no-default-features
+          cargo test --locked -p ferritls-rustls --no-default-features --features tls12
+          cargo test --locked -p ferritls-interop --no-default-features --features tls12
 
   test-ni:
     # Ni 后端全量腿：同一套 rustls/interop 测试在 AES-NI + SHA-NI 内核
@@ -145,7 +145,7 @@ jobs:
     # 因此先按 /proc/cpuinfo 探测；缺失时以 notice 显式跳过，连 checkout
     # 和 Rust 安装都不做。显式启用该变量时安装失败仍 hard panic。
     # 不得与 fips 构建叠加（core 拒绝一切安装）。
-    runs-on: codeberg-medium
+    runs-on: codeberg-small
     steps:
       - name: Detect AES-NI/CLMUL/SHA-NI
         id: ni
@@ -246,6 +246,7 @@ jobs:
       - run: cargo +1.88.0 check --locked --workspace --no-default-features
       - run: cargo +1.88.0 check --locked -p ferritls-core --no-default-features --features fips
       - run: cargo +1.88.0 check --locked -p ferritls-rustls --no-default-features --features fips
+      - run: cargo +1.88.0 check --locked -p ferritls-rustls --no-default-features --features tls12
 
   fuzz:
     runs-on: codeberg-medium
@@ -279,7 +280,7 @@ jobs:
           done
 
   deny:
-    runs-on: codeberg-medium
+    runs-on: codeberg-tiny
     steps:
       - uses: https://code.forgejo.org/actions/checkout@v4
         with:
@@ -300,7 +301,7 @@ jobs:
   # 依赖漏洞公告扫描：补上时间维度的扫描（公告可能发布于两次 push
   # 之间）。根 workspace 与 fuzz/（独立 workspace）各查一次。
   audit:
-    runs-on: codeberg-medium
+    runs-on: codeberg-tiny
     steps:
       - uses: https://code.forgejo.org/actions/checkout@v4
         with:
@@ -322,8 +323,11 @@ jobs:
         working-directory: fuzz
       - run: cargo audit --file fuzz/Cargo.lock
 
-  # 覆盖率度量（非门禁）：只覆盖两个发布库（interop 是测试宿主），
-  # lcov 作为 artifact 供下载；不接外部服务。
+  # 覆盖率度量（非门禁）：覆盖全部三个发布 crate（interop 是测试宿主）。
+  # core/rustls 用 --all-features（含 fips 路径）；backend 单独用默认
+  # features 跑——批准模式下 backend 的 install 路径会被 core 拒绝，
+  # 混在同一 feature 集合里会让 backend/src/lib.rs 大面积假未覆盖。
+  # 两轮以 --no-report 合并后统一出 lcov；不接外部服务。
   coverage:
     runs-on: codeberg-medium
     steps:
@@ -342,7 +346,15 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.1
       - name: Generate coverage (lcov)
-        run: cargo llvm-cov --locked -p ferritls-core -p ferritls-rustls --all-features --lcov --output-path lcov.info
+        run: |
+          # 两轮覆盖率合并：--no-report 保留 profraw，先 clean 避免旧产物
+          # 污染（cargo-llvm-cov README 的 multi-run 流程）。
+          cargo llvm-cov clean --workspace
+          # 第一轮：core/rustls 的 all-features（含 fips 路径）。
+          cargo llvm-cov --locked -p ferritls-core -p ferritls-rustls --all-features --no-report
+          # 第二轮：backend 默认 features（simd、非 fips），install 路径可执行。
+          cargo llvm-cov --locked -p ferritls-backend-x86_64 --no-report
+          cargo llvm-cov report --lcov --output-path lcov.info
       - name: Print summary to job log
         run: cargo llvm-cov report
       # 上游 actions/upload-artifact@v4 依赖 GitHub 的 artifact v2 API，
@@ -358,7 +370,7 @@ jobs:
   # registry 尚无 baseline 可比，故不在此扫描。
   semver-checks:
     if: forgejo.event_name == 'pull_request'
-    runs-on: codeberg-medium
+    runs-on: codeberg-tiny
     steps:
       - uses: https://code.forgejo.org/actions/checkout@v4
       - name: Install Rust
@@ -379,7 +391,7 @@ jobs:
   # 文档门禁：intra-doc 链接与 rustdoc 警告按错误处理（密码库的文档
   # 即安全说明的一部分）。
   docs:
-    runs-on: codeberg-small
+    runs-on: codeberg-tiny
     env:
       RUSTDOCFLAGS: -D warnings
     steps:

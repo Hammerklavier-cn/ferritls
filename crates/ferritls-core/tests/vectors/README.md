@@ -67,6 +67,6 @@ API 面内的拒绝路径。
 | 目录 | 来源 | 消费者 |
 |---|---|---|
 | `shs/`（2026-11） | NIST CAVP SHAVS/SHA3VS 字节导向官方 zip（SHA-2/SHA-3 LongMsg+Monte、SHAKE LongMsg；zip SHA-256 记于 docs/VECTOR-PROVENANCE.md），tools/extract_shavs.py 提取（hashlib 全量复算核对） | `tests/sha2.rs` / `tests/sha3.rs` |
-| `ccm/`（2026-11） | NIST SP800-38C CAVS 经 OpenSSL master 转载，tools/extract_ccmvs.py 提取 | `tests/ccm.rs` |
+| `ccm/`（2026-11） | NIST SP800-38C CAVS 经 OpenSSL master 转载（aes-128/aes-256），tools/extract_ccmvs.py 提取 | `tests/ccm.rs` |
 | `d2i/`（2026-11） | OpenSSL master `test/d2i-tests/` 10 文件（Apache-2.0；CVE 回归 + 非最小 INTEGER + 高 tag 号） | `tests/attacker_corpus.rs` |
 | `corpus/`（2026-11） | BoringSSL master fuzz corpus 精选 31 文件（ISC/dual；LibFuzzer 演化语料；逐文件钉住解析结果） | `tests/attacker_corpus.rs` |

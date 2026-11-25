@@ -8,9 +8,11 @@ mod common;
 
 use ferritls_core::ops;
 
-/// 默认进程态：AEAD 与哈希注册表均为空（install 从未被调用）。
+/// 默认进程态：AEAD（GCM/CCM）与哈希注册表均为空（install 从未被
+/// 调用）。
 #[test]
 fn registries_empty_before_install() {
     assert!(ops::installed_aead().is_none());
+    assert!(ops::installed_ccm().is_none());
     assert!(ops::installed_hash().is_none());
 }

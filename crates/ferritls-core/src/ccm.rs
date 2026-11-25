@@ -11,12 +11,13 @@
 //!     AEAD_AES_128_CCM，TLS 1.3 记录层使用）；
 //!   - [`Aes128Ccm8Tls`]：M=8、12 字节 nonce、L=3（RFC 8446 §B.5 的
 //!     AEAD_AES_128_CCM_8；非批准 TLS 套件，仅默认模式装配）。
-//! - 全参数空间 [`Aes128CcmAny`]：构造时选 M，调用时传任意合法长度
-//!   nonce（7..=13 字节）。M=4/6 标签强度低于 RFC 3610 作者建议
-//!   （≥ 8），仅为兼容既有协议而提供。
+//! - 全参数空间 [`Aes128CcmAny`] / [`Aes256CcmAny`]：构造时选 M，
+//!   调用时传任意合法长度 nonce（7..=13 字节）。M=4/6 标签强度低于
+//!   RFC 3610 作者建议（≥ 8），仅为兼容既有协议而提供。
 //!
-//! AES-192/256-CCM 未提供：无 TLS 消费者（TLS 1.3 套件表只有
-//! AES-128 两档），属显式省略。
+//! AES-256-CCM 供 TLS 1.2 的 RFC 6655 套件面（[`Aes256CcmAny`]），
+//! 与 AES-128 共用同一引擎、仅密钥调度不同；AES-192-CCM 无 TLS
+//! 消费者，属显式省略。
 //!
 //! 外部锚定：RFC 3610 §8 全部 24 个官方分组向量（M=8/L=2 与
 //! M=10/L=2，含 AAD 路径）经程序化提取（tools 流程同 RFC 8448：
@@ -26,14 +27,52 @@
 //! docs/VECTOR-PROVENANCE.md。上电自检覆盖（M5）。
 //!
 //! open 纪律同 gcm：**标签验证在返回任何明文前完成**，失败时解密
-//! 缓冲零化丢弃（CBC-MAC 的明文暂存缓冲一并零化）。
+//! 缓冲零化丢弃。
+//!
+//! 每个公开类型同时提供 `Vec` 便利 API（`seal`/`open`）与就地 API
+//!（`seal_in_place`/`open_in_place`，记录层热路径用，零额外分配）；
+//! 前者是后者的包装，两条入口共用同一引擎。
+//!
+//! `Aes128CcmAny`/`Aes256CcmAny` 经 [`crate::ops::installed_ccm`]
+//! 分发：未安装后端时直连软件引擎（零开销）；安装 AES-NI 后端后
+//! 新构造的实例走硬件执行核心（参数校验与标签比较仍在公开类型，
+//! 见 ops 模块文档）。
 
-use crate::aes::Aes128;
+use crate::aes::{Aes128, Aes256};
 use zeroize::Zeroize;
+
+/// CCM 引擎的 AES 块原语抽象：AES-128 与 AES-256 的 CCM 构造完全同构，
+/// 仅密钥调度不同。保持私有——公开 API 面按密钥长度类型化
+/// （[`Aes128CcmAny`] / [`Aes256CcmAny`]）。
+trait CcmAes {
+    fn ccm_encrypt_block(&self, block: &mut [u8; 16]);
+    fn ccm_encrypt_ctr_batch(&self, base: [u8; 16], n: usize, out: &mut [u8]);
+}
+
+impl CcmAes for Aes128 {
+    fn ccm_encrypt_block(&self, block: &mut [u8; 16]) {
+        Aes128::encrypt_block(self, block);
+    }
+
+    fn ccm_encrypt_ctr_batch(&self, base: [u8; 16], n: usize, out: &mut [u8]) {
+        Aes128::encrypt_ctr_batch(self, base, n, out);
+    }
+}
+
+impl CcmAes for Aes256 {
+    fn ccm_encrypt_block(&self, block: &mut [u8; 16]) {
+        Aes256::encrypt_block(self, block);
+    }
+
+    fn ccm_encrypt_ctr_batch(&self, base: [u8; 16], n: usize, out: &mut [u8]) {
+        Aes256::encrypt_ctr_batch(self, base, n, out);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 运行时引擎：标签长/nonce 长均为协议协商的**公开量**，分支与长度域
-// 计算不引入任何常数时间顾虑；秘密仅经 Aes128（ZeroizeOnDrop）持有。
+// 计算不引入任何常数时间顾虑；秘密仅经 [`CcmAes`] 实例（Aes128/Aes256，
+// 均 ZeroizeOnDrop）持有。
 // ---------------------------------------------------------------------------
 
 /// 参数校验：nonce ∈ 7..=13 字节（L = 15 − nonce ∈ [2,8]，RFC 3610
@@ -80,82 +119,87 @@ fn ctr_raw(nonce: &[u8], l: usize, counter: u32) -> [u8; 16] {
     block
 }
 
-fn ctr_block(aes: &Aes128, nonce: &[u8], l: usize, counter: u32) -> [u8; 16] {
+fn ctr_block<A: CcmAes>(aes: &A, nonce: &[u8], l: usize, counter: u32) -> [u8; 16] {
     let mut block = ctr_raw(nonce, l, counter);
-    aes.encrypt_block(&mut block);
+    aes.ccm_encrypt_block(&mut block);
     block
 }
 
-/// CTR 密钥流异或（P1 位切片批量路径，同 gcm.rs）。L ≤ 8 时最大块号
-/// ceil(2^(8L)/16) 在 u32 内不可能回绕。
-fn ctr_xor(aes: &Aes128, nonce: &[u8], l: usize, start: u32, data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; data.len()];
+/// CTR 密钥流就地异或（P1 位切片批量路径，同 gcm.rs）。L ≤ 8 时最大
+/// 块号 ceil(2^(8L)/16) 在 u32 内不可能回绕。
+fn ctr_xor_in_place<A: CcmAes>(aes: &A, nonce: &[u8], l: usize, start: u32, data: &mut [u8]) {
     let mut counter = start;
     let mut ks = [0u8; crate::aes::CTR_BATCH_BLOCKS * 16];
-    for (in_chunk, out_chunk) in data
-        .chunks(crate::aes::CTR_BATCH_BLOCKS * 16)
-        .zip(out.chunks_mut(crate::aes::CTR_BATCH_BLOCKS * 16))
-    {
-        let n = in_chunk.len().div_ceil(16);
-        aes.encrypt_ctr_batch(ctr_raw(nonce, l, counter), n, &mut ks);
-        let ks_slice = &ks[..out_chunk.len()];
-        for (o, (b, k)) in out_chunk.iter_mut().zip(in_chunk.iter().zip(ks_slice)) {
-            *o = b ^ k;
+    for chunk in data.chunks_mut(crate::aes::CTR_BATCH_BLOCKS * 16) {
+        let len = chunk.len();
+        let n = len.div_ceil(16);
+        aes.ccm_encrypt_ctr_batch(ctr_raw(nonce, l, counter), n, &mut ks);
+        for (o, k) in chunk.iter_mut().zip(&ks[..len]) {
+            *o ^= k;
         }
         counter = counter.wrapping_add(n as u32);
     }
-    out
 }
 
 /// CBC-MAC over B0 || 格式化 AAD || 明文（均补齐到 16 字节块）。
-fn cbc_mac(
-    aes: &Aes128,
+///
+/// 直接从输入切片逐块吸收——不做全量缓冲（旧形态把整段明文拷入
+/// 临时堆缓冲、用后零化；就地形态无堆明文副本，open 失败路径的
+/// 明文零化由调用方对解密缓冲执行）。
+fn cbc_mac<A: CcmAes>(
+    aes: &A,
     nonce: &[u8],
     l: usize,
     tag_len: usize,
     aad: &[u8],
     pt: &[u8],
 ) -> [u8; 16] {
-    let mut buf: Vec<u8> = Vec::with_capacity(16 + aad.len() + pt.len() + 32);
+    let mut t = [0u8; 16];
+    let mut absorb = |block: &[u8; 16]| {
+        let mut b = *block;
+        for i in 0..16 {
+            b[i] ^= t[i];
+        }
+        aes.ccm_encrypt_block(&mut b);
+        t = b;
+    };
+
     // B0: flags || nonce || 明文长度（L 字节 BE）；Flags 第 6 位
     // 为 Adata（RFC 3610 §2.2：64·Adata + 8·M' + L'）——带 AAD
-    // 时必须置位，否则与规范实现不互操作。
-    buf.push(b0_flags(tag_len, !aad.is_empty(), l));
-    buf.extend_from_slice(nonce);
-    // 明文长度用 L 字节 BE；seal/open 已拒绝超长度域的输入
-    //（L 可达 8，移位量至多 56——经 u64 展开以保 32 位目标可移植）
+    // 时必须置位，否则与规范实现不互操作。明文长度用 L 字节 BE；
+    // seal/open 已拒绝超长度域的输入（L 可达 8，移位量至多 56——
+    // 经 u64 展开以保 32 位目标可移植）。
+    let mut b0 = [0u8; 16];
+    b0[0] = b0_flags(tag_len, !aad.is_empty(), l);
+    b0[1..1 + nonce.len()].copy_from_slice(nonce);
     let plen = pt.len() as u64;
-    for i in (0..l).rev() {
-        buf.push((plen >> (8 * i)) as u8);
+    for i in 0..l {
+        b0[16 - l + i] = (plen >> (8 * (l - 1 - i))) as u8;
     }
+    absorb(&b0);
 
     // AAD 编码：2 字节长度 + 数据 + 补零（RFC 3610 §2.2，
     // len < 2^16-2^8）。**AAD 段在此独立补齐到 16 字节边界**
     //（add-auth-data 与 payload 各自补齐）——若与 payload 连续
     // 排列仅在末尾补一次，MAC 与规范实现（OpenSSL 等）不一致。
     if !aad.is_empty() {
-        buf.extend_from_slice(&(aad.len() as u16).to_be_bytes());
-        buf.extend_from_slice(aad);
-        let rem = buf.len() % 16;
-        if rem != 0 {
-            buf.resize(buf.len() + 16 - rem, 0);
+        let mut first = [0u8; 16];
+        first[..2].copy_from_slice(&(aad.len() as u16).to_be_bytes());
+        let n = aad.len().min(14);
+        first[2..2 + n].copy_from_slice(&aad[..n]);
+        absorb(&first);
+        for chunk in aad[n..].chunks(16) {
+            let mut block = [0u8; 16];
+            block[..chunk.len()].copy_from_slice(chunk);
+            absorb(&block);
         }
     }
 
-    buf.extend_from_slice(pt);
-
-    let mut t = [0u8; 16];
-    for chunk in buf.chunks(16) {
+    for chunk in pt.chunks(16) {
         let mut block = [0u8; 16];
         block[..chunk.len()].copy_from_slice(chunk);
-        for i in 0..16 {
-            block[i] ^= t[i];
-        }
-        aes.encrypt_block(&mut block);
-        t = block;
+        absorb(&block);
     }
-    // buf 缓冲过明文（open 路径的失败分支尤甚）——用后零化丢弃
-    buf.zeroize();
     t
 }
 
@@ -167,53 +211,44 @@ fn tag_finish(t: &mut [u8; 16], s0: &[u8; 16], tag_len: usize) {
     }
 }
 
-fn seal_core(
-    aes: &Aes128,
+/// 软件密封引擎。参数校验（nonce/长度域/tag_out 长度）由公开类型
+/// 完成——`l` 为已校验的 15 − nonce.len()。
+fn seal_in_place_core<A: CcmAes>(
+    aes: &A,
     nonce: &[u8],
+    l: usize,
     tag_len: usize,
     aad: &[u8],
-    plaintext: &[u8],
-) -> Result<Vec<u8>, crate::Error> {
-    let l = validate_params(nonce.len(), tag_len)?;
-    check_length_domain(l, plaintext.len(), aad.len())?;
-    let mut t = cbc_mac(aes, nonce, l, tag_len, aad, plaintext);
-    let ct = ctr_xor(aes, nonce, l, 1, plaintext);
+    buf: &mut [u8],
+    tag_out: &mut [u8],
+) {
+    let mut t = cbc_mac(aes, nonce, l, tag_len, aad, buf);
+    ctr_xor_in_place(aes, nonce, l, 1, buf);
     let s0 = ctr_block(aes, nonce, l, 0);
     tag_finish(&mut t, &s0, tag_len);
-    let mut out = ct;
-    out.extend_from_slice(&t[..tag_len]);
-    Ok(out)
+    tag_out.copy_from_slice(&t[..tag_len]);
 }
 
-fn open_core(
-    aes: &Aes128,
+/// 软件打开引擎（参数校验同 [`seal_in_place_core`]）。
+fn open_in_place_core<A: CcmAes>(
+    aes: &A,
     nonce: &[u8],
+    l: usize,
     tag_len: usize,
     aad: &[u8],
-    ct_and_tag: &[u8],
-) -> Result<Vec<u8>, crate::Error> {
-    let l = validate_params(nonce.len(), tag_len)?;
-    if ct_and_tag.len() < tag_len {
-        return Err(crate::Error::VerificationFailed);
-    }
-    // 密文长度受同一长度域约束（超出必非本模块产物）；校验先于任何
-    // AES 运算。
-    if l < 8 && ct_and_tag.len() - tag_len >= 1usize << (8 * l) {
-        return Err(crate::Error::VerificationFailed);
-    }
-    let split = ct_and_tag.len() - tag_len;
-    let (ct, tag) = ct_and_tag.split_at(split);
-
-    let mut pt = ctr_xor(aes, nonce, l, 1, ct);
-    let mut t = cbc_mac(aes, nonce, l, tag_len, aad, &pt);
+    buf: &mut [u8],
+    tag: &[u8],
+) -> Result<(), crate::Error> {
+    ctr_xor_in_place(aes, nonce, l, 1, buf);
+    let mut t = cbc_mac(aes, nonce, l, tag_len, aad, buf);
     let s0 = ctr_block(aes, nonce, l, 0);
     tag_finish(&mut t, &s0, tag_len);
     if crate::ct::ct_eq(&t[..tag_len], tag) {
-        Ok(pt)
+        Ok(())
     } else {
         // 失败路径：解出的"明文"（攻击者翻转 tag 字节时即为真实明文）
         // 对齐 gcm 的纪律零化后再丢弃
-        pt.zeroize();
+        buf.zeroize();
         Err(crate::Error::VerificationFailed)
     }
 }
@@ -227,10 +262,30 @@ fn open_core(
 ///
 /// M=4/6 的完整性标签弱于 RFC 3610 作者建议（≥ 8），仅为兼容既有
 /// 协议提供；TLS 批准套件面（SP 800-52r2）只使用 M=16（见模块头）。
-#[derive(Clone)]
+///
+/// 执行核心取自当前安装的 CCM 后端（[`crate::ops::installed_ccm`]；
+/// 未安装 → 软件直连）；进程内安装新后端不影响已构造的实例。
 pub struct Aes128CcmAny {
-    aes: Aes128,
+    inner: CcmInner128,
     tag_len: usize,
+}
+
+/// 执行核心：软件直连或已安装后端的 trait 对象。
+enum CcmInner128 {
+    Soft(Aes128),
+    Ext(Box<dyn crate::ops::AeadCcm>),
+}
+
+impl Clone for Aes128CcmAny {
+    fn clone(&self) -> Self {
+        Self {
+            inner: match &self.inner {
+                CcmInner128::Soft(aes) => CcmInner128::Soft(aes.clone()),
+                CcmInner128::Ext(core) => CcmInner128::Ext(core.clone_box()),
+            },
+            tag_len: self.tag_len,
+        }
+    }
 }
 
 impl Aes128CcmAny {
@@ -247,39 +302,265 @@ impl Aes128CcmAny {
         if !(4..=16).contains(&tag_len) || !tag_len.is_multiple_of(2) {
             return Err(crate::Error::InvalidInput);
         }
-        Ok(Self {
-            aes: Aes128::new(key),
-            tag_len,
-        })
+        let inner = match crate::ops::installed_ccm() {
+            Some(backend) => CcmInner128::Ext(backend.aes128_ccm(key, tag_len)),
+            None => CcmInner128::Soft(Aes128::new(key)),
+        };
+        Ok(Self { inner, tag_len })
     }
 
     /// 加密：返回 `密文 || 标签`（标签 `tag_len` 字节）。
     ///
     /// `nonce` 长度必须为 7..=13 字节；长度域限制见内部 `check_length_domain`。
+    /// [`Self::seal_in_place`] 的便利包装（一次分配 + 拷贝）。
     pub fn seal(
         &self,
         nonce: &[u8],
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, crate::Error> {
-        seal_core(&self.aes, nonce, self.tag_len, aad, plaintext)
+        let mut out = plaintext.to_vec();
+        let mut tag = [0u8; 16];
+        self.seal_in_place(nonce, aad, &mut out, &mut tag[..self.tag_len])?;
+        out.extend_from_slice(&tag[..self.tag_len]);
+        Ok(out)
+    }
+
+    /// 就地加密：`buf` 明文输入、密文输出（长度不变），M 字节标签
+    /// 写入 `tag_out`（长度必须恰为构造时的 `tag_len`，否则
+    /// [`Error::InvalidInput`](crate::Error)）。nonce/长度域校验同
+    /// [`Self::seal`]。
+    pub fn seal_in_place(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag_out: &mut [u8],
+    ) -> Result<(), crate::Error> {
+        let l = validate_params(nonce.len(), self.tag_len)?;
+        check_length_domain(l, buf.len(), aad.len())?;
+        if tag_out.len() != self.tag_len {
+            return Err(crate::Error::InvalidInput);
+        }
+        match &self.inner {
+            CcmInner128::Soft(aes) => {
+                seal_in_place_core(aes, nonce, l, self.tag_len, aad, buf, tag_out);
+                Ok(())
+            }
+            CcmInner128::Ext(core) => {
+                core.seal(nonce, aad, buf, tag_out);
+                Ok(())
+            }
+        }
     }
 
     /// 解密并验证；失败统一返回
     /// [`Error::VerificationFailed`](crate::Error::VerificationFailed)。
+    /// [`Self::open_in_place`] 的便利包装。
     pub fn open(
         &self,
         nonce: &[u8],
         aad: &[u8],
         ct_and_tag: &[u8],
     ) -> Result<Vec<u8>, crate::Error> {
-        open_core(&self.aes, nonce, self.tag_len, aad, ct_and_tag)
+        if ct_and_tag.len() < self.tag_len {
+            return Err(crate::Error::VerificationFailed);
+        }
+        let (ct, tag) = ct_and_tag.split_at(ct_and_tag.len() - self.tag_len);
+        let mut pt = ct.to_vec();
+        self.open_in_place(nonce, aad, &mut pt, tag)?;
+        Ok(pt)
+    }
+
+    /// 就地解密并验证：`buf` 密文输入、明文输出（长度不变），`tag`
+    /// 为收到的 M 字节标签。先验后出：验证失败时 `buf` 被零化。
+    pub fn open_in_place(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), crate::Error> {
+        let l = validate_params(nonce.len(), self.tag_len)?;
+        if tag.len() != self.tag_len {
+            return Err(crate::Error::VerificationFailed);
+        }
+        // 密文长度受同一长度域约束（超出必非本模块产物）；校验先于
+        // 任何 AES 运算。
+        if l < 8 && buf.len() >= 1usize << (8 * l) {
+            return Err(crate::Error::VerificationFailed);
+        }
+        match &self.inner {
+            CcmInner128::Soft(aes) => {
+                open_in_place_core(aes, nonce, l, self.tag_len, aad, buf, tag)
+            }
+            CcmInner128::Ext(core) => {
+                let mut computed = [0u8; 16];
+                core.open_compute_tag(nonce, aad, buf, &mut computed[..self.tag_len]);
+                if crate::ct::verify_tag(&computed[..self.tag_len], tag).is_err() {
+                    buf.zeroize();
+                    return Err(crate::Error::VerificationFailed);
+                }
+                Ok(())
+            }
+        }
     }
 }
 
 impl std::fmt::Debug for Aes128CcmAny {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Aes128CcmAny")
+            .field("tag_len", &self.tag_len)
+            .finish()
+    }
+}
+
+/// AES-256-CCM，标签长度运行时可配的全参数实例（RFC 3610 完整参数
+/// 空间：M ∈ {4,6,8,10,12,14,16}，nonce 7..=13 字节）。
+///
+/// TLS 1.2 的 RFC 6655 套件面（`TLS_ECDHE_ECDSA_WITH_AES_256_CCM*`）
+/// 使用本类型（M=16/M=8、12 字节 nonce）；与 [`Aes128CcmAny`] 共用
+/// 同一引擎，仅 AES 密钥调度不同。执行核心分发语义同
+/// [`Aes128CcmAny`]。
+pub struct Aes256CcmAny {
+    inner: CcmInner256,
+    tag_len: usize,
+}
+
+/// 执行核心：软件直连或已安装后端的 trait 对象。
+enum CcmInner256 {
+    Soft(Aes256),
+    Ext(Box<dyn crate::ops::AeadCcm>),
+}
+
+impl Clone for Aes256CcmAny {
+    fn clone(&self) -> Self {
+        Self {
+            inner: match &self.inner {
+                CcmInner256::Soft(aes) => CcmInner256::Soft(aes.clone()),
+                CcmInner256::Ext(core) => CcmInner256::Ext(core.clone_box()),
+            },
+            tag_len: self.tag_len,
+        }
+    }
+}
+
+impl Aes256CcmAny {
+    /// 密钥字节数。
+    pub const KEY_LEN: usize = 32;
+
+    /// 本算法在 FIPS 140-3 下的批准状态：SP 800-38C 对全部受支持
+    /// M 值批准（TLS 批准套件面只使用 M=16）。
+    pub const APPROVAL: crate::Approval = crate::Approval::Approved;
+
+    /// 构造：`tag_len` 必须 ∈ {4,6,8,10,12,14,16}，否则返回
+    /// [`Error::InvalidInput`](crate::Error)。
+    pub fn new(key: &[u8; 32], tag_len: usize) -> Result<Self, crate::Error> {
+        if !(4..=16).contains(&tag_len) || !tag_len.is_multiple_of(2) {
+            return Err(crate::Error::InvalidInput);
+        }
+        let inner = match crate::ops::installed_ccm() {
+            Some(backend) => CcmInner256::Ext(backend.aes256_ccm(key, tag_len)),
+            None => CcmInner256::Soft(Aes256::new(key)),
+        };
+        Ok(Self { inner, tag_len })
+    }
+
+    /// 加密：返回 `密文 || 标签`（标签 `tag_len` 字节）。
+    ///
+    /// `nonce` 长度必须为 7..=13 字节；长度域限制同
+    /// [`Aes128CcmAny::seal`]。[`Self::seal_in_place`] 的便利包装。
+    pub fn seal(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, crate::Error> {
+        let mut out = plaintext.to_vec();
+        let mut tag = [0u8; 16];
+        self.seal_in_place(nonce, aad, &mut out, &mut tag[..self.tag_len])?;
+        out.extend_from_slice(&tag[..self.tag_len]);
+        Ok(out)
+    }
+
+    /// 就地加密（语义同 [`Aes128CcmAny::seal_in_place`]）。
+    pub fn seal_in_place(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag_out: &mut [u8],
+    ) -> Result<(), crate::Error> {
+        let l = validate_params(nonce.len(), self.tag_len)?;
+        check_length_domain(l, buf.len(), aad.len())?;
+        if tag_out.len() != self.tag_len {
+            return Err(crate::Error::InvalidInput);
+        }
+        match &self.inner {
+            CcmInner256::Soft(aes) => {
+                seal_in_place_core(aes, nonce, l, self.tag_len, aad, buf, tag_out);
+                Ok(())
+            }
+            CcmInner256::Ext(core) => {
+                core.seal(nonce, aad, buf, tag_out);
+                Ok(())
+            }
+        }
+    }
+
+    /// 解密并验证；失败统一返回
+    /// [`Error::VerificationFailed`](crate::Error::VerificationFailed)。
+    /// [`Self::open_in_place`] 的便利包装。
+    pub fn open(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        ct_and_tag: &[u8],
+    ) -> Result<Vec<u8>, crate::Error> {
+        if ct_and_tag.len() < self.tag_len {
+            return Err(crate::Error::VerificationFailed);
+        }
+        let (ct, tag) = ct_and_tag.split_at(ct_and_tag.len() - self.tag_len);
+        let mut pt = ct.to_vec();
+        self.open_in_place(nonce, aad, &mut pt, tag)?;
+        Ok(pt)
+    }
+
+    /// 就地解密并验证（语义同 [`Aes128CcmAny::open_in_place`]）。
+    pub fn open_in_place(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), crate::Error> {
+        let l = validate_params(nonce.len(), self.tag_len)?;
+        if tag.len() != self.tag_len {
+            return Err(crate::Error::VerificationFailed);
+        }
+        if l < 8 && buf.len() >= 1usize << (8 * l) {
+            return Err(crate::Error::VerificationFailed);
+        }
+        match &self.inner {
+            CcmInner256::Soft(aes) => {
+                open_in_place_core(aes, nonce, l, self.tag_len, aad, buf, tag)
+            }
+            CcmInner256::Ext(core) => {
+                let mut computed = [0u8; 16];
+                core.open_compute_tag(nonce, aad, buf, &mut computed[..self.tag_len]);
+                if crate::ct::verify_tag(&computed[..self.tag_len], tag).is_err() {
+                    buf.zeroize();
+                    return Err(crate::Error::VerificationFailed);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Aes256CcmAny {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Aes256CcmAny")
             .field("tag_len", &self.tag_len)
             .finish()
     }
@@ -333,6 +614,18 @@ macro_rules! ccm_impl {
                 self.any.seal(nonce, aad, plaintext)
             }
 
+            /// 就地加密（语义同 [`Aes128CcmAny::seal_in_place`]；
+            /// `tag_out` 长度必须恰为 [`Self::TAG_LEN`]）。
+            pub fn seal_in_place(
+                &self,
+                nonce: &[u8; $nonce_len],
+                aad: &[u8],
+                buf: &mut [u8],
+                tag_out: &mut [u8],
+            ) -> Result<(), crate::Error> {
+                self.any.seal_in_place(nonce, aad, buf, tag_out)
+            }
+
             /// 解密并验证；失败统一返回
             /// [`Error::VerificationFailed`](crate::Error::VerificationFailed)。
             pub fn open(
@@ -342,6 +635,17 @@ macro_rules! ccm_impl {
                 ct_and_tag: &[u8],
             ) -> Result<Vec<u8>, crate::Error> {
                 self.any.open(nonce, aad, ct_and_tag)
+            }
+
+            /// 就地解密并验证（语义同 [`Aes128CcmAny::open_in_place`]）。
+            pub fn open_in_place(
+                &self,
+                nonce: &[u8; $nonce_len],
+                aad: &[u8],
+                buf: &mut [u8],
+                tag: &[u8],
+            ) -> Result<(), crate::Error> {
+                self.any.open_in_place(nonce, aad, buf, tag)
             }
         }
 
@@ -376,6 +680,21 @@ ccm_impl!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 公开实例必须保持 `UnwindSafe`/`RefUnwindSafe`：CCM 执行核心
+    /// 经 `Box<dyn AeadCcm>` 持有，trait 对象默认不携带 auto trait。
+    /// 防线针对 0.9.1 → 0.9.2 的 `auto_trait_impl_removed`
+    /// （semver-checks 会要求 0.10，而这是实现细节回归，非 API 破坏）。
+    #[test]
+    fn public_types_keep_unwind_safety() {
+        fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+
+        assert_unwind_safe::<Aes128CcmAny>();
+        assert_unwind_safe::<Aes256CcmAny>();
+        assert_unwind_safe::<Aes128Ccm>();
+        assert_unwind_safe::<Aes128CcmTls>();
+        assert_unwind_safe::<Aes128Ccm8Tls>();
+    }
 
     #[test]
     fn round_trip_and_tamper() {

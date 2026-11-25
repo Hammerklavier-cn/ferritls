@@ -1,6 +1,6 @@
 # ferritls 架构
 
-本文描述模块分层、数据流与 Ops 后端分发模式。M0–M7 与 M8.1–M8.5 已
+本文描述模块分层、数据流与 Ops 后端分发模式。M0–M7 与 M8.1–M8.6 已
 全部落地（无 `todo!()` 残留）。改架构先改本文（AGENTS.md 规则 9）。
 
 ## 1. crate 分层与依赖方向
@@ -43,16 +43,19 @@
   （`*-no-provider` feature）与 ferritls 被 Cargo 统一到同一 rustls
   实例，由 interop `tests/reqwest.rs` 回环握手守护。
 
-## 2. rustls 接口映射表（0.23.45）
+## 2. rustls 接口映射表（0.23.46）
 
 | rustls 需要的东西 | ferritls 提供 | 备注 |
 |---|---|---|
-| `cipher_suites: Vec<SupportedCipherSuite>` | `cipher::all_tls13_suites()` | 5 个 TLS 1.3 套件（CCM_8 仅默认模式）；批准模式 3 个 |
+| `cipher_suites: Vec<SupportedCipherSuite>` | `cipher::all_tls13_suites()` +（`tls12` feature，默认）`tls12::all_tls12_suites()` | 5 个 TLS 1.3 + 10 个 TLS 1.2 套件（CCM_8 仅默认模式）；批准模式 3 + 6 |
 | `Tls13CipherSuite.hash_provider` | 包装 `core::sha2` 为 `crypto::Hash` | 块长/输出长 + reset/update/finish |
 | `Tls13CipherSuite.hkdf_provider` | `crypto::tls13::HkdfUsingHmac` + 包装的 `crypto::hmac::Hmac` | **复用 rustls 辅助器**，不手写密钥调度 |
-| `Tls13CipherSuite.aead_alg` | 包装 `core::gcm`/`ccm`/`chacha20poly1305` 为 `Tls13AeadAlgorithm` | `extract_keys` 支持 key exporter（GCM/ChaCha20；CCM 两档因 rustls `ConnectionTrafficSecrets` 无对应变体返回 `UnsupportedOperationError`） |
+| `Tls13CipherSuite.aead_alg` | 包装 `core::gcm`/`ccm`/`chacha20poly1305` 为 `Tls13AeadAlgorithm` | 记录层走 core 就地 API（`seal_in_place`/`open_in_place`，零中间 Vec）；`extract_keys` 支持 key exporter（GCM/ChaCha20；CCM 两档因 rustls `ConnectionTrafficSecrets` 无对应变体返回 `UnsupportedOperationError`） |
 | `Tls13CipherSuite.quic` | `quic::{QuicAes128Gcm,QuicAes256Gcm,QuicChacha20Poly1305}`（CCM 两档均 `None`） | PacketKey：nonce = IV⊕pn、先验后出；HeaderProtectionKey：AES-ECB / ChaCha20 单块掩码（RFC 9001 §5.3/§5.4）；multipath `for_path` 同式；向量锚 RFC 9001 §A.2/A.3/A.5 |
-| `kx_groups: &[&dyn SupportedKxGroup]` | `kx::{X25519,SecP256R1,SecP384R1,X25519MLKEM768,Mlkem512,Mlkem768,Mlkem1024}` | 经典 ECDH 用默认 `start_and_complete`；混合组（0x11EC）与纯 ML-KEM 组（0x0200–0x0202）覆写（KEM 数据依赖：服务端封装 + FIPS 203 §7.2 封装密钥检查） |
+| `Tls12CipherSuite.prf_provider` | `crypto::tls12::PrfUsingHmac` + 包装的 `crypto::hmac::Hmac` | 复用 rustls 辅助器；EMS（RFC 7627）/重协商/key block 由 rustls 内部处理；AES-CCM 套件按 RFC 6655 §3 固定 HMAC-SHA-256（含 AES-256-CCM/CCM_8），AES-256-GCM 才用 SHA-384 |
+| `Tls12CipherSuite.sign` | `TLS12_{ECDSA,RSA}_SCHEMES`；批准模式 ECDSA 用 `TLS12_ECDSA_FIPS_SCHEMES`（无 Ed25519） | TLS 1.2 的 ServerKeyExchange/CertificateVerify 方案取自套件级清单（rustls `resolve_sig_schemes`），与 TLS 1.3 的 provider 级算法表不同；批准子集的 4 个 ECDSA 套件因此是独立静态实例 |
+| `Tls12CipherSuite.aead_alg` | 包装 `core::gcm`/`ccm`/`chacha20poly1305` 为 `Tls12AeadAlgorithm` | 记录层 RFC 5246：GCM/CCM 4 B salt + 8 B explicit nonce（记录携带 nonce[4..]；nonce 末 8 B 为 key-block extra⊕seq）、ChaCha IV⊕seq；就地密封/解密，EIV 解密经 `into_plain_message_range` 零回拷返回明文（rustls aws-lc-rs provider 同款）；`key_block_shape`；`extract_keys` GCM/ChaCha 映射、CCM 恒 `Err` |
+| `kx_groups: &[&dyn SupportedKxGroup]` | `kx::{X25519,SecP256R1,SecP384R1,X25519MLKEM768,Mlkem512,Mlkem768,Mlkem1024}` | 经典 ECDH 用默认 `start_and_complete`；混合组（0x11EC）与纯 ML-KEM 组（0x0200–0x0202）覆写（KEM 数据依赖：服务端封装 + FIPS 203 §7.2 封装密钥检查）；PQ 组经 `usable_for_version` 仅 TLS 1.3 |
 | `ActiveKeyExchange` | `kx::Active*` 持有 core 的 ECDH/ML-KEM 私钥 | `complete` 消费 `Box<Self>`（混合组客户端在此解封装） |
 | `signature_verification_algorithms` | `verify::SUPPORTED_ALGORITHMS` | webpki 消费；TLS 1.3 每 scheme 取首项；webpki 传裸 key_value（无 SPKI 包装），core `VerifyKey` 构造器按裸格式定义、适配层透传 |
 | `secure_random` | `random::SystemRandom` → core `entropy`/`drbg` | 批准模式走 DRBG |
@@ -70,8 +73,9 @@ ClientHello.random ──SecureRandom::fill──► core::drbg（批准模式�
 ```
 
 core 内部再经 `ops` 分发（§4）：上图箭头默认落在软件直连路径；应用
-显式安装硬件后端后 AES-GCM/SHA-256 的执行核心被替换，公开 API 与
-trait 装配不变。
+显式安装硬件后端后 AES-GCM/AES-CCM/SHA-256 的执行核心被替换，公开
+API 与 trait 装配不变。记录层（TLS 1.3/1.2 与 QUIC）一律走 core 的
+就地 AEAD API（`seal_in_place`/`open_in_place`），每记录零中间 Vec。
 
 ## 4. Ops 后端分发模式（硬件加速的唯一入口）
 
@@ -101,6 +105,22 @@ pub fn install(backend: &'static dyn AeadOps) -> Result<(), Error>;
 /// 未安装 → None（公开类型据此走零开销软件直连分支）。
 pub fn installed_aead() -> Option<&'static dyn AeadOps>;
 
+// AES-CCM 侧同构（对象分发）：M 构造期固定，nonce 长度/长度域由
+// 公开类型校验后分发；标签经 tag_out 切片传递（运行时 M）。
+// 独立注册表——CCM 只需 AES-NI（无 CLMUL 亦可装配）。
+pub trait AeadCcm: Send + Sync {
+    fn seal(&self, nonce: &[u8], aad: &[u8], buf: &mut [u8], tag_out: &mut [u8]);
+    fn open_compute_tag(&self, nonce: &[u8], aad: &[u8], buf: &mut [u8], tag_out: &mut [u8]);
+    fn clone_box(&self) -> Box<dyn AeadCcm>;
+}
+pub trait AeadCcmOps: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn aes128_ccm(&self, key: &[u8; 16], tag_len: usize) -> Box<dyn AeadCcm>;
+    fn aes256_ccm(&self, key: &[u8; 32], tag_len: usize) -> Box<dyn AeadCcm>;
+}
+pub fn install_ccm(backend: &'static dyn AeadCcmOps) -> Result<(), Error>;
+pub fn installed_ccm() -> Option<&'static dyn AeadCcmOps>;
+
 // SHA-256 侧为函数分发（对象分发曾因 HKDF 短命实例 +2.3% 被零回归门
 // 否决）：后端不携带实例状态，只交出块压缩函数。
 pub type Sha256Compress = fn(h: &mut [u32; 8], block: &[u8; 64]);
@@ -129,8 +149,11 @@ pub fn install_hash(backend: &'static dyn HashOps) -> Result<(), Error>;
    `#[target_feature]` 并在其上下文内直调 intrinsic**——从无 feature
    上下文调用不得内联，会吃光硬件收益（实测 SHA-NI 反而慢 ~20%、
    AES 侧 103 处真实 callq，直调化后清零，见 BENCHMARKS §5.1/§5.2）。
-5. 未接后端的原语（CCM/ChaCha20-Poly1305/ECDH/签名）保持软件直通；
+5. 未接后端的原语（ChaCha20-Poly1305/ECDH/签名）保持软件直通；
    其 Ops trait 随对应硬件后端排期**同步定义**，禁止预写无用 trait。
+   AES-CCM 已接 AES-NI 后端（`AeadCcmOps`，TLS 1.2 性能轮）：CBC-MAC
+   串行 AESENC 链 + CTR 4 块交错；TLS 1.2 的 CCM×4 与 TLS 1.3 的
+   CCM×2 套件在安装后走硬件路径。
 6. **软件后端自身的性能重构**（P1/P2 的批量 XOR / 位切片 /
    `core::simd` 路径等）不经 ops 分发——属常规维护，公开 API 不变；
    ops 仅服务边界外硬件后端 crate（AGENTS §5.5）。GHASH 的 H 倍数表

@@ -26,7 +26,8 @@
 | CI 迁移 | GitHub Actions → Codeberg/Forgejo Actions（`.forgejo/workflows/ci.yml`）；只保留 Linux x86_64，Windows/macOS 退出 CI；按 `codeberg-tiny`/`small`/`medium` 硬限制分配 job | 完成（2026-11-06） |
 | CI 迁移首轮修正 | 托管 runner 无 SHA-NI → Ni 腿按 `/proc/cpuinfo` 显式跳过；`test-avx`/`test-variants` 固定 medium；artifact 改用 Forgejo 补丁版 upload-artifact（上游 v4 报 GHES 错误）；`cargo-semver-checks` 改预编译安装（源码编译超时） | 完成（2026-11-06） |
 | CI 测试拆分 | `test-variants` 拆为 `test-scalar` / `test-ni` / `bench-build`，各自独占 runner，避免同一 runner 连续编译标量、默认/Ni、bench 三套配置超过 10 分钟 | 完成（2026-11-08） |
-| M8 余项 | TLS 1.2 / aarch64 后端；候选 X448 / P-521 / Ed448 | **未排期** |
+| M8.6 | TLS 1.2（10 AEAD 套件，`tls12` 默认开启） | 完成（2026-11-21） |
+| M8 余项 | aarch64 后端；候选 X448 / P-521 / Ed448 | **未排期** |
 
 ## 测试完备性轮（完成 2026-11-05）
 
@@ -74,8 +75,8 @@ docs/VECTOR-PROVENANCE.md「2026-11-05 修订说明」），补齐测试面并�
   适配器 KAT、QUIC AES-256 全路径、verify.rs alg-ID 表与 pki-types
   `alg-*.der` 权威字节逐字节一致（12/12）。
 - interop（+12）：损坏/截断记录失败路径（驱动 MessageDecrypter 短
-  记录 guard，DecryptError→bad_record_mac 钉住）、TLS 1.2-only 拒绝、
-  CCM 数据面/恢复/secret 提取 Err 面。
+  记录 guard，DecryptError→bad_record_mac 钉住）、TLS 1.2-only 协商
+  （M8.6 已从拒绝翻转为成功）、CCM 数据面/恢复/secret 提取 Err 面。
 
 **依赖安全补丁（lock-only）**：RUSTSEC-2026-0382（rustls-webpki
 0.103.15 → 0.103.16）与 RUSTSEC-2026-0346/0347/0348/0349（rustls
@@ -177,9 +178,9 @@ AMD Ryzen 9 7900X）：
 
 余项（动手前先补写出口条件）：
 
-- **TLS 1.2**：`tls12` feature、PRF（复用 rustls `PrfUsingHmac`）、
-  ECDHE-GCM 套件（SP 800-52r2 部署面需要）。
 - **aarch64 后端**：NEON/FEAT_AES 等，对齐 x86_64 后端的 ops 模式。
+
+TLS 1.2 已细化为 M8.6（见下）。
 
 ### 候选余项（未排期；动手前先按本条目细化并补全出口条件）
 
@@ -269,6 +270,125 @@ interop 内存 QUIC 回环：ferritls↔ferritls 三套件 + ferritls↔ring
 双向交叉全绿（三级密钥切换、ALPN、transport parameters、
 export_keying_material、1-RTT 密钥更新）。KeyChange 时序与逐包投递
 的 harness 要点记录于 AGENTS.md §4 与实现级注记。
+
+### M8.6 — TLS 1.2（完成，2026-11-21）
+
+决策：套件面取**全 AEAD 10 套件**；`tls12` feature **默认开启**
+（转发 `rustls/tls12`，`default-features = false` 可退出）。不做 CBC
+（rustls `KeyBlockShape` 不支持非零 mac_key_length，且 SP 800-52r2
+禁 CBC）、不做 DHE/RSA 密钥传输（rustls 仅 ECDHE）。
+
+套件面（10）：
+
+- GCM×4：`TLS_ECDHE_RSA/ECDSA_WITH_AES_128_GCM_SHA256`、
+  `..._WITH_AES_256_GCM_SHA384`；
+- ChaCha×2（仅默认模式）：
+  `TLS_ECDHE_RSA/ECDSA_WITH_CHACHA20_POLY1305_SHA256`（RFC 7905）；
+- CCM×4（仅 ECDSA，RFC 6655/7251）：
+  `TLS_ECDHE_ECDSA_WITH_AES_128/256_CCM` 与 `..._CCM_8`；CCM_8 仅默认
+  模式（8 字节标签不在 SP 800-52r2 面）。
+- 批准模式 = GCM×4 + AES-128/256-CCM M=16（6 套件）。
+
+复用事实（已核 rustls 0.23.46 源码）：
+
+- PRF 经 `crypto::tls12::PrfUsingHmac` 包装现有 HMAC-SHA256/384 适配，
+  不手写密钥调度；EMS（RFC 7627）、重协商、key block 派生、会话恢复
+  均在 rustls 内部，provider 只供 PRF + AEAD。
+- 记录层 helper `make_tls12_aad`、`Nonce::new`、`KeyBlockShape` 为公开
+  API；`MAX_FRAGMENT_LEN` 是 rustls 内部常量，适配层按 RFC 5246
+  §6.2.1 使用 16384。
+- 签名适配已覆盖 TLS 1.2 全部方案（RSA-PSS/PKCS#1 × SHA-256/384/512、
+  ECDSA P-256/384、Ed25519）；webpki 验证表已含 RSA PKCS#1
+  SHA-256/384/512——两者零改动。
+- rustls 的 ring/aws-lc provider 均未装配 TLS 1.2 CCM（枚举
+  0xc0ac–0xc0af 无实现）——CCM 无 rustls 参照实现。
+
+工作分解：
+
+1. **core（边界内）**：CCM 引擎经私有 trait 泛化到 AES-128/256，新增
+   `Aes256CcmAny`（`Aes128CcmAny` 公开 API 不变）；NIST CCMVS AES-256
+   向量入库 + 全 M 矩阵 + 自检 KAT。AES-128 既有向量一行不改全绿 =
+   回归 oracle。
+2. **适配层**：新 `tls12.rs`（`#[cfg(feature = "tls12")]`）——TLS 1.2
+   AEAD（GCM/CCM：4B salt + 8B explicit nonce、`make_tls12_aad`、保留
+   记录 typ/version；ChaCha：12B IV XOR seq）、`key_block_shape`、
+   `extract_keys`（GCM/ChaCha 映射，CCM 恒 `Err`）、10 套件静态表与
+   批准子集。
+3. **前置修复（kx.rs）**：X25519MLKEM768 与纯 ML-KEM 三组补
+   `usable_for_version`（仅 TLS 1.3）——rustls 默认实现为全版本可用，
+   不补会把 PQ 组放进 TLS 1.2 的 supported_groups。
+4. **workspace/interop**：`tls12` feature 按 `["rustls/tls12"]` 转发；
+   interop 默认启用；标量腿改
+   `--no-default-features --features tls12` 保留覆盖（同步
+   `tools/bench_matrix.py` 与 CI `test-scalar`）。
+
+测试与出口条件：
+
+- core：CCMVS AES-256 逐字节核对 + AES-128 全量回归绿。
+- 适配层：PRF KAT（IETF TLS 邮件列表向量，同 rustls testdata
+  `prf-result.1/3`）；GCM/ChaCha 记录字节对 ring 差分（同 key/iv/seq
+  → 同记录）；PQ 组 TLS 1.2 门负例。
+- interop：TLS 1.2 矩阵 ferritls↔ferritls 全 10 套件、ferritls↔ring
+  GCM/ChaCha；CCM 以 OpenSSL 互操作仲裁（linux-gated）+ core 层
+  CCMVS 兜底；mTLS、会话恢复、key log、损坏/截断记录失败路径各加
+  TLS 1.2 腿；`negotiation.rs` 的 TLS1.2-only 拒绝测试翻转为成功。
+- 命令：`cargo test --workspace`（默认 simd+tls12）、
+  `cargo test -p ferritls-core --no-default-features`、
+  `cargo test -p ferritls-interop --no-default-features --features tls12`、
+  `cargo test -p ferritls-core --features fips`、
+  `FERRITLS_TEST_NI=1 cargo test -p ferritls-rustls -p ferritls-interop`、
+  clippy/fmt/deny。
+- 文档同步：AGENTS.md（§4 TLS 1.2 事实/陷阱、§6 布局、§9 注记）、
+  ARCHITECTURE 映射、lib.rs 能力表、VECTOR-PROVENANCE（CCMVS AES-256
+  + PRF 向量）、FIPS.md（TLS 1.2 批准面）、README。
+
+**完成记录（2026-11-21）**：core 的 AES-256-CCM 引擎 + CCMVS/自检
+KAT（21 项）；适配层 10 套件与 PRF、记录层、key block、extract_keys；
+interop 覆盖 10 套件自互操作、ring GCM/ChaCha 交叉、OpenSSL 全部
+10 套件双向仲裁、mTLS、session-ID 与 ticket 恢复、TLS 1.2 KeyLog/
+secret 提取、失败与记录边界（含零长度明文与多分片）、webpki 四条
+真实链、fips 协商面、Ni 显式 A/B。OpenSSL 仲裁发现并修复
+AES-256-CCM/CCM_8 误用 SHA-384 PRF 的缺陷（RFC 6655 §3 固定
+HMAC-SHA-256）；批准模式复核发现 TLS 1.2 ECDSA 套件复用了含 Ed25519
+的默认 `sign` 清单（fips provider 会签发 EdDSA ServerKeyExchange），
+已改为批准专用静态实例并由负例守护。标量腿、MSRV 与 bench 矩阵已
+接入 `tls12`。验证：默认/all-features、core 标量、tls12 标量、
+core/rustls fips、Ni 全量腿、clippy 四配置、fmt、rustdoc、cargo deny
+与 MSRV 1.88 检查均绿（2026-11-21）。
+
+### P3 — TLS 1.2 性能轮（完成，2026-11-22）
+
+M8.6 套件面落地后的首轮 TLS 1.2 性能测量与优化（feat/tls1_2 分支）。
+动机：新套件面无性能覆盖；基线测得 CCM 软件仅 15 MiB/s（GCM 的
+1/4.6），且 Ni 后端只覆盖 GCM/SHA-256——TLS 1.2 十套件中 CCM×4 +
+ChaCha×2 共六个吃不到硬件。
+
+交付（逐项 A/B 数字见 docs/BENCHMARKS.md §5.8）：
+
+1. **基准覆盖**：`tls12`/`tls12_ni` 基准（记录层 6 代表套件 ×
+   1350 B/16 KiB × seal/open + 全握手含 ring 基线，软件/Ni 双腿）。
+   握手基准双侧禁用会话恢复（TLS 1.2 session ID 在 ServerHello 内
+   交付，默认缓存会把迭代测成恢复握手）；每案例断言协商结果 +
+   setup ping-pong。
+2. **就地 AEAD API + 记录层重写**：core GCM/CCM/ChaCha 增
+   `seal_in_place`/`open_in_place`（Vec API 降为包装，公开 API 纯
+   增量）；TLS 1.3/1.2/QUIC 记录层全走就地，EIV 解密经
+   `into_plain_message_range` 零回拷。Ni 记录层 −5…−12%，软件
+   −0.2…−3.9%，Vec API/握手中性；每记录分配 seal 2→1、open 1→0。
+3. **CCM AES-NI 后端**：`ops::AeadCcmOps` 独立注册表（CCM 不需
+   CLMUL）；kernel = CBC-MAC 串行 AESENC 链 + CTR 4 块交错；安装
+   KAT（core 自检同源固定答案 + RFC 3610 PV#1）+ GCM/CCM 各 2000 组
+   软/Ni 差分。TLS 1.2 CCM×4 与 TLS 1.3 CCM×2 安装后走硬件：
+   记录层 56–69×（15 → ~840–920 MiB/s），同会话软/Ni 对照
+   CCM-128 65–69×、CCM-256 74–78×。
+
+门：全向量套件 simd/标量/fips/Ni 四腿一行不改全绿 + clippy
+`--all-targets -D warnings` + fmt；常数时间形态不变（标签比较仍在
+core，后端只算不比；失败 open 零化）。
+
+余留候选（未排期）：ChaCha AVX2/AVX-512 后端、Ni GCM CTR 交错、
+ECDH/ECDSA 硬件加速（握手对 ring ~8.5× 差距的主因）——见
+BENCHMARKS §5.8.3。
 
 ## 已知问题
 
