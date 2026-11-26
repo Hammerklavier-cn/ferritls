@@ -318,9 +318,11 @@ targets 在 `fuzz/`），零 panic。
   测试基础设施代码）。
 - `crates/ferritls-core/tests/<算法>.rs`：向量测试（全部启用；来源与
   核对方式见 `docs/VECTOR-PROVENANCE.md`）。
-- `tests/sm3.rs`（`gm` feature，M9.1）：SM3/HMAC-SM3/HKDF-SM3——
-  官方 KAT（GB/T 32905 附录 A）内联 + `tests/vectors/gm/` 派生向量
-  （tools/gen_sm3_vectors.py 独立参照生成，自编译 OpenSSL 交叉；
+- `tests/sm3.rs` / `tests/sm4.rs`（`gm` feature，M9.1/M9.2）：
+  SM3/HMAC-SM3/HKDF-SM3 与 SM4/SM4-GCM/SM4-CCM——官方 KAT
+  （GB/T 32905/32907 附录 A、RFC 8998 附录 A）内联 +
+  `tests/vectors/gm/` 派生向量（tools/gen_sm3_vectors.py /
+  gen_sm4_vectors.py 独立参照生成，OpenSSL 交叉/官方向量锚定；
   文件头 `#![cfg(feature = "gm")]`，gm 关时编译为空二进制）。
 - `tests/schedule_rfc8448.rs`：TLS 1.3 密钥调度全链外部真值（由
   tools/extract_rfc8448.py 生成，**勿手改**）。
@@ -633,6 +635,20 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   SHA-2 的 64 字写）。填充与 SHA-256 同形。无 ops 分发（无硬件
   后端排期，不预写 trait）。守护：官方 A.1/A.2 KAT + 100 检查点
   蒙特卡洛 + 填充边界矩阵（tests/sm3.rs）。
+- `sm4.rs`（GB/T 32907，M9.2，`gm` feature）：**输出反序**
+  （Y = X35‖X34‖X33‖X32）——Feistel 末轮不交换的等价形态，漏反序
+  即全错；τ 是 4 路并行 S-box（掩码全扫描，单字节锚 Sbox(EF)=84
+  要按 4 字节同输入测 τ(0xefefefef)=0x84848484）；CK 用官方公式
+  (4i+j)×7 mod 256 编译期生成。守护：官方全部 32 轮密钥逐字锚
+  （key_expansion_matches_official_round_keys）+ A.1/A.2（10⁶ 迭代）
+  + ctr_batch 标量 oracle。`encrypt_ctr_batch` 低 32 位 BE 递增，
+  与 AES 同构（GCM/CCM 引擎共用前提）。
+- `gcm.rs`（GcmCore 泛化，M9.2）：模式逻辑（GHASH/CTR/tag）收敛在
+  泛型 `GcmCore<C: GcmCipher>`（私有 trait，同 ccm.rs `CcmAes`
+  先例），AES 软核与 `Sm4Gcm` 共用——改模式逻辑两处同时生效，
+  AES 向量零改动是回归 oracle；AES 路径经单态化保持原代码形态
+  （基准 pre-m92 基线对比无回归）。`Sm4Gcm`/`Sm4Ccm` 软件直通，
+  **不预写 ops trait**（无 SM4 硬件后端排期）。
 - `ccm.rs`（运行时标签长引擎）：**标签截断必须先于 S0 异或**
   （RFC 3610 §2.4/§2.5 顺序）——全 M 矩阵测试以「M=8 标签 ≠ M=16
   标签前 8 字节」显式断言守护；L 推广到 8 后 ctr_raw/cbc_mac 的长度

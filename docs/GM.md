@@ -1,7 +1,8 @@
 # 国密（ShangMi）支持：计划、决策与已核实事实
 
-> 状态：M9.1（SM3 + HMAC/HKDF-SM3）完成（2026-11-27）；M9.2–M9.4
-> 已规划未实施。里程碑出口条件与完成记录在 `docs/ROADMAP.md`。
+> 状态：M9.1（SM3 + HMAC/HKDF-SM3）、M9.2（SM4 + SM4-GCM/CCM）
+> 完成（2026-11-27）；M9.3–M9.4 已规划未实施。里程碑出口条件与
+> 完成记录在 `docs/ROADMAP.md`。
 > 本文件是国密方向的权威事实记录——修订实现前先读本文件与
 > AGENTS.md §5（AGENTS.md 规则 9：文档先行）。
 
@@ -142,7 +143,7 @@ interop 测试 linux-gated（`openssl_tls12.rs` 模式）。
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
 | M9.1 | SM3 + HMAC-SM3 + HKDF-SM3（core，`gm` feature） | 完成 2026-11-27 |
-| M9.2 | SM4 + SM4-GCM/CCM（GCM 引擎按 `CcmAes` 先例泛化；不预写 ops trait） | 未实施 |
+| M9.2 | SM4 + SM4-GCM/CCM（GCM 引擎按 `CcmAes` 先例泛化；不预写 ops trait） | 完成 2026-11-27 |
 | M9.3 | SM2 曲线/ECDH/签名/密钥装载（随机 k + 盲化设计说明） | 未实施 |
 | M9.4 | 适配层 RFC 8998 集成 + Tongsuo 握手仲裁 + SM2 证书链 + CI 扩腿 | 未实施 |
 

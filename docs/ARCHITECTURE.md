@@ -20,8 +20,9 @@
         │ ferritls-core    密码学核心（FIPS 边界内）   │
         │  L0  ct · policy · der · entropy            │
         │  L1  sha2 · sha3 · aes · chacha20poly1305   │
-        │      · sm3（gm feature，默认关，M9.1）      │
+        │      · sm3 · sm4（gm feature，默认关）     │
         │  L2  hmac · hkdf · gcm · ccm                │
+        │      （gcm/ccm 引擎 AES/SM4 共用，M9.2）   │
         │  L3  ecdh · mlkem · sign · drbg · selftest  │
         │  依赖白名单：subtle / zeroize / getrandom   │
         └──────────────────▲──────────────────────────┘

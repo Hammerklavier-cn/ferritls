@@ -29,7 +29,8 @@
 | M8.6 | TLS 1.2（10 AEAD 套件，`tls12` 默认开启） | 完成（2026-11-21） |
 | M8 余项 | aarch64 后端；候选 X448 / P-521 / Ed448 | **未排期** |
 | M9.1 | 国密 SM3 + HMAC/HKDF-SM3（`gm` feature，见 docs/GM.md） | 完成（2026-11-27） |
-| M9.2–M9.4 | SM4/SM4-GCM/CCM → SM2 → RFC 8998 适配层集成 | 已规划未实施 |
+| M9.2 | 国密 SM4 + SM4-GCM/CCM（GCM 引擎泛化） | 完成（2026-11-27） |
+| M9.3–M9.4 | SM2 → RFC 8998 适配层集成 | 已规划未实施 |
 
 ## 测试完备性轮（完成 2026-11-05）
 
@@ -433,7 +434,42 @@ OpenSSL 交叉（tools/gen_sm3_vectors.py）。验证：gm simd/标量双腿、
 三配置（默认/gm/all-features）、fmt、MSRV 1.88（gm 标量 check）均绿；
 既有测试一行未改。CI 新增 test-gm job + msrv gm check 腿。
 
-### M9.2–M9.4（未实施；动手前按 GM.md §6 细化出口条件）
+### M9.2 — SM4 + SM4-GCM/CCM（出口条件，动手前钉死）
+
+1. core：`sm4.rs`（GB/T 32907-2016，32 轮；**掩码扫描 S-box**，
+   禁秘密索引查表，AES 同款 ct 纪律；轮密钥 Drop 零化）；
+   `encrypt_ctr_batch` 语义与 AES 同构（低 32 位 BE 递增）。
+2. **GCM 引擎泛化**（`CcmAes` 先例）：私有 `GcmCipher` trait +
+   泛型 `GcmCore<C>`（GHASH/CTR/tag 逻辑单一来源），AES 软核改为
+   委托；`Sm4Gcm` 公开类型软件直通（**不预写 ops trait**）。
+   SM4-CCM：`impl CcmAes for Sm4` + `Sm4Ccm` 固定 TLS 形态
+   （M=16、nonce 12、L=3，同 `Aes128CcmTls`）。公开类型均提供
+   Vec + 就地双 API（P3 形态），先验后出、失败零化。
+3. 向量：GB/T 32907 附录 A 官方示例（单块 + **10⁶ 次迭代**）与
+   gmbz.org.cn 原文逐字节核对；RFC 8998 附录 A.1/A.2（SM4-GCM/CCM）
+   逐字节核对；派生向量（ECB 随机块 OpenSSL 交叉 + AEAD 边界形态）
+   由独立 Python 参照生成，参照先对官方向量锚定
+   （tools/gen_sm4_vectors.py，同 ccm.rs M=16 链路）。
+4. 硬门：**既有 AES-GCM/CCM 全部官方向量与测试断言一行不改全绿**
+   （回归 oracle；内部单元测试的构造脚手架可随引擎重构调整）+
+   新向量绿 + ct 声明 + **基准前后对比**（criterion aead
+   `--save-baseline`/`--baseline`，GCM 泛化不得引入 AES 路径回归）。
+5. 双配置（gm simd/标量）+ 默认/fips 零影响 + clippy/fmt/rustdoc 绿。
+6. 文档同步：GM.md、ROADMAP、AGENTS §9 注记（sm4.rs + GcmCore）、
+   ARCHITECTURE、FIPS §6.6、lib.rs 模块表、VECTOR-PROVENANCE。
+
+**完成记录（2026-11-27）**：`sm4.rs`（掩码扫描 τ、CK 编译期生成、
+输出反序、轮密钥零化）；`GcmCore<C: GcmCipher>` 泛型引擎（AES 软核
+委托，`Sm4Gcm` 软件直通）；`impl CcmAes for Sm4` + `Sm4Ccm`（M=16/
+nonce 12/L=3 固定形态）。向量：GB/T 32907 A.1/A.2 与官方 PDF 逐字节
+核对（含全部 32 轮密钥锚）；RFC 8998 A.1/A.2 逐字节核对；派生
+ECB 64 块 OpenSSL 交叉 + AEAD 40 组参照锚定生成
+（tools/gen_sm4_vectors.py）。验证：gm simd/标量双腿、既有 AES-GCM/
+CCM 向量与断言零改动全绿、criterion aead `pre-m92` 基线对比 16 项
+全部 −1.8%…−0.3%（噪声带，无回归）、clippy 三配置/fmt/rustdoc
+双配置（-D warnings）、MSRV 1.88（gm 标量）均绿。
+
+### M9.3–M9.4（未实施；动手前按 GM.md §6 细化出口条件）
 
 M9.2 SM4 + SM4-GCM/CCM（GCM 引擎泛化，AES 向量零改动硬门）；
 M9.3 SM2 曲线/ECDH/签名/装载（随机 k 设计说明先写）；M9.4 适配层

@@ -2,6 +2,9 @@
 //!
 //! FIPS 批准；TLS 1.3 批准套件 `TLS_AES_128_GCM_SHA256` /
 //! `TLS_AES_256_GCM_SHA384` 的记录层 AEAD。上电自检覆盖（M5）。
+//! `gm` feature 下另有 `Sm4Gcm`（SM4-GCM，RFC 8998 §3.5.1，
+//! 非批准，M9.2）——与 AES 共用同一 GCM 模式引擎（`GcmCore`），
+//! 仅块密码不同；软件直通（无 SM4 硬件后端排期，无 ops 分发）。
 //!
 //! 公开类型是薄壳：未安装后端时**直连**软件实现（零分发开销）；
 //! 安装硬件后端后，新构造的实例经 [`crate::ops`] 取 trait 对象执行
@@ -15,11 +18,162 @@
 //! 比较经 [`crate::ct::verify_tag`]，失败时明文缓冲零化）。nonce
 //! 唯一性由 rustls 记录层保证。密钥材料（含 GHASH 的 H）Drop 时零化。
 //!
-//! 向量：McGrew–Viega TC5/TC16（`tests/aes_gcm.rs`）+ FIPS-197 AES KAT。
+//! 向量：McGrew–Viega TC5/TC16（`tests/aes_gcm.rs`）+ FIPS-197 AES KAT；
+//! SM4-GCM 见 `tests/sm4.rs`（RFC 8998 附录 A.1）。
 
 use crate::aes::{Aes128, Aes256, CTR_BATCH_BLOCKS};
 use crate::ops::AeadGcm as _;
+#[cfg(feature = "gm")]
+use crate::sm4::Sm4;
 use zeroize::Zeroize;
+
+/// GCM 引擎的块原语抽象（同 ccm.rs `CcmAes` 先例）：AES-128/256 与
+/// SM4（gm）的 GCM 构造完全同构，仅块密码不同。保持私有——公开
+/// API 面按算法类型化（[`Aes128Gcm`]/[`Aes256Gcm`]/[`Sm4Gcm`]）。
+trait GcmCipher {
+    fn gcm_encrypt_block(&self, block: &mut [u8; 16]);
+    fn gcm_encrypt_ctr_batch(&self, base: [u8; 16], n: usize, out: &mut [u8]);
+}
+
+impl GcmCipher for Aes128 {
+    fn gcm_encrypt_block(&self, block: &mut [u8; 16]) {
+        Aes128::encrypt_block(self, block);
+    }
+
+    fn gcm_encrypt_ctr_batch(&self, base: [u8; 16], n: usize, out: &mut [u8]) {
+        Aes128::encrypt_ctr_batch(self, base, n, out);
+    }
+}
+
+impl GcmCipher for Aes256 {
+    fn gcm_encrypt_block(&self, block: &mut [u8; 16]) {
+        Aes256::encrypt_block(self, block);
+    }
+
+    fn gcm_encrypt_ctr_batch(&self, base: [u8; 16], n: usize, out: &mut [u8]) {
+        Aes256::encrypt_ctr_batch(self, base, n, out);
+    }
+}
+
+#[cfg(feature = "gm")]
+impl GcmCipher for Sm4 {
+    fn gcm_encrypt_block(&self, block: &mut [u8; 16]) {
+        Sm4::encrypt_block(self, block);
+    }
+
+    fn gcm_encrypt_ctr_batch(&self, base: [u8; 16], n: usize, out: &mut [u8]) {
+        Sm4::encrypt_ctr_batch(self, base, n, out);
+    }
+}
+
+/// 软件 GCM 执行核心（泛型块密码；GHASH/CTR/标签逻辑单一来源，
+/// M9.2 自 AES 软核抽出，AES 路径经单态化保持原代码形态）。
+struct GcmCore<C: GcmCipher> {
+    cipher: C,
+    /// GHASH 乘数 H = CIPH_K(0^128)，大端 u128 视图。
+    h: u128,
+}
+
+impl<C: GcmCipher> GcmCore<C> {
+    fn new(cipher: C) -> Self {
+        let mut h_block = [0u8; 16];
+        cipher.gcm_encrypt_block(&mut h_block);
+        Self {
+            cipher,
+            h: u128::from_be_bytes(h_block),
+        }
+    }
+
+    /// J0 的加密值，即标签的异或基。
+    fn tag_base(&self, nonce: &[u8; 12]) -> u128 {
+        let mut b = block_j0(nonce).to_be_bytes();
+        self.cipher.gcm_encrypt_block(&mut b);
+        u128::from_be_bytes(b)
+    }
+
+    /// CTR 密钥流异或覆盖 `buf`（P1 位切片批量路径）：每批
+    /// [`CTR_BATCH_BLOCKS`] 块经 `gcm_encrypt_ctr_batch`
+    /// 生成密钥流后整批异或；计数器推进只依赖公开长度。
+    fn ctr_xor(&self, j0: u128, buf: &mut [u8]) {
+        let mut ctr = inc32(j0);
+        let mut ks = [0u8; CTR_BATCH_BLOCKS * 16];
+        for chunk in buf.chunks_mut(CTR_BATCH_BLOCKS * 16) {
+            let n = chunk.len().div_ceil(16);
+            self.cipher
+                .gcm_encrypt_ctr_batch(ctr.to_be_bytes(), n, &mut ks);
+            let ks_slice = &ks[..chunk.len()];
+            for (o, k) in chunk.iter_mut().zip(ks_slice) {
+                *o ^= k;
+            }
+            ctr = (ctr & !0xFFFF_FFFFu128) | (ctr as u32).wrapping_add(n as u32) as u128;
+        }
+    }
+
+    /// GHASH：Aad(pad) || C(pad) || [len(aad)]64 || [len(ct)]64。
+    ///
+    /// 小输入走逐位 [`gf128_mul`]；大输入（≥ [`GHASH_TABLE_MIN_BLOCKS`]
+    /// 块）构建瞬态 H 倍数表走分组路径（见 [`GhashTables`]）。
+    /// 路径选择只依赖公开长度（§5.1）。
+    fn ghash(&self, aad: &[u8], ct: &[u8]) -> u128 {
+        let block = |c: &[u8]| -> u128 {
+            let mut b = [0u8; 16];
+            b[..c.len()].copy_from_slice(c);
+            u128::from_be_bytes(b)
+        };
+        let mut len_b = [0u8; 16];
+        len_b[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+        len_b[8..].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
+        let mut it = aad
+            .chunks(16)
+            .map(&block)
+            .chain(ct.chunks(16).map(block))
+            .chain(std::iter::once(u128::from_be_bytes(len_b)));
+        let total = aad.len().div_ceil(16) + ct.len().div_ceil(16) + 1;
+        if total < GHASH_TABLE_MIN_BLOCKS {
+            let mut y = 0u128;
+            for x in it {
+                y = gf128_mul(y ^ x, self.h);
+            }
+            y
+        } else {
+            let mut tables = GhashTables::build(self.h);
+            let out = tables.ghash_grouped(&mut it);
+            tables.zeroize();
+            out
+        }
+    }
+
+    fn seal(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+        let tag_base = self.tag_base(nonce);
+        self.ctr_xor(block_j0(nonce), buf);
+        let s = self.ghash(aad, buf);
+        (tag_base ^ s).to_be_bytes()
+    }
+
+    fn open_compute_tag(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+        // 计算标签基于密文，与解密顺序无关；比较由公开类型完成。
+        let tag_base = self.tag_base(nonce);
+        let s = self.ghash(aad, buf);
+        self.ctr_xor(block_j0(nonce), buf);
+        (tag_base ^ s).to_be_bytes()
+    }
+}
+
+impl<C: GcmCipher + Clone> Clone for GcmCore<C> {
+    fn clone(&self) -> Self {
+        Self {
+            cipher: self.cipher.clone(),
+            h: self.h,
+        }
+    }
+}
+
+impl<C: GcmCipher> Drop for GcmCore<C> {
+    fn drop(&mut self) {
+        // cipher 字段由块密码自身 Drop 零化；这里补 GHASH 的 H。
+        self.h = 0;
+    }
+}
 
 macro_rules! gcm_impl {
     (
@@ -140,113 +294,35 @@ macro_rules! gcm_impl {
             }
         }
 
-        /// 软件执行核心（私有；`Soft` 分支直连使用）。
+        /// 软件执行核心（私有；`Soft` 分支直连使用）——委托泛型
+        /// [`GcmCore`]（M9.2：模式逻辑单一来源，AES/SM4 共用）。
         struct $soft {
-            aes: $aes,
-            /// GHASH 乘数 H = CIPH_K(0^128)，大端 u128 视图。
-            h: u128,
+            core: GcmCore<$aes>,
         }
 
         impl $soft {
             fn new(key: &[u8; $keylen]) -> Self {
-                let aes = $aes::new(key);
-                let mut h_block = [0u8; 16];
-                aes.encrypt_block(&mut h_block);
                 Self {
-                    aes,
-                    h: u128::from_be_bytes(h_block),
+                    core: GcmCore::new($aes::new(key)),
                 }
-            }
-
-            /// J0 的加密值，即标签的异或基。
-            fn tag_base(&self, nonce: &[u8; 12]) -> u128 {
-                let mut b = block_j0(nonce).to_be_bytes();
-                self.aes.encrypt_block(&mut b);
-                u128::from_be_bytes(b)
-            }
-
-            /// CTR 密钥流异或覆盖 `buf`（P1 位切片批量路径）：每批
-            /// [`CTR_BATCH_BLOCKS`] 块经 `encrypt_ctr_batch`
-            /// 生成密钥流后整批异或；计数器推进只依赖公开长度。
-            fn ctr_xor(&self, j0: u128, buf: &mut [u8]) {
-                let mut ctr = inc32(j0);
-                let mut ks = [0u8; CTR_BATCH_BLOCKS * 16];
-                for chunk in buf.chunks_mut(CTR_BATCH_BLOCKS * 16) {
-                    let n = chunk.len().div_ceil(16);
-                    self.aes.encrypt_ctr_batch(ctr.to_be_bytes(), n, &mut ks);
-                    let ks_slice = &ks[..chunk.len()];
-                    for (o, k) in chunk.iter_mut().zip(ks_slice) {
-                        *o ^= k;
-                    }
-                    ctr = (ctr & !0xFFFF_FFFFu128) | (ctr as u32).wrapping_add(n as u32) as u128;
-                }
-            }
-
-            /// GHASH：Aad(pad) || C(pad) || [len(aad)]64 || [len(ct)]64。
-            ///
-            /// 小输入走逐位 [`gf128_mul`]；大输入（≥ [`GHASH_TABLE_MIN_BLOCKS`]
-            /// 块）构建瞬态 H 倍数表走分组路径（见 [`GhashTables`]）。
-            /// 路径选择只依赖公开长度（§5.1）。
-            fn ghash(&self, aad: &[u8], ct: &[u8]) -> u128 {
-                let block = |c: &[u8]| -> u128 {
-                    let mut b = [0u8; 16];
-                    b[..c.len()].copy_from_slice(c);
-                    u128::from_be_bytes(b)
-                };
-                let mut len_b = [0u8; 16];
-                len_b[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
-                len_b[8..].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
-                let mut it = aad
-                    .chunks(16)
-                    .map(|c| block(c))
-                    .chain(ct.chunks(16).map(|c| block(c)))
-                    .chain(std::iter::once(u128::from_be_bytes(len_b)));
-                let total = aad.len().div_ceil(16) + ct.len().div_ceil(16) + 1;
-                if total < GHASH_TABLE_MIN_BLOCKS {
-                    let mut y = 0u128;
-                    for x in it {
-                        y = gf128_mul(y ^ x, self.h);
-                    }
-                    y
-                } else {
-                    let mut tables = GhashTables::build(self.h);
-                    let out = tables.ghash_grouped(&mut it);
-                    tables.zeroize();
-                    out
-                }
-            }
-        }
-
-        impl Drop for $soft {
-            fn drop(&mut self) {
-                // aes 字段由 Aes* 自身 Drop 零化；这里补 GHASH 的 H。
-                self.h = 0;
             }
         }
 
         impl Clone for $soft {
             fn clone(&self) -> Self {
                 Self {
-                    aes: self.aes.clone(),
-                    h: self.h,
+                    core: self.core.clone(),
                 }
             }
         }
 
         impl crate::ops::AeadGcm for $soft {
             fn seal(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
-                let tag_base = self.tag_base(nonce);
-                self.ctr_xor(block_j0(nonce), buf);
-                let s = self.ghash(aad, buf);
-                (tag_base ^ s).to_be_bytes()
+                self.core.seal(nonce, aad, buf)
             }
 
             fn open_compute_tag(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
-                // 计算标签基于密文，与解密顺序无关；比较由公开类型完成。
-                let tag_base = self.tag_base(nonce);
-                let s = self.ghash(aad, buf);
-                self.ctr_xor(block_j0(nonce), buf);
-                (tag_base ^ s).to_be_bytes()
+                self.core.open_compute_tag(nonce, aad, buf)
             }
 
             fn clone_box(&self) -> Box<dyn crate::ops::AeadGcm> {
@@ -409,6 +485,109 @@ gcm_impl!(
     "AES-256-GCM AEAD 实例（密钥 Drop 时零化）。"
 );
 
+/// SM4-GCM AEAD 实例（RFC 8998 §3.5.1，`gm` feature，M9.2）。
+///
+/// **非 FIPS 批准**（同 ChaCha20-Poly1305 口径）；与 AES-GCM 共用
+/// 同一模式引擎（`GcmCore`），仅块密码为 SM4。软件直通——无 SM4
+/// 硬件后端排期，不经 ops 分发（ARCHITECTURE §4 规则 5）。
+/// nonce 固定 96 位、标签 128 位（RFC 8998 §3.5.1）；先验后出、
+/// 失败零化纪律同 AES-GCM。密钥材料（含 GHASH 的 H）Drop 时零化。
+#[cfg(feature = "gm")]
+pub struct Sm4Gcm {
+    core: GcmCore<Sm4>,
+}
+
+#[cfg(feature = "gm")]
+impl Sm4Gcm {
+    /// 密钥字节数。
+    pub const KEY_LEN: usize = 16;
+    /// 标准 96 位 nonce（RFC 8998 固定长度）。
+    pub const NONCE_LEN: usize = 12;
+    /// 标签字节数（RFC 8998 只用 128 位标签）。
+    pub const TAG_LEN: usize = 16;
+
+    /// 本算法在 FIPS 140-3 下的批准状态。
+    pub const APPROVAL: crate::Approval = crate::Approval::NonApproved;
+
+    /// 展开密钥（内部同时预计算 GHASH 的 H）。
+    pub fn new(key: &[u8; 16]) -> Self {
+        Self {
+            core: GcmCore::new(Sm4::new(key)),
+        }
+    }
+
+    /// 加密：返回 `密文 || 标签`（长度 = `plaintext.len() + 16`）。
+    ///
+    /// [`Self::seal_in_place`] 的便利包装（一次分配 + 拷贝）。
+    pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        let mut out = plaintext.to_vec();
+        let tag = self.seal_in_place(nonce, aad, &mut out);
+        out.extend_from_slice(&tag);
+        out
+    }
+
+    /// 就地加密：`buf` 明文输入、密文输出（长度不变），返回
+    /// 16 字节标签。nonce 唯一性由协议层保证。
+    pub fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+        self.core.seal(nonce, aad, buf)
+    }
+
+    /// 解密并验证；任何失败（含输入过短）统一返回
+    /// [`Error::VerificationFailed`](crate::Error::VerificationFailed)。
+    ///
+    /// [`Self::open_in_place`] 的便利包装。明文在标签验证通过前
+    /// 不返回；验证失败时解密缓冲被零化。
+    pub fn open(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        ct_and_tag: &[u8],
+    ) -> Result<Vec<u8>, crate::Error> {
+        if ct_and_tag.len() < 16 {
+            return Err(crate::Error::VerificationFailed);
+        }
+        let (ct, tag_bytes) = ct_and_tag.split_at(ct_and_tag.len() - 16);
+        let mut pt = ct.to_vec();
+        self.open_in_place(nonce, aad, &mut pt, tag_bytes)?;
+        Ok(pt)
+    }
+
+    /// 就地解密并验证：`buf` 密文输入、明文输出（长度不变），
+    /// `tag` 为收到的标签（长度非 16 统一验证失败）。
+    ///
+    /// 先验后出：标签验证失败时 `buf` 被零化，不返回明文。
+    pub fn open_in_place(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), crate::Error> {
+        let computed = self.core.open_compute_tag(nonce, aad, buf);
+        if crate::ct::verify_tag(&computed, tag).is_err() {
+            buf.zeroize();
+            return Err(crate::Error::VerificationFailed);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "gm")]
+impl Clone for Sm4Gcm {
+    fn clone(&self) -> Self {
+        Self {
+            core: self.core.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "gm")]
+impl std::fmt::Debug for Sm4Gcm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sm4Gcm")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,7 +655,7 @@ mod tests {
             seed ^= seed << 5;
             *b = seed as u8;
         }
-        let soft = SoftAes128Gcm::new(&[0x42u8; 16]);
+        let soft = GcmCore::new(Aes128::new(&[0x42u8; 16]));
         let h = soft.h;
         for aad_len in [0usize, 5, 31] {
             for ct_len in [
