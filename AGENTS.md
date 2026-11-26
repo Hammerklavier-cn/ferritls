@@ -15,6 +15,7 @@
 | `docs/ROADMAP.md` | 里程碑 M0–M8 状态、性能轮结论与数字 |
 | `docs/VECTOR-PROVENANCE.md` | 全部测试向量的官方来源与核对记录 |
 | `docs/BENCHMARKS.md` | 基准体系：运行方式、基线工作流、历史 A/B 记录 |
+| `docs/GM.md` | 国密（RFC 8998）支持：决策、已核实事实、仲裁环境、M9 里程碑 |
 
 ---
 
@@ -317,6 +318,10 @@ targets 在 `fuzz/`），零 panic。
   测试基础设施代码）。
 - `crates/ferritls-core/tests/<算法>.rs`：向量测试（全部启用；来源与
   核对方式见 `docs/VECTOR-PROVENANCE.md`）。
+- `tests/sm3.rs`（`gm` feature，M9.1）：SM3/HMAC-SM3/HKDF-SM3——
+  官方 KAT（GB/T 32905 附录 A）内联 + `tests/vectors/gm/` 派生向量
+  （tools/gen_sm3_vectors.py 独立参照生成，自编译 OpenSSL 交叉；
+  文件头 `#![cfg(feature = "gm")]`，gm 关时编译为空二进制）。
 - `tests/schedule_rfc8448.rs`：TLS 1.3 密钥调度全链外部真值（由
   tools/extract_rfc8448.py 生成，**勿手改**）。
 - `tests/wycheproof.rs` + `tests/vectors/`：Wycheproof 对抗性向量
@@ -393,6 +398,8 @@ cargo test -p ferritls-rustls --no-default-features --features tls12
 cargo test -p ferritls-interop --no-default-features --features tls12
 cargo test -p ferritls-interop --test openssl_tls12  # Linux：TLS 1.2 CCM OpenSSL 仲裁
 cargo test -p ferritls-core --features fips
+cargo test -p ferritls-core --features gm            # 国密 M9.1（默认关闭）
+cargo test -p ferritls-core --no-default-features --features gm  # 国密标量腿
 FERRITLS_TEST_NI=1 cargo test -p ferritls-rustls -p ferritls-interop  # Ni 后端全量腿（x86_64；安装失败即 panic，不与 fips 叠加）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
@@ -427,7 +434,7 @@ job）：
 |---|---|---|
 | `codeberg-tiny` | 1 vCPU / 2 min | `fmt`（纯格式检查） |
 | `codeberg-small` | 2 vCPU / 5 min | `clippy`、`msrv`、`docs` |
-| `codeberg-medium` | 4 vCPU / 10 min | `test`、`test-scalar`、`test-ni`、`bench-build`、`test-avx`、`fuzz`、`deny`、`audit`、`coverage`、`semver-checks`、`publish` |
+| `codeberg-medium` | 4 vCPU / 10 min | `test`、`test-scalar`、`test-ni`、`test-gm`、`bench-build`、`test-avx`、`fuzz`、`deny`、`audit`、`coverage`、`semver-checks`、`publish` |
 
 纪律：
 
@@ -619,6 +626,13 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   SHAKE-256 rate = 136 字节（c=512）——与 SHA3-256 的 136/SHA3-512
   的 72 记混即全错（曾实际写错，由官方向量立即拦截）；`Keccak`
   结构体文档曾写错 rate，数值以各类型宏实例化处的文档字符串为准。
+- `sm3.rs`（GB/T 32905，M9.1，`gm` feature）：**链值更新是异或**
+  （V(i+1) = ABCDEFGH ⊕ V(i)）——SHA-2 是模加，照抄 sha2.rs 形态时
+  最易错的一处；T 常量前 16 轮 0x79cc4519、后 48 轮 0x7a879d8a，
+  旋转量 j mod 32；W'[j] = W[j] ⊕ W[j+4]（扩展数组 68 字，勿按
+  SHA-2 的 64 字写）。填充与 SHA-256 同形。无 ops 分发（无硬件
+  后端排期，不预写 trait）。守护：官方 A.1/A.2 KAT + 100 检查点
+  蒙特卡洛 + 填充边界矩阵（tests/sm3.rs）。
 - `ccm.rs`（运行时标签长引擎）：**标签截断必须先于 S0 异或**
   （RFC 3610 §2.4/§2.5 顺序）——全 M 矩阵测试以「M=8 标签 ≠ M=16
   标签前 8 字节」显式断言守护；L 推广到 8 后 ctr_raw/cbc_mac 的长度

@@ -20,6 +20,10 @@ FIPS 140-3 模块边界组织。它是 `aws-lc-rs`（C/汇编、cmake、编译�
 - **QUIC** 包保护（RFC 9001，GCM 与 ChaCha 套件）
 - **批准模式**（`fips` feature）：仅 NIST 批准算法 + SP 800-90A
   CTR-DRBG + 上电自检
+- **国密原语**（`ferritls-core` 的 `gm` feature，默认关闭）：
+  SM3 / HMAC-SM3 / HKDF-SM3（GB/T 32905）；RFC 8998 TLS 1.3 商密套件
+  （SM4-GCM/CCM、SM2）规划中——见 `docs/GM.md`。非 FIPS 批准；
+  RFC 8998 为 Informational、非 IETF 背书的规范
 - 可选 **x86_64 硬件后端**（AES-NI / SHA-NI）：
   [`ferritls-backend-x86_64`](https://crates.io/crates/ferritls-backend-x86_64)，
   独立 crate、运行时注册（FIPS 边界外）
@@ -104,6 +108,7 @@ cargo test -p ferritls-core --no-default-features   # 标量回退路径
 cargo test -p ferritls-rustls --no-default-features --features tls12
 cargo test -p ferritls-interop --no-default-features --features tls12
 cargo test -p ferritls-core --features fips         # 批准模式门控
+cargo test -p ferritls-core --features gm           # 国密原语（默认关闭）
 FERRITLS_TEST_NI=1 cargo test -p ferritls-rustls -p ferritls-interop  # x86_64：在 AES-NI/SHA-NI 后端上重跑
 cargo clippy --workspace --all-targets -- -D warnings
 ```

@@ -1,0 +1,163 @@
+# 国密（ShangMi）支持：计划、决策与已核实事实
+
+> 状态：M9.1（SM3 + HMAC/HKDF-SM3）完成（2026-11-27）；M9.2–M9.4
+> 已规划未实施。里程碑出口条件与完成记录在 `docs/ROADMAP.md`。
+> 本文件是国密方向的权威事实记录——修订实现前先读本文件与
+> AGENTS.md §5（AGENTS.md 规则 9：文档先行）。
+
+## 1. 范围与决策（2026-11-27 定稿）
+
+**做**：RFC 8998（ShangMi Cipher Suites for TLS 1.3）完整接入——
+SM2 签名 + curveSM2 ECDHE + SM4-GCM/CCM + SM3，经 rustls
+CryptoProvider 提供。
+
+**不做**：
+
+- **TLCP（GB/T 38636）/ GM/T 0024**：双证书（签名+加密）、SM2
+  密钥交换协议（GB/T 32918.3）与不同的握手状态机，rustls 的
+  CryptoProvider 模型无法表达，需 fork 协议层——不在本仓库范围。
+- **ZUC / SM9**：与 TLS 无关。
+- **SM2 公钥加密（GB/T 32918.4）与 SM2 密钥交换协议**：RFC 8998
+  不需要（§3.4 明确密钥交换就是普通 ECDHE，禁用 SM2 密钥交换协议）。
+
+**代码位置**：`ferritls-core` 内，`gm` cargo feature 门控，**默认
+关闭**。理由：符合非批准算法在边界内的现有先例（X25519/Ed25519/
+ChaCha20），复用全部基础设施（ct/zeroize/fields/宏）；feature 默认
+关闭使 FIPS 送审编译产物（`--features fips`，gm 不开）天然不含
+国密代码，边界实际不膨胀。`ferritls-rustls` 经 `gm =
+["ferritls-core/gm"]` 转发（M9.4）。
+
+**FIPS 定位**：SM2/SM3/SM4 全部**非批准**（`Approval::NonApproved`
+口径，同 ChaCha20/Ed25519）——永不进 fips 套件清单，上电自检不
+覆盖，rustls `fips()` 恒 false 不受影响。适配层套件装配双重门控：
+`#[cfg(all(feature = "gm", not(feature = "fips")))]` + 策略过滤
+（M9.4）。RFC 8998 本身是 Informational RFC，IETF 不推荐其套件——
+README/文档措辞不得暗示任何合规背书。
+
+## 2. 已核实的 rustls 0.23.46 事实（本地源码逐行确认）
+
+- `CipherSuite` / `SignatureScheme` / `NamedGroup` 经 `enum_builder!`
+  宏均带 `Unknown(u16)` 变体——第三方可注册 RFC 8998 码点：
+  - 套件 `TLS_SM4_GCM_SM3 = 0x00C6`、`TLS_SM4_CCM_SM3 = 0x00C7`
+  - 签名方案 `sm2sig_sm3 = 0x0708`
+  - 曲线组 `curveSM2 = 0x0029`（十进制 41）
+- `SignatureScheme::supported_in_tls13(0x0708)` 通过：denylist 只挡
+  NONE/MD5/SHA1/SHA224 哈希与 Anonymous/RSA/DSA 签名；0x0708 的
+  哈希字节 7 → `HashAlgorithm::Unknown`，签名字节 8 → ED448，均不
+  在 denylist。
+- 客户端 `schemes.retain(|s| s.algorithm().is_some())` 过滤
+  （client/hs.rs）**仅在 provider 完全没有 TLS 1.3 套件时**触发——
+  我们提供 TLS 1.3 套件，Unknown 方案正常进入 signature_algorithms。
+  TLS 1.3 服务端路径不按 `algorithm()` 过滤。
+- rustls-webpki 0.103.16 对 SPKI 与签名 AlgorithmIdentifier 是
+  **逐字节比对 + trait 扩展**（signed_data.rs），无硬编码曲线/OID
+  白名单——SM2 验证算法照 `verify.rs` 现有模式接入即可。
+- **SM 两套件的 `extract_keys` 恒 `Err(UnsupportedOperationError)`**：
+  rustls `ConnectionTrafficSecrets` 无 SM4 变体（CCM 同款事实）。
+  KeyLog 不受影响——rustls 直供原始 traffic secret（AGENTS §4）。
+- SM 套件 `quic: None`（RFC 9001 以 AES-GCM 为强制基准；RFC 8998
+  套件 DTLS-OK = No）。
+- 密钥调度：SM3 输出 32 B / 块 64 B，与 SHA-256 同形状；
+  `HkdfUsingHmac`/`PrfUsingHmac` 辅助器直接复用（HMAC-SM3）。
+- RFC 8998 套件**仅 TLS 1.3**（§3.1 MUST NOT 用于旧版本）——不做
+  TLS 1.2 SM 套件。
+
+## 3. RFC 8998 算法要点与陷阱
+
+- **双 ID 语义（§3.2.1，最易错点）**：SM2 签名的 ZA 计算输入 ID
+  分两套——
+  - 握手 CertificateVerify：`"TLSv1.3+GM+Cipher+Suite"`（21 字节）
+  - 证书链验证（Certificate 消息内证书签名）：`"1234567812345678"`
+    （16 字节，GM/T 0009-2012 默认 ID）
+  - core 签名 API 显式接收 ID 参数；适配层 Signer 用前者、webpki
+    验证算法用后者。CA 可能用其他 ID 签证书（RFC 提示 SHOULD 自行
+    确认）——本实现证书验证固定默认 ID，与 OpenSSL/Tongsuo 一致。
+- **密钥交换 = SM2 曲线上的普通 ECDHE**（§3.4）：共享秘密取 x
+  坐标，同 P-256 形态；**不是** GB/T 32918.3 的 SM2 密钥交换协议。
+- SM2 签名：ZA = SM3(ENTL‖ID‖a‖b‖Gx‖Gy‖Px‖Py)，e = SM3(ZA‖M)；
+  签名 DER SEQUENCE{r, s}（同 ECDSA 编码形态）。**nonce 策略**：
+  GB/T 32918.2 要求随机 k ∈ [1, n−1]——经 OS 熵生成，`Result`
+  传播 `EntropyFailed`（不套用 ECDSA 的 RFC 6979 纪律；侧信道
+  设计说明随实现 PR，P-256 先例）。
+- SM4-CCM 参数（§3.5.2）：nonce = 12、tag = 16、q = 3——与现有
+  TLS CCM 引擎形状完全一致。SM4-GCM：nonce 12、tag 16（同 AES-GCM）。
+- SM2 曲线参数（§3.2.1 全文给出）：256 bit 素数域，a = −3 mod p
+  （与 P-256 同形，可复用 a=−3 优化）；`fp_field!` 4 limb 实例。
+- 官方向量：RFC 8998 附录 A（SM4-GCM / SM4-CCM 各一组）；
+  GB/T 32905-2016（SM3 两组）、GB/T 32907-2016（SM4 含 10⁶ 迭代）、
+  GB/T 32918.2（SM2 签名示例）。Wycheproof 不覆盖 SM 算法——
+  对抗性测试自建。
+
+## 4. 已钉住的 DER 事实（自编译 OpenSSL 3.5.5 实测，2026-11-27）
+
+样本：`/tmp/opencode/sm-check/`（sm2.key/sm2.pk8/sm2.crt）。
+
+- **签名 AlgorithmIdentifier**（SM2-with-SM3，OID 1.2.156.10197.1.501，
+  **参数 absent**）：完整 DER `30 0a 06 08 2a 81 1c cf 55 01 83 75`；
+  `signature_alg_id()` 返回 SEQUENCE 内容 =
+  `06 08 2a 81 1c cf 55 01 83 75`。
+- **SPKI AlgorithmIdentifier**（id-ecPublicKey + SM2 曲线 OID
+  1.2.156.10197.1.301）：完整 DER
+  `30 13 06 07 2a 86 48 ce 3d 02 01 06 08 2a 81 1c cf 55 01 82 2d`；
+  `public_key_alg_id()` 返回 SEQUENCE 内容 =
+  `06 07 2a 86 48 ce 3d 02 01 06 08 2a 81 1c cf 55 01 82 2d`。
+- **PKCS#8**：AlgorithmIdentifier = id-ecPublicKey + SM2 曲线 OID
+  参数，内层 RFC 5915 ECPrivateKey——**与 P-256 完全同构**，
+  `der.rs` 只需认新曲线 OID。
+- webpki 传入的 public_key = 未压缩 SEC1 点（BIT STRING 内容），
+  同 P-256。
+
+## 5. 仲裁环境（实测确认）
+
+### 5.1 自编译 OpenSSL 3.5.5（原语/证书层仲裁）
+
+- 路径 `/usr/local/bin/openssl`，库在 `/usr/local/lib64/`。
+  **非交互 shell 不继承 bashrc alias**——调用必须显式
+  `LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64/`（否则加载
+  系统 /lib64 库，SM2/SM4 被 Red Hat 构建裁剪）。测试代码经
+  env 驱动路径（`FERRITLS_SM_OPENSSL`，默认 /usr/local/bin/openssl）。
+- 已验证能力：
+  - SM3：`dgst -sm3`（"abc"/空串/64 字节官方向量逐字节一致）
+  - SM4：`enc -sm4-ecb/cbc/ctr`（GB/T 32907 标准向量一致）；
+    SM4-GCM/CCM 为 EVP 算法（无直接 CLI，模式层靠 RFC 8998 向量）
+  - SM2 密钥：`ecparam -name SM2 -genkey`；PKCS#8 转换正常
+  - SM2 证书：`req -new -x509`（SM2-with-SM3）+ `verify` 通过
+  - SM2 任意 ID 签名/验证：
+    `pkeyutl -sign/-verify -rawin -digest sm3 -pkeyopt distid:<ID>`
+    ——**参数名是 `distid`，不是 `sm2_id`**（后者在 3.5 报
+    "command not supported"）。双 ID 交叉验证失败语义已实测。
+- **坑**：系统 openssl.cnf 的 `keyid:nonss` 选项被该构建拒绝——
+  证书生成需 `-config /dev/null` 或专用最小配置。
+- **不能做**：TLS 层 SM 套件握手（3.5.5 无 RFC 8998 套件；上游
+  4.0 才合入，2026-03）。
+
+### 5.2 Tongsuo（握手级仲裁，M9.4 前编译）
+
+RFC 8998 握手互操作的独立对手盘（自编译 OpenSSL 只能仲裁原语/
+证书层）。构建前置与 OpenSSL 同源（perl/make/cc）。M9.4 前落地，
+interop 测试 linux-gated（`openssl_tls12.rs` 模式）。
+
+## 6. 里程碑拆分（出口条件详见 ROADMAP）
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| M9.1 | SM3 + HMAC-SM3 + HKDF-SM3（core，`gm` feature） | 完成 2026-11-27 |
+| M9.2 | SM4 + SM4-GCM/CCM（GCM 引擎按 `CcmAes` 先例泛化；不预写 ops trait） | 未实施 |
+| M9.3 | SM2 曲线/ECDH/签名/密钥装载（随机 k + 盲化设计说明） | 未实施 |
+| M9.4 | 适配层 RFC 8998 集成 + Tongsuo 握手仲裁 + SM2 证书链 + CI 扩腿 | 未实施 |
+
+复用面：SM3 → `sha2.rs` 形态；SM4 → AES ct 纪律 + gcm/ccm 引擎；
+SM2 → `fp_field!`/`sw_curve!` + `sign.rs`/`der.rs` 模式；适配层 →
+cipher/kx/sign/verify 全套现有模式。
+
+## 7. 风险登记
+
+- **GCM 引擎泛化**（M9.2）触碰热路径——既有 AES 向量一行不改
+  全绿是硬门，基准前后对比（BENCHMARKS 工作流）。
+- **SM2 随机 k 重试循环与盲化**（M9.3）是侧信道最高风险点——
+  设计说明先写（AGENTS §5.2 P-256 先例）。
+- **CI 预算**：test-gm 独占 medium；超时就拆腿（AGENTS §6.4）。
+- **Tongsuo 构建**（M9.4）：CI 容器内可行性需提前验证；退路 =
+  自互操作 + 原语仲裁 + 显式记录覆盖缺口。
+- SM4 软件性能初期较低（掩码 S-box）——优化属后续性能轮，
+  正确性优先（AGENTS §5.5）。

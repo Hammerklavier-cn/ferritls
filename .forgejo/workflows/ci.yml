@@ -181,6 +181,26 @@ jobs:
           FERRITLS_TEST_NI: "1"
         run: cargo test --locked -p ferritls-rustls -p ferritls-interop
 
+  test-gm:
+    # 国密腿（M9.1，docs/GM.md）：gm feature 默认关闭，既有各腿零改动
+    # （test job 的 --all-features 自动含 gm）。本 job 覆盖 gm 单独开启
+    # （不与 fips 叠加）的 clippy 与 simd/标量双配置测试。core-only
+    # 编译量，medium 档足够；M9.2–M9.4 扩展时按 AGENTS §6.4 拆腿。
+    runs-on: codeberg-medium
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          ref: ${{ forgejo.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || forgejo.ref }}
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal \
+                --default-toolchain stable --component clippy
+          echo "$HOME/.cargo/bin" >> "$FORGEJO_PATH"
+      - run: cargo clippy --locked --workspace --all-targets --features ferritls-core/gm -- -D warnings
+      - run: cargo test --locked -p ferritls-core --features gm
+      - run: cargo test --locked -p ferritls-core --no-default-features --features gm
+
   bench-build:
     # bench 编译冒烟（防止基准腐化；实际测量在本地/按需进行）。
     # bench profile 与 test profile 是两次独立编译，必须单独占一个 runner。
@@ -247,6 +267,7 @@ jobs:
       - run: cargo +1.88.0 check --locked -p ferritls-core --no-default-features --features fips
       - run: cargo +1.88.0 check --locked -p ferritls-rustls --no-default-features --features fips
       - run: cargo +1.88.0 check --locked -p ferritls-rustls --no-default-features --features tls12
+      - run: cargo +1.88.0 check --locked -p ferritls-core --no-default-features --features gm
 
   fuzz:
     runs-on: codeberg-medium

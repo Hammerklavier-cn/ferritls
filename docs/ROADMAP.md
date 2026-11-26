@@ -28,6 +28,8 @@
 | CI 测试拆分 | `test-variants` 拆为 `test-scalar` / `test-ni` / `bench-build`，各自独占 runner，避免同一 runner 连续编译标量、默认/Ni、bench 三套配置超过 10 分钟 | 完成（2026-11-08） |
 | M8.6 | TLS 1.2（10 AEAD 套件，`tls12` 默认开启） | 完成（2026-11-21） |
 | M8 余项 | aarch64 后端；候选 X448 / P-521 / Ed448 | **未排期** |
+| M9.1 | 国密 SM3 + HMAC/HKDF-SM3（`gm` feature，见 docs/GM.md） | 完成（2026-11-27） |
+| M9.2–M9.4 | SM4/SM4-GCM/CCM → SM2 → RFC 8998 适配层集成 | 已规划未实施 |
 
 ## 测试完备性轮（完成 2026-11-05）
 
@@ -389,6 +391,53 @@ core，后端只算不比；失败 open 零化）。
 余留候选（未排期）：ChaCha AVX2/AVX-512 后端、Ni GCM CTR 交错、
 ECDH/ECDSA 硬件加速（握手对 ring ~8.5× 差距的主因）——见
 BENCHMARKS §5.8.3。
+
+## M9 — 国密（RFC 8998，计划与事实见 docs/GM.md）
+
+决策（2026-11-27）：范围 = RFC 8998 TLS 1.3 商密套件（不做 TLCP/
+GM/T 0024——rustls CryptoProvider 模型无法表达）；代码在 core 内
+经 `gm` feature 门控（**默认关闭**，FIPS 送审产物不含国密代码）；
+SM2/SM3/SM4 全部非批准（同 ChaCha20/Ed25519 口径）。仲裁分工：
+原语/证书层 = 自编译 OpenSSL 3.5.5（`distid` 参数、`-config` 绕过，
+见 GM.md §5.1）；握手层 = Tongsuo（M9.4 前编译）。
+
+### M9.1 — SM3 + HMAC-SM3 + HKDF-SM3（出口条件，动手前钉死）
+
+1. core：`sm3.rs`（GB/T 32905-2016，照 `sha2.rs` 形态：流式 +
+   one_shot + Drop 零化）；`HmacSm3`/`extract_sm3`/`expand_sm3`
+   经现有宏实例化；全部 `#[cfg(feature = "gm")]`。
+2. 向量：GB/T 32905 官方两组（"abc"、"abcd"×16）+ 空串逐字节核对；
+   填充边界/长消息/百万字节 'a'/SHAVS 风格蒙特卡洛（滚动三摘要链，
+   无官方 SM3 MCT——结构同 SHAVS §4.3，迭代规模自定并记录）由
+   **独立 Python 参照**（tools/gen_sm3_vectors.py）生成，全部经
+   自编译 OpenSSL 交叉核对；HMAC-SM3（RFC 4231 输入形态 + 131 B
+   超块长密钥）与 HKDF-SM3（RFC 5869 TC1–3 形态）同链生成，
+   OpenSSL `dgst -mac hmac` / `kdf HKDF` 交叉。落盘
+   `tests/vectors/gm/sm3_vectors.json` + `tests/sm3.rs`。
+3. 门：`cargo test -p ferritls-core --features gm` 与
+   `--no-default-features --features gm` 双配置绿；默认/fips 构建
+   （gm 关）零影响（既有测试一行不改）；clippy（含 gm）/fmt 绿。
+4. 文档同步：GM.md（新建）、ROADMAP、AGENTS（§6 布局/命令、§9
+   注记）、ARCHITECTURE（L1 层）、FIPS §6.6（非批准行）、lib.rs
+   模块表、VECTOR-PROVENANCE（sm3 行 + 再核对指引）。
+5. CI：新增 `test-gm` job（medium，core gm 双腿 + gm clippy）；
+   既有各腿零改动（`--all-features` 自动含 gm）。
+
+**完成记录（2026-11-27）**：`sm3.rs`（流式 + one_shot + Drop 零化，
+异或链值更新）+ `HmacSm3`/`extract_sm3`/`expand_sm3` 宏实例化，全部
+`gm` 门控；`tests/sm3.rs` 12 测试——官方 A.1/A.2 KAT 与 gmbz.org.cn
+PDF 原文逐字节核对，派生向量（14 填充边界 + 6 长消息 + 百万 'a' +
+100 检查点 MCT + 9 HMAC + 3 HKDF）经独立 Python 参照生成并全量
+OpenSSL 交叉（tools/gen_sm3_vectors.py）。验证：gm simd/标量双腿、
+默认 workspace、all-features（gm+fips）、core/rustls fips、clippy
+三配置（默认/gm/all-features）、fmt、MSRV 1.88（gm 标量 check）均绿；
+既有测试一行未改。CI 新增 test-gm job + msrv gm check 腿。
+
+### M9.2–M9.4（未实施；动手前按 GM.md §6 细化出口条件）
+
+M9.2 SM4 + SM4-GCM/CCM（GCM 引擎泛化，AES 向量零改动硬门）；
+M9.3 SM2 曲线/ECDH/签名/装载（随机 k 设计说明先写）；M9.4 适配层
+集成（双 ID、extract_keys 恒 Err、quic None）+ Tongsuo 握手仲裁。
 
 ## 已知问题
 

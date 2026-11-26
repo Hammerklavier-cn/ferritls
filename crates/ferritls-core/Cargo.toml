@@ -32,6 +32,11 @@ simd = []
 # 注意：此 feature 不是“已通过 CMVP 认证”的声明——认证落地前 rustls 侧
 # 的 fips() 恒为 false（见 AGENTS.md 硬性规则 3）。
 fips = []
+# 国密（ShangMi）算法：SM3/HMAC-SM3/HKDF-SM3（M9.1），后续 SM4/SM2
+# （M9.2/M9.3，见 docs/GM.md）。默认关闭——FIPS 送审构建（fips，
+# gm 不开）的编译产物不含国密代码，边界不膨胀。SM 算法全部非批准
+# （同 ChaCha20/Ed25519 口径），永不进批准模式套件清单。
+gm = []
 
 # serde_json 仅用于测试向量解析（dev-dependencies 不受边界白名单约束，
 # 见 AGENTS.md §2 规则 2）。

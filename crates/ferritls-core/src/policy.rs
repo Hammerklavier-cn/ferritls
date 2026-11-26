@@ -14,6 +14,7 @@
 //! | X25519（独立使用） | 非批准 | 仅可作为 ML-KEM 混合组件进入（M8+ 预研） |
 //! | ChaCha20-Poly1305 | 非批准 | |
 //! | Ed25519 | 非批准 | FIPS 186-5 不含 EdDSA |
+//! | SM3/SM4/SM2（国密，`gm` feature） | 非批准 | GB/T 32905/32907/32918，RFC 8998；默认关闭，见 docs/GM.md |
 //!
 //! “非批准”不等于“移除”：它们继续在非批准模式（默认 provider）提供，
 //! 但 [`crate::policy::fips_mode_enabled`] 为真时不得进入套件清单，上电
@@ -24,7 +25,8 @@
 pub enum Approval {
     /// FIPS 批准：可进入批准模式的套件清单，上电自检必须覆盖。
     Approved,
-    /// 非批准：仅在非批准模式提供（X25519、ChaCha20-Poly1305、Ed25519）。
+    /// 非批准：仅在非批准模式提供（X25519、ChaCha20-Poly1305、Ed25519、
+    /// 国密 SM 族——`gm` feature）。
     NonApproved,
 }
 

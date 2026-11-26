@@ -70,3 +70,4 @@ API 面内的拒绝路径。
 | `ccm/`（2026-11） | NIST SP800-38C CAVS 经 OpenSSL master 转载（aes-128/aes-256），tools/extract_ccmvs.py 提取 | `tests/ccm.rs` |
 | `d2i/`（2026-11） | OpenSSL master `test/d2i-tests/` 10 文件（Apache-2.0；CVE 回归 + 非最小 INTEGER + 高 tag 号） | `tests/attacker_corpus.rs` |
 | `corpus/`（2026-11） | BoringSSL master fuzz corpus 精选 31 文件（ISC/dual；LibFuzzer 演化语料；逐文件钉住解析结果） | `tests/attacker_corpus.rs` |
+| `gm/`（2026-11，M9.1） | **派生向量**（非第三方官方文件）：独立 Python SM3 参照（tools/gen_sm3_vectors.py，GB/T 32905-2016）生成，全部经自编译 OpenSSL 3.5.5 交叉核对；官方锚值（GB/T 附录 A.1/A.2）内联于 tests/sm3.rs 并与 gmbz.org.cn 原文逐字节核对 | `tests/sm3.rs`（`gm` feature） |
