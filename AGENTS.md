@@ -318,12 +318,15 @@ targets 在 `fuzz/`），零 panic。
   测试基础设施代码）。
 - `crates/ferritls-core/tests/<算法>.rs`：向量测试（全部启用；来源与
   核对方式见 `docs/VECTOR-PROVENANCE.md`）。
-- `tests/sm3.rs` / `tests/sm4.rs`（`gm` feature，M9.1/M9.2）：
-  SM3/HMAC-SM3/HKDF-SM3 与 SM4/SM4-GCM/SM4-CCM——官方 KAT
-  （GB/T 32905/32907 附录 A、RFC 8998 附录 A）内联 +
-  `tests/vectors/gm/` 派生向量（tools/gen_sm3_vectors.py /
-  gen_sm4_vectors.py 独立参照生成，OpenSSL 交叉/官方向量锚定；
-  文件头 `#![cfg(feature = "gm")]`，gm 关时编译为空二进制）。
+- `tests/sm3.rs` / `tests/sm4.rs` / `tests/sm2.rs`（`gm` feature，
+  M9.1/M9.2/M9.3）：SM3/HMAC-SM3/HKDF-SM3、SM4/SM4-GCM/SM4-CCM 与
+  SM2 曲线/ECDH/签名/装载——官方 KAT（GB/T 32905/32907 附录 A、
+  RFC 8998 附录 A）内联 + SM2 官方锚（GB/T 32918.2 附录 A.2 示例，
+  参照链）+ `tests/vectors/gm/` 派生向量（tools/gen_sm3_vectors.py /
+  gen_sm4_vectors.py / gen_sm2_vectors.py 独立参照生成，OpenSSL
+  交叉/官方向量锚定；SM2 点运算/ECDH 另经第三方 `ecdsa` 库交叉，
+  `pip install ecdsa`；文件头 `#![cfg(feature = "gm")]`，gm 关时
+  编译为空二进制）。
 - `tests/schedule_rfc8448.rs`：TLS 1.3 密钥调度全链外部真值（由
   tools/extract_rfc8448.py 生成，**勿手改**）。
 - `tests/wycheproof.rs` + `tests/vectors/`：Wycheproof 对抗性向量
@@ -512,13 +515,15 @@ job）：
 ## 9. 当前状态（2026-11）
 
 M0–M8.6 全部完成（含 P1/P2 性能轮、P3 TLS 1.2 性能轮、参数化收口轮、
-CI/发布加固轮、测试加固轮）；workspace 版本 0.9.1（**尚未发布**——下个 tag
-即 v0.9.1，crates.io 已发至 v0.6.0）。CI 已从 GitHub Actions 迁移到
-Codeberg/Forgejo Actions（`.forgejo/workflows/ci.yml`），只保留
+CI/发布加固轮、测试加固轮）；M9.1（SM3）/M9.2（SM4）/M9.3（SM2
+core）完成（`gm` feature 默认关闭，见 docs/GM.md）；workspace 版本
+0.9.2（**尚未发布**——crates.io 已发至 v0.6.0）。CI 已从 GitHub Actions
+迁移到 Codeberg/Forgejo Actions（`.forgejo/workflows/ci.yml`），只保留
 Linux x86_64 腿；Windows/macOS 退出 CI 门禁。逐项记录与数字见
-`docs/ROADMAP.md`；下一步 = M8 余项按需排期（aarch64 后端；候选
-X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
-动手前先细化）与 FIPS 阶段 B 准备（docs/FIPS.md §3）。
+`docs/ROADMAP.md`；下一步 = M9.4（RFC 8998 适配层 + Tongsuo 仲裁）、
+M8 余项按需排期（aarch64 后端；候选 X448 / P-521 / Ed448，出口条件
+草案见 ROADMAP「M8 发布后方向」，动手前先细化）与 FIPS 阶段 B 准备
+（docs/FIPS.md §3）。
 
 **实现级注记**（修订对应实现前必读；只记不变式、陷阱与守护测试）：
 
@@ -586,10 +591,15 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   传播 `Error::EntropyFailed` 而非 panic（§5.3；勿"简化"回 unwrap）。
 - `ecdh.rs::x25519_ladder`：u 坐标导入后必须 `from_raw` 进 Montgomery
   域（曾漏掉 → 全错一个 R 因子）。
-- `ecdh.rs::mul_point_pub`：公开标量 k 入口先 k mod n 规范化——k ≥ n
-  时中间前缀使 add_or_copy 落入 madd 的 h=0∧r=0 退化（曾污染 r0）；
-  `ladder`（blind 路径 d' = d + r·n）仍保留该理论例外前缀，触发概率
-  ~2⁻²⁵⁶，已文档化。
+- `ecdh.rs::add_or_copy`/`ladder`（M9.3 等点完备化）：madd 在
+  h=0∧r=0（等点相加）时公式退化为无穷远而真值为 2Q——现显式掩码
+  选择预计算 2Q（雅可比倍点，无模逆），阶梯对**任意**标量诚实。
+  旧注记"盲化路径例外前缀概率 ~2⁻²⁵⁶ 不可达"**仅对均匀随机标量
+  成立**：小标量高频触发（d′ = r·n + 2 在 r 奇时 j=1 前缀 ≡ (n+1)/2
+  mod n，d=2 失败率 ~50%，P-256/SM2 探针同构实测）。守护：
+  `p256/sm2_small_scalar_blind_path_regression`（每标量 20 次独立
+  盲化抽样）。`mul_point_pub` 的 k mod n 规范化保留为效率优化。
+  改动阶梯必须跑全部 ECDH/ECDSA 向量 + ecdh/sign 基准前后对比。
 - `sign.rs`（Ed25519）：`compress()` 仿射转换是 X/Z、Y/Z（非
   Jacobian 的 Z²/Z³），符号位取 `to_raw()` 后的规范奇偶；
   `curve_d()`（返回 `2d` 的 `&'static` 缓存）与 `base_point()` 均为
@@ -643,6 +653,21 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   （key_expansion_matches_official_round_keys）+ A.1/A.2（10⁶ 迭代）
   + ctr_batch 标量 oracle。`encrypt_ctr_batch` 低 32 位 BE 递增，
   与 AES 同构（GCM/CCM 引擎共用前提）。
+- `sign.rs`（SM2，M9.3，`gm` feature）：**ZA 的曲线参数全部由域常数
+  派生**（a = p−3 经 `F::zero().sub(&three())`，不手抄字节）；
+  e = SM3(ZA‖M) 全宽导入 mod n（官方示例曲线的 e 可 > n，锚值语义
+  是**未归约**原始哈希）；随机 k = 64B OS 熵 mod n（偏置 ≤ 2⁻²⁵⁶，
+  不套 RFC 6979——GB/T 32918.2 要求随机）；装载 d ∈ [1, n−2]
+  （d=n−1 使 1+d 不可逆），**BE→limbs 导入是 `limbs[i]`**（rchunks
+  从尾部起 i=0 = 最低位——曾写反 limbs[L−1−i] 致全量签名错误）；
+  k/r/s 的 ≥ n 字节比较必须**先假设 ≥、遇小字节推翻**（全等即 = n
+  也拒绝——旧"遇大字节才置位"形态漏掉 k=n）。`sign_with_k` 是
+  doc(hidden) 测试/向量入口。守护：tests/sm2.rs 12 测试 +
+  GB/T 32918.2 附录 A.2 官方锚（参照链）+ OpenSSL 双向交叉。
+- `der.rs`（SM2 门控例外，M9.3）：SM2 OID/`ParsedPrivateKey::Sm2`/
+  解析分派**不**随 gm 门控（纯 DER 分派无密码学）——保证适配层
+  穷举 match 在 core/gm 开而 rustls/gm 关的 feature unification
+  边角编译；SM2 密码学（fields/ecdh/sign）全部 gm 门控。
 - `gcm.rs`（GcmCore 泛化，M9.2）：模式逻辑（GHASH/CTR/tag）收敛在
   泛型 `GcmCore<C: GcmCipher>`（私有 trait，同 ccm.rs `CcmAes`
   先例），AES 软核与 `Sm4Gcm` 共用——改模式逻辑两处同时生效，

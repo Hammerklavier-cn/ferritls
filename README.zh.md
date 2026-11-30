@@ -21,9 +21,10 @@ FIPS 140-3 模块边界组织。它是 `aws-lc-rs`（C/汇编、cmake、编译�
 - **批准模式**（`fips` feature）：仅 NIST 批准算法 + SP 800-90A
   CTR-DRBG + 上电自检
 - **国密原语**（`ferritls-core` 的 `gm` feature，默认关闭）：
-  SM3 / HMAC-SM3 / HKDF-SM3（GB/T 32905）与 SM4 / SM4-GCM / SM4-CCM
-  （GB/T 32907、RFC 8998 AEAD）；RFC 8998 TLS 1.3 商密套件（SM2）
-  规划中——见 `docs/GM.md`。非 FIPS 批准；RFC 8998 为 Informational、
+  SM3 / HMAC-SM3 / HKDF-SM3（GB/T 32905）、SM4 / SM4-GCM / SM4-CCM
+  （GB/T 32907、RFC 8998 AEAD）与 SM2 曲线/ECDH/签名/PKCS#8 装载
+  （GB/T 32918、RFC 8998）；RFC 8998 TLS 1.3 套件装配规划中——
+  见 `docs/GM.md`。非 FIPS 批准；RFC 8998 为 Informational、
   非 IETF 背书的规范
 - 可选 **x86_64 硬件后端**（AES-NI / SHA-NI）：
   [`ferritls-backend-x86_64`](https://crates.io/crates/ferritls-backend-x86_64)，

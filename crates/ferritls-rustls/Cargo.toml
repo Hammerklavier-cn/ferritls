@@ -23,6 +23,8 @@ default = ["simd", "tls12"]
 simd = ["ferritls-core/simd"]
 # 转发到 ferritls-core 的批准模式门控（见 ferritls-core Cargo.toml 注释）。
 fips = ["ferritls-core/fips"]
+# 转发到 ferritls-core 的国密算法（M9.3 起；RFC 8998 套件装配 M9.4）。
+gm = ["ferritls-core/gm"]
 # TLS 1.2 适配（M8.6）：转发 rustls/tls12，启用 crate::tls12。
 tls12 = ["rustls/tls12"]
 

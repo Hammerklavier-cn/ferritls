@@ -79,9 +79,9 @@
 //! | [`hmac`] / [`hkdf`] | HMAC, HKDF (SHA-2 approved; SM3 instances under `gm`) | mixed |
 //! | [`aes`] / [`gcm`] / [`ccm`] | AES, AES-GCM, AES-CCM (SM4-GCM/CCM under `gm`) | mixed |
 //! | [`chacha20poly1305`] | ChaCha20-Poly1305 | not approved |
-//! | [`ecdh`] | X25519 (not approved), P-256/384 (approved) | mixed |
+//! | [`ecdh`] | X25519 (not approved), P-256/384 (approved), SM2 under `gm` | mixed |
 //! | [`mlkem`] | ML-KEM-512/768/1024 (FIPS 203) | approved |
-//! | [`sign`] | ECDSA, RSA (approved), Ed25519 (not approved) | mixed |
+//! | [`sign`] | ECDSA, RSA (approved), Ed25519 (not approved), SM2 under `gm` | mixed |
 //! | `sm3` / `sm4` | SM3 (GB/T 32905), SM4 (GB/T 32907) (`gm` feature, default off) | not approved |
 //! | [`drbg`] / [`entropy`] | SP 800-90A CTR-DRBG, OS entropy | approved |
 //! | [`selftest`] | Power-on self-tests (KATs) | required |

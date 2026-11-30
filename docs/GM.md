@@ -1,8 +1,9 @@
 # 国密（ShangMi）支持：计划、决策与已核实事实
 
 > 状态：M9.1（SM3 + HMAC/HKDF-SM3）、M9.2（SM4 + SM4-GCM/CCM）
-> 完成（2026-11-27）；M9.3–M9.4 已规划未实施。里程碑出口条件与
-> 完成记录在 `docs/ROADMAP.md`。
+> 完成（2026-11-27）、M9.3（SM2 曲线/ECDH/签名/装载）完成
+> （2026-11-30）；M9.4 已规划未实施。里程碑出口条件与完成记录在
+> `docs/ROADMAP.md`。
 > 本文件是国密方向的权威事实记录——修订实现前先读本文件与
 > AGENTS.md §5（AGENTS.md 规则 9：文档先行）。
 
@@ -130,7 +131,11 @@ README/文档措辞不得暗示任何合规背书。
 - **坑**：系统 openssl.cnf 的 `keyid:nonss` 选项被该构建拒绝——
   证书生成需 `-config /dev/null` 或专用最小配置。
 - **不能做**：TLS 层 SM 套件握手（3.5.5 无 RFC 8998 套件；上游
-  4.0 才合入，2026-03）。
+  4.0 才合入，2026-03）；**SM2 普通 ECDH derive**（2026-11-30 实测：
+  SM2 密钥类型无 exchange 操作，`pkeyutl -derive` 报 "operation not
+  supported for this keytype"；显式曲线参数编码同样被识别为 SM2）。
+  curveSM2 ECDH/点运算的独立仲裁改用第三方 `ecdsa` Python 库
+  （任意曲线支持，`pip install ecdsa`；tools/gen_sm2_vectors.py）。
 
 ### 5.2 Tongsuo（握手级仲裁，M9.4 前编译）
 
@@ -144,8 +149,17 @@ interop 测试 linux-gated（`openssl_tls12.rs` 模式）。
 |---|---|---|
 | M9.1 | SM3 + HMAC-SM3 + HKDF-SM3（core，`gm` feature） | 完成 2026-11-27 |
 | M9.2 | SM4 + SM4-GCM/CCM（GCM 引擎按 `CcmAes` 先例泛化；不预写 ops trait） | 完成 2026-11-27 |
-| M9.3 | SM2 曲线/ECDH/签名/密钥装载（随机 k + 盲化设计说明） | 未实施 |
+| M9.3 | SM2 曲线/ECDH/签名/密钥装载（随机 k + 盲化设计说明） | 完成 2026-11-30 |
 | M9.4 | 适配层 RFC 8998 集成 + Tongsuo 握手仲裁 + SM2 证书链 + CI 扩腿 | 未实施 |
+
+**M9.3 门控例外（2026-11-30 决策）**：`der.rs` 的 SM2 曲线 OID
+常量、`ParsedPrivateKey::Sm2` 变体与解析分派**不**随 gm 门控——
+纯 DER 分派无密码学，保证 ferritls-rustls 的穷举 match 在任意
+feature 组合下编译（cargo feature unification 允许 core/gm 开而
+rustls/gm 关）。SM2 密码学实现（fields/ecdh/sign）全部 gm 门控
+不变；FIPS 送审产物不含 SM2 密码学。ferritls-rustls 的 `gm` 转发
+feature 自 M9.3 起存在（KeyLoader 的 Sm2 臂 M9.3 返回显式错误，
+M9.4 替换为真实装配）。
 
 复用面：SM3 → `sha2.rs` 形态；SM4 → AES ct 纪律 + gcm/ccm 引擎；
 SM2 → `fp_field!`/`sw_curve!` + `sign.rs`/`der.rs` 模式；适配层 →
@@ -156,7 +170,10 @@ cipher/kx/sign/verify 全套现有模式。
 - **GCM 引擎泛化**（M9.2）触碰热路径——既有 AES 向量一行不改
   全绿是硬门，基准前后对比（BENCHMARKS 工作流）。
 - **SM2 随机 k 重试循环与盲化**（M9.3）是侧信道最高风险点——
-  设计说明先写（AGENTS §5.2 P-256 先例）。
+  设计说明先写（AGENTS §5.2 P-256 先例）。**实施中发现**（2026-11-30）：
+  盲化阶梯 madd 等点退化对小标量高频（旧"概率 ~2⁻²⁵⁶ 不可达"注记
+  仅对均匀随机标量成立）——`add_or_copy` 完备化修复 + ecdh/sign
+  基准前后对比，详见 ROADMAP M9.3 出口条件 5。
 - **CI 预算**：test-gm 独占 medium；超时就拆腿（AGENTS §6.4）。
 - **Tongsuo 构建**（M9.4）：CI 容器内可行性需提前验证；退路 =
   自互操作 + 原语仲裁 + 显式记录覆盖缺口。

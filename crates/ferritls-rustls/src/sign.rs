@@ -286,6 +286,13 @@ impl KeyLoader {
                     .map_err(|_| RustlsError::General("invalid Ed25519 seed length".into()))?;
                 Ok(Arc::new(Ed25519Key::new(&seed)))
             }
+            ferritls_core::der::ParsedPrivateKey::Sm2 { .. } => {
+                // M9.3：core 已支持 SM2 签名/装载；RFC 8998 套件装配
+                //（sm2sig_sm3 Signer）属 M9.4，届时替换本臂。
+                Err(RustlsError::General(
+                    "SM2 keys require the RFC 8998 adapter (M9.4)".into(),
+                ))
+            }
         }
     }
 }

@@ -34,6 +34,7 @@
 | `attacker_corpus.rs`（2026-11-05） | OpenSSL master `test/d2i-tests/` 10 文件（Apache-2.0；CVE-2016-2108/2109/7053 官方回归 + 非最小 INTEGER 双符号 + 高 tag 号）→ `tests/vectors/d2i/`；BoringSSL master `fuzz/{pkcs8,privkey,spki,cert,der_roundtrip}_corpus` 精选 31 文件（ISC License / OpenSSL dual，LibFuzzer 演化语料）→ `tests/vectors/corpus/` | 一次性全量烟测（2026-11-05）：BoringSSL 7 语料目录 **438 文件**喂全部解析/验证入口（PKCS#8/SPKI/裸 RSA/EC 点/Ed25519/ECDH 对端/三 AEAD open/DER 原语）**零 panic**；入库子集逐文件钉住解析结果（3 个合法 PKCS#8 + 其余 Err），防"静默从拒绝变接受"回归 |
 | `sm3.rs`（M9.1，2026-11-27，`gm` feature） | **官方 KAT**：GB/T 32905-2016 附录 A.1/A.2（"abc"、"abcd"×16），gmbz.org.cn 官方 PDF（RFC 8998 参考文献链接，2026-11-27 下载）原文逐字节核对（IV/T 常量/P0/P1/扩展式/异或链值更新同页核对）；**派生向量** `tests/vectors/gm/sm3_vectors.json`：填充边界 14 长度 + 长消息 6 + 百万字节 'a' + 蒙特卡洛 100 检查点×100 迭代（SHAVS §4.3 滚动三摘要链结构，**无官方 SM3 MCT**，规模自定）+ HMAC-SM3 9 例（RFC 4231 输入形态含 131 B 超块长密钥/空密钥/块边界密钥）+ HKDF-SM3 3 例（RFC 5869 TC1–3 形态）——期望值非官方文档值，由独立 Python 参照（tools/gen_sm3_vectors.py）生成 | 官方 KAT 逐字节核对；派生向量**全部**经自编译 OpenSSL 3.5.5 交叉核对（`dgst -sm3` / `dgst -mac HMAC` / `kdf HKDF` EXTRACT_ONLY/EXPAND_ONLY；LD_LIBRARY_PATH 与 `distid` 等环境要点见 docs/GM.md §5.1）；空密钥 HMAC 仅参照链覆盖（OpenSSL CLI 不接受空 hexkey） |
 | `sm4.rs`（M9.2，2026-11-27，`gm` feature） | **官方 KAT**：GB/T 32907-2016 附录 A.1（单块，另全部 32 轮密钥内联 src/sm4.rs 单元测试）/A.2（10⁶ 次迭代），gmbz.org.cn 官方 PDF 原文逐字节核对（S-box 全表/FK/CK/L/L'/反序输出同页核对）；RFC 8998 附录 A.1/A.2（SM4-GCM/SM4-CCM）与 RFC 原文逐字节核对；**派生向量** `tests/vectors/gm/sm4_vectors.json`：SM4-ECB 64 块 + AEAD 40 组（空/部分块/整块/长明文 × 空/短/长 AAD，覆盖 GHASH 两路径），由独立 Python 参照（tools/gen_sm4_vectors.py）生成 | 官方 KAT 逐字节核对；SM4-ECB 派生值经自编译 OpenSSL 3.5.5 `enc -sm4-ecb` 交叉；AEAD 参照先对 RFC 8998 官方向量锚定后生成（python-cryptography 不支持 SM4-GCM/CCM、OpenSSL CLI 无 AEAD 入口——同 ccm.rs M=16 链路）；GCM 引擎泛化经 criterion aead `pre-m92` 基线对比无 AES 回归 |
+| `sm2.rs`（M9.3，2026-11-30，`gm` feature） | **官方锚**：GB/T 32918.2-2016 附录 A.2 示例 1（**示例曲线**——RFC 8998 §3.2.1 明确允许测试用例使用其他参数集），gmbz.org.cn 官方 PDF（RFC 8998 参考文献链接，2026-11-30 下载）全部中间值（ZA/e/k·G/r/(1+d)⁻¹/s/t/s·G/t·P/和点/R）由独立 Python 参照逐字节复现；curveSM2 参数与 RFC 8998 §3.2.1 + GB/T 32918.5-2017 双重逐字节核对（内联守护 tests/sm2.rs）；**派生向量** `tests/vectors/gm/sm2_vectors.json`：k·G 锚 8 组（含 k=1/n−1）+ ECDH 3 对（含 d=1/n−2）+ 确定性签名 8 组（双 ID × 空消息/长消息/空 ID/200B 长 ID/d=n−2/k=n−1 边界），由锚定后的参照生成（tools/gen_sm2_vectors.py） | 点运算/ECDH 经第三方 `ecdsa` 库（pip install ecdsa）逐值独立核对——OpenSSL 3.5 SM2 密钥类型**无普通 ECDH derive**（实测 "operation not supported"，显式曲线参数同被识别为 SM2）；签名经自编译 OpenSSL 3.5.5 双向交叉 7/8（`pkeyutl -rawin -digest sm3 -pkeyopt distid`，错误 ID 必须失败）；空 ID 一例仅参照链覆盖（CLI distid 不接受空值，NUL 字节 ID 不可经 argv）；PKCS#8/SPKI 样本由参照构造并与 OpenSSL 密钥导入互认 |
 
 ## 2026-09-07 修订说明
 
@@ -125,3 +126,10 @@
    派生向量 `python3 tools/gen_sm4_vectors.py` 一键重生成
    （10⁶ 迭代锚约 2 分钟；ECB 经 OpenSSL 交叉，AEAD 参照对 RFC 8998
    锚定后生成）。
+10. SM2（M9.3）：官方锚从 gmbz.org.cn 的 GB/T 32918.2-2016 PDF
+    附录 A.2 示例 1 核对（全部中间值；URL 见 RFC 8998 参考文献）；
+    curveSM2 参数从 RFC 8998 §3.2.1 与 GB/T 32918.5-2017 PDF 双重
+    核对；派生向量 `python3 tools/gen_sm2_vectors.py` 一键重生成
+    （依赖 `pip install ecdsa` 作点运算/ECDH 独立仲裁 + 自编译
+    OpenSSL 签名双向交叉；OpenSSL 路径经 `--openssl`/
+    `FERRITLS_SM_OPENSSL` 覆盖，环境要点见 docs/GM.md §5.1）。

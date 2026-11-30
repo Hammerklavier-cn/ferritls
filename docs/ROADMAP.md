@@ -30,7 +30,8 @@
 | M8 余项 | aarch64 后端；候选 X448 / P-521 / Ed448 | **未排期** |
 | M9.1 | 国密 SM3 + HMAC/HKDF-SM3（`gm` feature，见 docs/GM.md） | 完成（2026-11-27） |
 | M9.2 | 国密 SM4 + SM4-GCM/CCM（GCM 引擎泛化） | 完成（2026-11-27） |
-| M9.3–M9.4 | SM2 → RFC 8998 适配层集成 | 已规划未实施 |
+| M9.3 | 国密 SM2 曲线/ECDH/签名/密钥装载（core，`gm` feature） | 完成（2026-11-30） |
+| M9.4 | RFC 8998 适配层集成 + Tongsuo 握手仲裁 | 已规划未实施 |
 
 ## 测试完备性轮（完成 2026-11-05）
 
@@ -469,11 +470,108 @@ CCM 向量与断言零改动全绿、criterion aead `pre-m92` 基线对比 16 �
 全部 −1.8%…−0.3%（噪声带，无回归）、clippy 三配置/fmt/rustdoc
 双配置（-D warnings）、MSRV 1.88（gm 标量）均绿。
 
-### M9.3–M9.4（未实施；动手前按 GM.md §6 细化出口条件）
+### M9.3 — SM2 曲线/ECDH/签名/密钥装载（出口条件，动手前钉死）
 
-M9.2 SM4 + SM4-GCM/CCM（GCM 引擎泛化，AES 向量零改动硬门）；
-M9.3 SM2 曲线/ECDH/签名/装载（随机 k 设计说明先写）；M9.4 适配层
-集成（双 ID、extract_keys 恒 Err、quic None）+ Tongsuo 握手仲裁。
+**侧信道设计说明（先写，GM.md 风险登记；P-256 先例）**：
+
+- **标量乘**：复用 `sw_curve!` 的 (R0, R1=R0+Q) 不变式阶梯 +
+  标量盲化 d′ = d + r·n（r 为 OS 熵 64 位随机整数，整数加法不取模）
+  ——位选择/点选择全掩码，无秘密条件分支/访存。SM2 的 a = −3 mod p
+  （RFC 8998 §3.2.1 与 GB/T 32918.5 双重核对），宏的 a=−3 公式直接
+  适用；cofactor h=1，无小阶子群面（无穷远结果检查保留）。
+  **等点加法完备化（出口条件 5）**：madd 的 h=0∧r=0 退化显式返回
+  预计算 2Q——小标量（测试/k=1 边界）不再依赖"概率不可达"论证。
+- **随机 k（GB/T 32918.2 要求随机，不套 RFC 6979）**：64 字节 OS 熵
+  → mod n 按位归约（`from_bytes_be_mod`，ct；偏置 ≤ 2⁻²⁵⁶，同
+  `SecretKey::generate` 先例），k=0 重抽；上限 8 次 → `EntropyFailed`。
+  签名重试条件 r=0 / r+k=n / s=0 为秘密条件分支，概率各 ~2⁻²⁵⁶——
+  与 ECDSA `sign` 的零检查同先例（sign.rs 已有实践），实际不可观测。
+- **标量域算术**（r = e+x₁、s = (1+d)⁻¹(k−r·d)、Fermat 逆）：全部
+  ct Montgomery 乘/加/减 + 固定指数掩码模幂，无秘密控制流。
+- **验证路径**：全公开数据（r/s/t/u 坐标），可变时间无妨；
+  `mul_point_pub` 入口 k mod n 规范化（AGENTS §9 既有注记）。
+- **零化**：d（Drop）、k 字节与盲化标量 Vec（显式）、熵种子（构造后）；
+  标量域 Copy 临时值同 ECDSA 先例（栈上，不单独 Drop）。
+- **ZA/e**：输入全公开（ID/消息/公钥），常规 SM3 流式。
+
+**出口条件**：
+
+1. core（全部 `#[cfg(feature = "gm")]` 门控密码学实现）：
+   - `fields.rs`：`FpSm2`/`FpSm2Scalar`（`fp_field!` 4 limb，参数
+     编译期推导 R/R²/N0，不手抄）；
+   - `ecdh.rs`：`sw_curve!` 增加批准状态参数（P-256/384 传 Approved
+     行为不变），`sm2` 实例 NonApproved——ECDHE = 普通 ECDH（RFC 8998
+     §3.4，**不是** GB/T 32918.3 密钥交换协议），共享秘密取 x 坐标；
+   - `sign.rs`：`sm2` 模块——`SigningKey`（d ∈ [1, n−2] 装载校验，
+     d=n−1 使 1+d 不可逆）、`sign(id, message)` 显式 ID 参数（双 ID
+     语义由调用方选择，GM.md §3）、随机 k、DER SEQUENCE{r,s}；
+     `VerifyKey::from_sec1_point` + `verify(id, message, sig)`
+     （t=(r+s) mod n ≠ 0、R=(e+x₁) mod n 比对）；测试/向量专用
+     `sign_with_k`（doc(hidden)，生产禁用）；
+   - `der.rs`：SM2 曲线 OID（1.2.156.10197.1.301）识别 +
+     `ParsedPrivateKey::Sm2`。**门控例外（记录于 GM.md）**：OID 常量/
+     枚举变体/解析分派**不** gm 门控——纯 DER 分派无密码学，保证
+     ferritls-rustls 穷举 match 在任意 feature 组合下编译（core/gm
+     开而 rustls/gm 关的 unification 边角）；SM2 密码学实现全部 gm
+     门控不变。适配层 KeyLoader 的 Sm2 臂 M9.3 返回显式错误
+     （RFC 8998 装配属 M9.4），ferritls-rustls 增加 `gm` 转发 feature。
+2. 向量（AGENTS 规则 7 链路，同 SM4-AEAD 先例）：
+   - **官方锚**：GB/T 32918.2-2016 附录 A.2 示例 1（**示例曲线**，
+     RFC 8998 §3.2.1 明确允许用于测试用例）——独立 Python 参照
+     （tools/gen_sm2_vectors.py，通用曲线参数）逐字节复现全部中间值
+     （ZA/e/k·G/r/(1+d)⁻¹/s/t/s·G/t·P/R），与 gmbz.org.cn 官方 PDF
+     核对；curveSM2 参数与 RFC 8998 §3.2.1 + GB/T 32918.5 双重核对；
+   - **派生向量**（参照锚定后生成，落盘 tests/vectors/gm/sm2_vectors.json）：
+     curveSM2 的 k·G 锚、ECDH 共享秘密、固定 (d,k) 确定性签名
+     （双 ID：`1234567812345678` / `TLSv1.3+GM+Cipher+Suite`，含空
+     消息/空 ID/长 ID 形态）；
+   - **OpenSSL 交叉**（自编译 3.5.5，生成期）：ECDH 经
+     `pkeyutl -derive`；签名经 `pkeyutl -sign/-verify -rawin -digest
+     sm3 -pkeyopt distid:<ID>` 双向（参照签名 OpenSSL 验、OpenSSL
+     签名参照验）；PKCS#8 装载样本经 `ecparam -name SM2 -genkey` 生成。
+3. 对抗性测试（Wycheproof 不覆盖 SM，自建）：离曲线/非法编码公钥、
+   r/s 零/超阶/负数/非最短 DER/尾随字节、错误 ID、篡改消息、
+   d=0/n−1 装载拒绝、PKCS#8 畸形矩阵——全部 Err 不 panic。
+4. 门：gm simd/标量双腿绿；**默认/fips 构建零影响（既有测试一行不改）**；
+   `sw_curve!` 参数化不改变 P-256/384 行为（既有 ECDH/ECDSA 向量即
+   回归 oracle）；clippy 三配置/fmt/rustdoc 双配置（-D warnings）/
+   MSRV 1.88（gm 标量）绿。
+5. **实施中发现的既有缺陷（2026-11-30，SM2 小标量锚测试暴露）**：
+   `sw_curve!` 盲化阶梯的 madd 在 h=0∧r=0（等点相加）时误返无穷远。
+   均匀随机标量触发概率 ~2⁻²⁵⁶（旧注记据此认为不可达），但**小标量
+   高频**：d′ = r·n + d 的二进制前缀在 r 为奇数时 ≡ (n+1)/2 mod n
+   （d=2 时失败率 ~50%，P-256/SM2 探针实测同构）。修复：`add_or_copy`
+   预计算 2Q（雅可比倍点，无模逆），h=0∧r=0 掩码选择返回 2Q——
+   对全部标量诚实。该修复触碰 P-256/384 热路径：**基准前后对比**
+   （criterion ecdh/sign `pre-sm2fix` 基线）+ 既有全部向量一行不改
+   全绿为硬门；AGENTS §9 旧注记同步修订。
+6. 文档同步：GM.md（状态+门控例外）、ROADMAP、AGENTS §9 注记、
+   ARCHITECTURE、lib.rs 模块表、VECTOR-PROVENANCE（sm2 行+再核对
+   指引）、README 中英。
+
+**完成记录（2026-11-30）**：`FpSm2`/`FpSm2Scalar`（fp_field! 编译期
+推导 + 常数锚 + 双 oracle）；`sw_curve!` 批准状态参数化 + `ecdh::sm2`
+（NonApproved）；`sign::sm2`（ZA 参数由域常数派生、随机 k = 64B OS 熵
+mod n、d ∈ [1, n−2] 装载校验、双 ID 常量、sign_with_k 测试入口）；
+`der.rs` SM2 PKCS#8 分派（门控例外见 GM.md）+ ferritls-rustls `gm`
+转发 feature + KeyLoader Sm2 臂（M9.4 替换）。**等点完备化修复**：
+add_or_copy 显式返回预计算 2Q（小标量盲化路径旧缺陷，d=2 失败率
+~50%）+ p256/sm2 小标量回归测试（每标量 20 次独立盲化抽样）。
+向量：GB/T 32918.2-2016 附录 A.2 示例 1 全中间值经独立 Python 参照
+逐字节锚定（官方 PDF 2026-11-30 下载核对）；curveSM2 参数 RFC 8998 +
+GB/T 32918.5 双重核对（内联守护）；派生 k·G 8 组 + ECDH 3 对 +
+确定性签名 8 组（tools/gen_sm2_vectors.py），点运算/ECDH 经第三方
+ecdsa 库交叉、签名经 OpenSSL 双向交叉 7/8（空 ID 仅参照链）。
+验证：tests/sm2.rs 12 测试 + core gm lib 76 测试绿；gm simd/标量、
+workspace 默认/all-features、core/rustls fips 全绿（既有测试一行
+未改）；clippy 三配置/fmt/rustdoc 双配置（-D warnings）/MSRV 1.88
+（gm 标量）绿；criterion ecdh/sign `pre-sm2fix` 基线对比 16 项全部
+−1.44%…+0.18%（噪声带，等点修复无性能回归）。
+
+### M9.4（未实施；动手前按 GM.md §6 细化出口条件）
+
+M9.4 适配层集成（双 ID、extract_keys 恒 Err、quic None）+ Tongsuo
+握手仲裁 + SM2 证书链 + CI 扩腿。
 
 ## 已知问题
 

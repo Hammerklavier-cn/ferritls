@@ -24,6 +24,7 @@
         │  L2  hmac · hkdf · gcm · ccm                │
         │      （gcm/ccm 引擎 AES/SM4 共用，M9.2）   │
         │  L3  ecdh · mlkem · sign · drbg · selftest  │
+        │      （ecdh/sign 含 SM2，gm，M9.3）         │
         │  依赖白名单：subtle / zeroize / getrandom   │
         └──────────────────▲──────────────────────────┘
                            │ ops::install()（应用侧显式，可选）

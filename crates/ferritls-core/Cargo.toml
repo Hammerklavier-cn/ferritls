@@ -33,10 +33,11 @@ simd = []
 # 的 fips() 恒为 false（见 AGENTS.md 硬性规则 3）。
 fips = []
 # 国密（ShangMi）算法：SM3/HMAC-SM3/HKDF-SM3（M9.1）、
-# SM4/SM4-GCM/SM4-CCM（M9.2），后续 SM2（M9.3，见 docs/GM.md）。
-# 默认关闭——FIPS 送审构建（fips，gm 不开）的编译产物不含国密代码，
-# 边界不膨胀。SM 算法全部非批准（同 ChaCha20/Ed25519 口径），
-# 永不进批准模式套件清单。
+# SM4/SM4-GCM/SM4-CCM（M9.2）、SM2 曲线/ECDH/签名（M9.3，见 docs/GM.md）。
+# 默认关闭——FIPS 送审构建（fips，gm 不开）的编译产物不含国密密码学，
+# 边界不膨胀（der.rs 的 SM2 OID 解析分派除外：纯 DER 无密码学，
+# 保证适配层穷举 match 全 feature 组合编译，见 docs/GM.md 门控例外）。
+# SM 算法全部非批准（同 ChaCha20/Ed25519 口径），永不进批准模式套件清单。
 gm = []
 
 # serde_json 仅用于测试向量解析（dev-dependencies 不受边界白名单约束，

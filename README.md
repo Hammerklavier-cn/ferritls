@@ -23,10 +23,11 @@ cmake, slow builds) and the unmaintained `rustls-rustcrypto`.
 - **Approved mode** (`fips` feature): NIST-approved algorithms only,
   SP 800-90A CTR-DRBG, power-on self-tests
 - **ShangMi primitives** (`gm` feature in `ferritls-core`, default off):
-  SM3 / HMAC-SM3 / HKDF-SM3 (GB/T 32905) and SM4 / SM4-GCM / SM4-CCM
-  (GB/T 32907, RFC 8998 AEAD); RFC 8998 TLS 1.3 suites (SM2) are
-  planned — see `docs/GM.md`. Not FIPS-approved; RFC 8998 is an
-  informational, non-IETF-endorsed profile
+  SM3 / HMAC-SM3 / HKDF-SM3 (GB/T 32905), SM4 / SM4-GCM / SM4-CCM
+  (GB/T 32907, RFC 8998 AEAD) and SM2 curve / ECDH / signatures /
+  PKCS#8 loading (GB/T 32918, RFC 8998); RFC 8998 TLS 1.3 suite
+  assembly is planned — see `docs/GM.md`. Not FIPS-approved; RFC 8998
+  is an informational, non-IETF-endorsed profile
 - Optional **x86_64 hardware backend** (AES-NI / SHA-NI):
   [`ferritls-backend-x86_64`](https://crates.io/crates/ferritls-backend-x86_64),
   a separate crate registered at runtime (outside the FIPS boundary)
