@@ -503,8 +503,8 @@ artifact 只用于覆盖率报告。
 ## 9. 当前状态（2026-11）
 
 M0–M8.6 全部完成（含 P1/P2 性能轮、P3 TLS 1.2 性能轮、参数化收口轮、
-CI/发布加固轮、测试加固轮）；workspace 版本 0.9.1（**尚未发布**——下个 tag
-即 v0.9.1，crates.io 已发至 v0.6.0）。CI 已迁回 GitHub Actions
+CI/发布加固轮、测试加固轮）；workspace 版本 0.9.2（**尚未发布**——
+crates.io 已发至 v0.6.0）。CI 已迁回 GitHub Actions
 （`.github/workflows/ci.yml`；2026-11 曾临时迁至 Codeberg/Forgejo），
 只保留 Linux x86_64 腿；Windows/macOS 退出 CI 门禁。逐项记录与数字见
 `docs/ROADMAP.md`；下一步 = M8 余项按需排期（aarch64 后端；候选
