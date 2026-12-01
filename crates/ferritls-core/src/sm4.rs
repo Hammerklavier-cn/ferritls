@@ -139,8 +139,8 @@ impl Sm4 {
     /// 就地加密一个块（32 轮迭代 + 反序输出）。
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
         let [mut x0, mut x1, mut x2, mut x3] = words(block);
-        for i in 0..32 {
-            let next = x0 ^ t(x1 ^ x2 ^ x3 ^ self.rk[i]);
+        for &rk in &self.rk {
+            let next = x0 ^ t(x1 ^ x2 ^ x3 ^ rk);
             x0 = x1;
             x1 = x2;
             x2 = x3;
@@ -153,8 +153,8 @@ impl Sm4 {
     /// 就地解密一个块（同构，轮密钥逆序；GB/T 32907-2016 §7.2）。
     pub fn decrypt_block(&self, block: &mut [u8; 16]) {
         let [mut x0, mut x1, mut x2, mut x3] = words(block);
-        for i in (0..32).rev() {
-            let next = x0 ^ t(x1 ^ x2 ^ x3 ^ self.rk[i]);
+        for &rk in self.rk.iter().rev() {
+            let next = x0 ^ t(x1 ^ x2 ^ x3 ^ rk);
             x0 = x1;
             x1 = x2;
             x2 = x3;
