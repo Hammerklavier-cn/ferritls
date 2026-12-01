@@ -669,6 +669,17 @@ test-gm-scalar；Tongsuo 腿不在 CI（预算，覆盖缺口显式记录）。
 跨套件恢复实测为 Full（rustls 服务端要求精确套件），同套件恢复
 保持 Resumed；测试已锁定。
 
+**后续加固（2026-12-02，M9 完成后的测试补强）**：新增
+`crates/ferritls-core/tests/gm_differential.rs`——以 RustCrypto
+`sm3` 0.5 / `sm4` 0.6 / `sm2` 0.14 与 `gmcrypto-core` 1.21 为独立
+代码基做原语差分（13 测试）：SM3 全长度/流式分块、HMAC/HKDF-SM3、
+SM4 单块双向、SM4-GCM/CCM 随机参数矩阵、SM2 公钥/ECDH/签名双 ID/
+任意字节 ID/标量边界/公钥解析接受面/无穷远点伪造拒绝。固定锚取自
+RustCrypto 的 OpenSSL SM2 向量与 gmcrypto-core 的 gmssl/OpenSSL
+GCM/CCM KAT；参照 crate 仅列 dev-dependencies（不进发布依赖或
+FIPS 边界），来源记录见 VECTOR-PROVENANCE。simd/标量双腿、clippy/
+fmt 绿；官方 KAT 仍为最终仲裁。
+
 ## 已知问题
 
 - windows-gnu 工具链构建带 cc 依赖的 dev-deps 需要 ucrt64 在 PATH

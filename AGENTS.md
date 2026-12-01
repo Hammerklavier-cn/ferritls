@@ -330,6 +330,14 @@ targets 在 `fuzz/`），零 panic。
   交叉/官方向量锚定；SM2 点运算/ECDH 另经第三方 `ecdsa` 库交叉，
   `pip install ecdsa`；文件头 `#![cfg(feature = "gm")]`，gm 关时
   编译为空二进制）。
+- `tests/gm_differential.rs`（`gm` feature）：M9 的**社区参照差分**
+  测试——RustCrypto `sm3`/`sm4`/`sm2` 与 `gmcrypto-core` 作为独立
+  代码基，覆盖随机长度/流式分块（SM3/HMAC/HKDF）、SM4 单块双向、
+  SM4-GCM/CCM 随机参数矩阵、SM2 公钥/ECDH/签名双 ID/任意字节 ID/
+  标量边界/公钥解析面/无穷远点伪造。固定锚：RustCrypto 的
+  OpenSSL SM2 向量 + gmcrypto-core 的 gmssl GCM / OpenSSL CCM KAT。
+  这些 crate 仅列 core 的 dev-dependencies（不进发布依赖或 FIPS
+  边界）；来源与版本记录见 docs/VECTOR-PROVENANCE.md。
 - `tests/schedule_rfc8448.rs`：TLS 1.3 密钥调度全链外部真值（由
   tools/extract_rfc8448.py 生成，**勿手改**）。
 - `tests/wycheproof.rs` + `tests/vectors/`：Wycheproof 对抗性向量
@@ -664,7 +672,9 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   旋转量 j mod 32；W'[j] = W[j] ⊕ W[j+4]（扩展数组 68 字，勿按
   SHA-2 的 64 字写）。填充与 SHA-256 同形。无 ops 分发（无硬件
   后端排期，不预写 trait）。守护：官方 A.1/A.2 KAT + 100 检查点
-  蒙特卡洛 + 填充边界矩阵（tests/sm3.rs）。
+  蒙特卡洛 + 填充边界矩阵（tests/sm3.rs）；另经
+  tests/gm_differential.rs 与 RustCrypto/gmcrypto-core 做随机长度、
+  流式分块、HMAC/HKDF 差分。
 - `sm4.rs`（GB/T 32907，M9.2，`gm` feature）：**输出反序**
   （Y = X35‖X34‖X33‖X32）——Feistel 末轮不交换的等价形态，漏反序
   即全错；τ 是 4 路并行 S-box（掩码全扫描，单字节锚 Sbox(EF)=84
@@ -672,7 +682,9 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   (4i+j)×7 mod 256 编译期生成。守护：官方全部 32 轮密钥逐字锚
   （key_expansion_matches_official_round_keys）+ A.1/A.2（10⁶ 迭代）
   + ctr_batch 标量 oracle。`encrypt_ctr_batch` 低 32 位 BE 递增，
-  与 AES 同构（GCM/CCM 引擎共用前提）。
+  与 AES 同构（GCM/CCM 引擎共用前提）。差分：RustCrypto 单块
+  加解密 + gmcrypto-core 的 SM4-GCM/CCM 随机参数矩阵
+  （tests/gm_differential.rs，含 gmssl/OpenSSL 固定 KAT）。
 - `sign.rs`（SM2，M9.3，`gm` feature）：**ZA 的曲线参数全部由域常数
   派生**（a = p−3 经 `F::zero().sub(&three())`，不手抄字节）；
   e = SM3(ZA‖M) 全宽导入 mod n（官方示例曲线的 e 可 > n，锚值语义
@@ -683,7 +695,9 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   k/r/s 的 ≥ n 字节比较必须**先假设 ≥、遇小字节推翻**（全等即 = n
   也拒绝——旧"遇大字节才置位"形态漏掉 k=n）。`sign_with_k_for_test` 是
   doc(hidden) 测试/向量入口。守护：tests/sm2.rs 13 测试 +
-  GB/T 32918.2 附录 A.2 官方锚（参照链）+ OpenSSL 双向交叉。
+  GB/T 32918.2 附录 A.2 官方锚（参照链）+ OpenSSL 双向交叉 +
+  tests/gm_differential.rs（RustCrypto/gmcrypto-core 互验签名、
+  ECDH、标量边界、公钥解析面与无穷远点伪造拒绝）。
 - `der.rs`（SM2 门控例外，M9.3）：SM2 OID/`ParsedPrivateKey::Sm2`/
   解析分派**不**随 gm 门控（纯 DER 分派无密码学）——保证适配层
   穷举 match 在 core/gm 开而 rustls/gm 关的 feature unification

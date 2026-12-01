@@ -45,6 +45,23 @@ gm = []
 [dev-dependencies]
 criterion = "0.8.2"
 serde_json = "1"
+# M9（国密）差分测试的社区参照实现，仅 dev 目标、不进入发布依赖或
+# FIPS 边界（AGENTS.md §2 规则 2）：
+# - sm3/sm4/sm2：RustCrypto 实现（官方仓库的独立代码基）
+# - gmcrypto-core：社区 SM4-GCM/CCM 与 X.509/PKCS#8 参照；用于
+#   AEAD 与 SM2 验证的第三方交叉（RustCrypto 无 SM4 AEAD）
+sm3 = "0.5"
+sm4 = { version = "0.6", default-features = false }
+sm2 = { version = "0.14", default-features = false, features = [
+    "der",
+    "dsa",
+    "pkcs8",
+    "precomputed-tables",
+    "std",
+] }
+gmcrypto-core = { version = "1.21", features = ["sm4-aead"] }
+# 与 sm2 共用同一 elliptic-curve 实例；仅启用 ECDH 以取得 x 坐标参照。
+elliptic-curve = { version = "0.14", features = ["ecdh"] }
 
 # 性能基准（criterion，harness = false）。基准是 dev 目标，不进入 FIPS
 # 边界；运行 `cargo bench -p ferritls-core`。

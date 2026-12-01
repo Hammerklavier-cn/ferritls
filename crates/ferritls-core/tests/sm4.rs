@@ -59,8 +59,16 @@ fn sm4_ecb_cross_checked_vectors() {
     for case in doc["ecb"].as_array().unwrap() {
         let key: [u8; 16] = hex(case["key"].as_str().unwrap()).try_into().unwrap();
         let mut block: [u8; 16] = hex(case["pt"].as_str().unwrap()).try_into().unwrap();
-        Sm4::new(&key).encrypt_block(&mut block);
+        let sm4 = Sm4::new(&key);
+        sm4.encrypt_block(&mut block);
         assert_hex(&block, case["ct"].as_str().unwrap(), "SM4-ECB cross");
+        // 解密方向独立走一遍（同向量反向；避免只测加密路径）。
+        sm4.decrypt_block(&mut block);
+        assert_hex(
+            &block,
+            case["pt"].as_str().unwrap(),
+            "SM4-ECB decrypt cross",
+        );
     }
 }
 

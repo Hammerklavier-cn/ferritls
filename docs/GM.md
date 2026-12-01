@@ -105,7 +105,7 @@ README/文档措辞不得暗示任何合规背书。
 - 官方向量：RFC 8998 附录 A（SM4-GCM / SM4-CCM 各一组）；
   GB/T 32905-2016（SM3 两组）、GB/T 32907-2016（SM4 含 10⁶ 迭代）、
   GB/T 32918.2（SM2 签名示例）。Wycheproof 不覆盖 SM 算法——
-  对抗性测试自建。
+  对抗性测试自建；另有社区参照差分（§5.3）。
 
 ## 4. 已钉住的 DER 事实（自编译 OpenSSL 3.5.5 实测，2026-11-27）
 
@@ -194,6 +194,38 @@ RFC 8998 握手互操作的独立对手盘（自编译 OpenSSL 只能仲裁原�
   （AGENTS §6.4）——CI 的 gm 互操作腿只跑自互操作矩阵（simd +
   `test-gm-scalar` 标量腿），Tongsuo 仲裁为本地/发布前验证项，覆盖
   缺口在此显式记录。
+
+### 5.3 社区参照差分测试（原语层，`tests/gm_differential.rs`）
+
+官方 KAT 只给少量固定示例，无法覆盖随机长度/分块/标量形态。M9 另以
+**两个独立代码基**做差分，防止“官方向量全绿但实现只对示例正确”：
+
+| 参照 | 版本 | 覆盖 |
+|---|---|---|
+| RustCrypto `sm3` | 0.5 | SM3 随机长度（0–130 全长度 + 填充边界 + 64 KiB）、流式分块 |
+| RustCrypto `sm4` | 0.6 | SM4 单块加解密 512 组随机密钥/明文，双向互解 |
+| RustCrypto `sm2` | 0.14 | 公钥 `d·G`、ECDH x 坐标、签名双向互验（双 ID/空 ID/二进制 ID）、标量边界、公钥解析接受面 |
+| `gmcrypto-core` | 1.21 | HMAC-SM3/HKDF-SM3、SM4-GCM/CCM（RustCrypto 无 SM4 AEAD）、SM2 验证 |
+
+固定锚：RustCrypto 仓库的 OpenSSL 生成 SM2 向量
+（`ID=example@rustcrypto.org`, `M="testing"`）；`gmcrypto-core` 的
+gmssl 3.1.1 SM4-GCM KAT 与 OpenSSL 3.x EVP SM4-CCM KAT（仅取
+nonce 12 / tag 16 的本实现参数面）。另含 `[s]G+[r+s]P=O` 的
+SM2 无穷远点伪造拒绝用例（与 RustCrypto 的
+`verify_rejects_point_at_infinity` 同构）。
+
+这些 crate **只**是 `ferritls-core` 的 dev-dependencies：不进入发布
+依赖、不进入 FIPS 边界，`gm` 关闭时测试文件编译为空。运行：
+
+```bash
+cargo test -p ferritls-core --features gm --test gm_differential
+cargo test -p ferritls-core --no-default-features --features gm \
+  --test gm_differential          # 标量回退腿
+```
+
+来源与版本固定记录见 docs/VECTOR-PROVENANCE.md；升级任一参照 crate
+必须重跑本文件并在 PR 说明差异（参照实现本身也可能有 bug，故保留
+官方 KAT 作为最终仲裁）。
 
 ## 6. 里程碑拆分（出口条件详见 ROADMAP）
 
