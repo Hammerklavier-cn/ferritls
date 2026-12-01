@@ -61,9 +61,10 @@ ferritls/
 │                            #   unsafe 限于叶子模块与 kernel trampoline，
 │                            #   经 core::ops 注册）
 ├── docs/                    # ARCHITECTURE / FIPS / ROADMAP / VECTOR-PROVENANCE / BENCHMARKS
-├── .forgejo/workflows/ci.yml # Codeberg/Forgejo Actions：fmt / clippy(-D warnings)
+├── .github/workflows/ci.yml # GitHub Actions：fmt / clippy(-D warnings)
 │                            #   / Linux x86_64 test / cargo-deny / fuzz 冒烟
-│                            #   / tag 触发的 crates.io 发布 + Codeberg Release
+│                            #   / tag 触发的 crates.io 发布 + GitHub Release
+├── .github/dependabot.yml   # cargo / github-actions 每周依赖更新
 └── deny.toml                # 许可 + 供应链约束
 ```
 
@@ -413,47 +414,45 @@ Windows（msys2/windows-gnu）注意：带 cc 构建依赖的 dev-deps
 （criterion 0.8 → alloca）需要 ucrt64 工具链在 PATH **最前**
 （`export PATH="/c/msys64/ucrt64/bin:$PATH"`），否则 gcc 子进程混载
 mingw64 DLL 会**静默崩溃**（cc-rs 报 exit 1 无诊断）——与 ring 构建
-的已知约束同源。CI（Codeberg Linux 容器）不受影响；Windows/macOS
-已退出 CI 门禁，仅保留本地/社区验证路径。
+的已知约束同源。CI（GitHub Actions 的 Linux runner）不受影响；
+Windows/macOS 已退出 CI 门禁，仅保留本地/社区验证路径。
 
-### 6.4 CI 运行器与 job 分配（Codeberg Forgejo Actions）
+### 6.4 CI 运行器与 job 分配（GitHub Actions）
 
-CI 定义在 `.forgejo/workflows/ci.yml`，只跑 Linux x86_64。Codeberg
-托管的运行器是共享资源，按“刚好够用”分配；不设 per-job
-`timeout-minutes`，由运行器自身的硬限制兜底（避免早于硬限制杀掉
-job）：
+CI 定义在 `.github/workflows/ci.yml`，只跑 Linux x86_64
+（`ubuntu-latest`；公开仓库标准 runner 为 4 vCPU / 16 GB）。各 job
+按编译配置拆分，独立 runner 冷构建；显式 `timeout-minutes` 是安全
+网，不是资源配额。依赖编译经 `Swatinem/rust-cache` 跨 job 复用，
+artifact 只用于覆盖率报告。
 
-| 运行器 | 规格（硬限制） | 承载的 job |
-|---|---|---|
-| `codeberg-tiny` | 1 vCPU / 2 min | `fmt`（纯格式检查） |
-| `codeberg-small` | 2 vCPU / 5 min | `clippy`、`msrv`、`docs` |
-| `codeberg-medium` | 4 vCPU / 10 min | `test`、`test-scalar`、`test-ni`、`bench-build`、`test-avx`、`fuzz`、`deny`、`audit`、`coverage`、`semver-checks`、`publish` |
+| job | 内容 |
+|---|---|
+| `fmt` / `clippy`（4 条 feature 腿） | 格式与 `-D warnings` 编译门禁 |
+| `test` / `test-scalar` / `test-ni` | 默认、标量回退、AES-NI/SHA-NI 全量测试 |
+| `bench-build` / `test-avx` | bench 编译冒烟、AVX2 实跑 + AVX-512 编译检查 |
+| `msrv` | 1.88.0 标量回退路径 |
+| `fuzz` / `deny` / `audit` | fuzz 冒烟、许可/供应链、RustSec 公告 |
+| `coverage` / `semver-checks` / `docs` | 覆盖率（非门禁）、PR semver、rustdoc |
+| `publish` | tag/手动 dispatch：crates.io + GitHub Release |
 
 纪律：
 
-- 每个 job 在独立容器中冷构建；不依赖跨 job 缓存（Forgejo 托管
-  运行器的缓存不保证可用）。
-- Rust 由 rustup 安装（默认 Codeberg 镜像只有 node 等基础工具）。
-  检查工具优先经 `taiki-e/install-action` 下载固定版本的预编译包
-  （校验和由 action 验证）——从源码编译 `cargo-semver-checks` 在
-  10 分钟档内必然超时；没有预编译清单的工具（`cargo-fuzz`）仍用
-  `cargo install --locked`。
-- action 用绝对 URL（Forgejo 镜像优先；预编译工具安装用
-  `taiki-e/install-action`）。artifact 必须用
-  `https://code.forgejo.org/forgejo/upload-artifact@v4`：上游
-  `actions/upload-artifact@v4` 依赖 GitHub artifact v2 API，Forgejo
-  会以 `GHESNotSupportedError` 拒绝（Forgejo 官方文档 “Artifacts”）。
-- `test-scalar`、`test-ni`、`bench-build` 各自独占一个
-  `codeberg-medium`：标量、默认/Ni、bench 是三种独立编译配置，放在
-  同一 runner 上会连续编译两套以上并超出 10 分钟。`test-avx` 也固定
-  medium（2 vCPU/5 min 档会在 AVX2 测试收尾阶段硬超时）。`test-ni`
-  在缺少 SHA-NI 的 runner 上只做 CPU 探测并跳过，不执行 checkout 和
-  Rust 安装。
-- `[profile.test]` 固定 `opt-level=1` + `codegen-units=1`：托管 runner
-  的预算里测试执行占大头，优先缩短运行时间（编译略慢，由 medium 档
-  吸收）；不要无故回退到默认 debug 配置。
-- 运行器规格变化或 job 逼近硬限制时，先拆 job/减步骤，再考虑升档；
-  不要直接把所有 job 提到 `codeberg-medium`。
+- 工具链经 `dtolnay/rust-toolchain` 安装；检查工具优先经
+  `taiki-e/install-action` 下载固定版本的预编译包（校验和由 action
+  验证）——`cargo-semver-checks` 从源码编译太慢；没有预编译清单的
+  工具（`cargo-fuzz`）仍用 `cargo install --locked`。
+- action 用 GitHub 官方主版本标签（`actions/checkout@v7`、
+  `actions/upload-artifact@v7`）与固定版本的第三方 action；不要用
+  浮动 `@main`。
+- `test-scalar`、`test-ni`、`bench-build`、`test-avx` 各自独立 job：
+  标量、默认/Ni、bench、宽 ISA 是不同编译配置，混在同一 job 会连续
+  重编译。`test-ni` 在缺少 SHA-NI 的 runner 上只做 CPU 探测并跳过，
+  不执行 checkout 和 Rust 安装。
+- `[profile.test]` 固定 `opt-level=1` + `codegen-units=1`：测试执行
+  占大头，优先缩短运行时间（编译略慢，由并行 job 吸收）；不要无故
+  回退到默认 debug 配置。
+- 新增/调整 job 时先复用现有缓存 key 与 toolchain 安装方式，再考虑
+  增加 runner 规格或拆分；`publish` 的 `needs` 必须覆盖全部硬门禁。
 
 ---
 
@@ -477,12 +476,13 @@ job）：
   调用一律 `--locked`（唯一例外 fuzz job）。改 `Cargo.toml` 必须同一
   提交刷新 `Cargo.lock`。
 - **发布路径**：tag push / 手动 dispatch 走 `publish` job，`needs`
-  覆盖全部门禁。Codeberg/Forgejo 没有 GitHub Environments 的
-  required reviewers 机制：发布批准由**受保护 `v*` tag** 与仓库
-  secrets（`CARGO_REGISTRY_TOKEN`；可选 `RELEASE_TOKEN`）控制。
-  发布用 `cargo publish --locked`，tag 必须与 crate 版本一致；
-  crates.io 成功后经 Forgejo API 创建同名 Codeberg Release。破坏性
-  API 变更先 bump workspace 版本（semver）再合入。
+  覆盖全部门禁。发布批准由 GitHub Environments（`crates-io` 的
+  required reviewers + deployment tag `v*`）、**受保护 `v*` tag** 与
+  仓库 secrets（`CARGO_REGISTRY_TOKEN`）共同控制。发布用
+  `cargo publish --locked`，tag 必须与 crate 版本一致；crates.io
+  成功后经 `gh release create/edit`（工作流自带 `GITHUB_TOKEN`，
+  `contents: write`）创建同名 GitHub Release。破坏性 API 变更先
+  bump workspace 版本（semver）再合入。
 
 ---
 
@@ -504,9 +504,9 @@ job）：
 
 M0–M8.6 全部完成（含 P1/P2 性能轮、P3 TLS 1.2 性能轮、参数化收口轮、
 CI/发布加固轮、测试加固轮）；workspace 版本 0.9.1（**尚未发布**——下个 tag
-即 v0.9.1，crates.io 已发至 v0.6.0）。CI 已从 GitHub Actions 迁移到
-Codeberg/Forgejo Actions（`.forgejo/workflows/ci.yml`），只保留
-Linux x86_64 腿；Windows/macOS 退出 CI 门禁。逐项记录与数字见
+即 v0.9.1，crates.io 已发至 v0.6.0）。CI 已迁回 GitHub Actions
+（`.github/workflows/ci.yml`；2026-11 曾临时迁至 Codeberg/Forgejo），
+只保留 Linux x86_64 腿；Windows/macOS 退出 CI 门禁。逐项记录与数字见
 `docs/ROADMAP.md`；下一步 = M8 余项按需排期（aarch64 后端；候选
 X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
 动手前先细化）与 FIPS 阶段 B 准备（docs/FIPS.md §3）。
