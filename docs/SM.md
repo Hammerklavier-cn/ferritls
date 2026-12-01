@@ -270,5 +270,7 @@ cipher/kx/sign/verify 全套现有模式。
 - **CI 预算**：test-sm 独占 medium；超时就拆腿（AGENTS §6.4）。
 - **Tongsuo 构建**（M9.4）：CI 容器内可行性需提前验证；退路 =
   自互操作 + 原语仲裁 + 显式记录覆盖缺口。
-- SM4 软件性能初期较低（掩码 S-box）——优化属后续性能轮，
-  正确性优先（AGENTS §5.5）。
+- SM4 软件性能初期较低（掩码 S-box）——2026-12-02 性能轮已落地
+  SIMD 字节并行 CTR 批 + SM2 公钥缓存 + SM3 融合扩展（数字与
+  常数时间声明见 BENCHMARKS §5.9 / ROADMAP 同日条目）；位切片
+  SM4 S-box 属后续候选大轮，正确性优先（AGENTS §5.5）。

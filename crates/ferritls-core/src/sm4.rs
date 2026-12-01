@@ -16,7 +16,10 @@
 //!
 //! 无 ops 分发：SM4 暂无硬件后端排期，软件直连（ARCHITECTURE §4
 //! 规则 5——不预写无用 trait）。`encrypt_ctr_batch` 语义与 AES 同构
-//! （低 32 位大端递增），供 GCM/CCM 引擎消费。
+//! （低 32 位大端递增），供 GCM/CCM 引擎消费；`simd` feature 下满
+//! L 块组走字节并行掩码全扫描批路径（`ctr_simd`，L 按编译期目标
+//! 特性两档），余块走标量——单块热点（CCM CBC-MAC、GCM J0/tag）
+//! 保持标量（AES 单块先例，AGENTS §9）。
 //!
 //! 向量：GB/T 32907-2016 附录 A.1（单块 + 全部 32 轮密钥）/A.2
 //! （10⁶ 次迭代）与 gmbz.org.cn 官方 PDF 原文逐字节核对；RFC 8998
@@ -137,6 +140,11 @@ impl Sm4 {
     }
 
     /// 就地加密一个块（32 轮迭代 + 反序输出）。
+    ///
+    /// `inline(always)`：τ 的掩码扫描在不同内联上下文里 LLVM 决策
+    /// 漂移（独立符号降为 cmp/cmov 慢 5×）——强制内联让 CCM CBC-MAC
+    /// 与 CTR 标量尾块都拿到向量化形态（2026-12-02 实测）。
+    #[inline(always)]
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
         let [mut x0, mut x1, mut x2, mut x3] = words(block);
         for &rk in &self.rk {
@@ -166,12 +174,29 @@ impl Sm4 {
     /// 批量加密计数器块：以 `base` 为第 0 块，加密「base 低 32 位 + i」
     /// （i = 0..n）共 n（≤ [`crate::aes::CTR_BATCH_BLOCKS`]）个块，
     /// 每块 16 字节密钥流写入 `out`。语义与 AES 同构（GCM/CCM 引擎
-    /// 共用）；仅加密方向。实现为逐块标量——SM4 无位切片路径，
-    /// 批量上限沿用 AES（simd 档下引擎仍按宽批提交）。
+    /// 共用）；仅加密方向。`simd` feature 下满 L 块组走字节并行
+    /// 掩码全扫描批路径（`ctr_simd`），余块与小组走逐块标量——
+    /// 分发只依赖公开 n；标量路径是永久回退与 oracle 基线。
     pub(crate) fn encrypt_ctr_batch(&self, base: [u8; 16], n: usize, out: &mut [u8]) {
         debug_assert!(n > 0 && n <= crate::aes::CTR_BATCH_BLOCKS && out.len() >= n * 16);
         let mut ctr = u32::from_be_bytes([base[12], base[13], base[14], base[15]]);
-        for i in 0..n {
+        #[cfg(feature = "simd")]
+        let done = {
+            let groups = n / ctr_simd::L;
+            for g in 0..groups {
+                ctr_simd::encrypt_group(
+                    self,
+                    base,
+                    ctr,
+                    &mut out[g * ctr_simd::L * 16..(g + 1) * ctr_simd::L * 16],
+                );
+                ctr = ctr.wrapping_add(ctr_simd::L as u32);
+            }
+            groups * ctr_simd::L
+        };
+        #[cfg(not(feature = "simd"))]
+        let done = 0;
+        for i in done..n {
             let mut b = base;
             b[12..16].copy_from_slice(&ctr.to_be_bytes());
             self.encrypt_block(&mut b);
@@ -214,6 +239,118 @@ fn put_words(block: &mut [u8; 16], w: [u32; 4]) {
     }
 }
 
+/// SIMD 批量 CTR（字节并行掩码全扫描，`simd` feature）。
+///
+/// 布局：每块 4 个状态字各拆 4 个字节平面，每平面 `Simd<u8, L>`
+/// （L 块并行）。τ 保持标量路径的 ct 形态——256 项全扫描 + 相等掩码
+/// 选择，访问模式与输入无关（无秘密索引查表，AGENTS §5.1）；L 按
+/// 编译期目标特性两档（AVX2/AVX-512 32 / 基线 16——L=64 的 32 KiB
+/// 向量表占满 L1 反而回归，Zen4 实测），无运行时分发。线性变换 L
+/// 按字节平面展开（下标 mod 4，j=0 为最高字节）：
+/// out_j = b_j ⊕ b_{j+3} ⊕ ((b_j⊕b_{j+1}⊕b_{j+2})≪2) ⊕
+/// ((b_{j+1}⊕b_{j+2}⊕b_{j+3})≫6)，与 B ⊕ (B≪2) ⊕ (B≪10) ⊕
+/// (B≪18) ⊕ (B≪24) 逐位等价。正确性由
+/// `encrypt_ctr_batch_matches_scalar` oracle 守护（含 L 边界组）。
+#[cfg(feature = "simd")]
+mod ctr_simd {
+    use super::{SBOX, Sm4};
+    use std::simd::{Simd, cmp::SimdPartialEq, num::SimdInt};
+
+    // AVX-512 亦取 32 通道：L=64 的 32 KiB 向量表占满 L1，Zen4 实测
+    // 反而回归（GCM 16 KiB 332 vs 277 µs，2026-12-02）；Intel 真
+    // 512-bit 硬件上再评估。
+    #[cfg(any(target_feature = "avx2", target_feature = "avx512f"))]
+    pub(super) const L: usize = 32;
+    #[cfg(not(any(target_feature = "avx2", target_feature = "avx512f")))]
+    pub(super) const L: usize = 16;
+
+    type B = Simd<u8, L>;
+
+    /// τ 单字节平面：256 项掩码全扫描（ct 形态同标量 `tau`）。
+    /// 索引与 S-box 条目预先 splat 成向量表（公开常量表、公开循环
+    /// 下标——AGENTS §5.1 允许类），比较/与/或全部走内存操作数，
+    /// 避免每项广播序列（SSE2 无 vpbroadcastb，广播是 4 指令）。
+    /// 4 个独立累加器打断 OR 依赖链（定槽展开，无动态下标 spill）。
+    #[inline]
+    fn tau_plane(p: B, idx: &[B; 256], sbox: &[B; 256]) -> B {
+        let mut acc0 = B::splat(0);
+        let mut acc1 = B::splat(0);
+        let mut acc2 = B::splat(0);
+        let mut acc3 = B::splat(0);
+        let mut i = 0;
+        while i < 256 {
+            let eq0 = p.simd_eq(idx[i]);
+            let eq1 = p.simd_eq(idx[i + 1]);
+            let eq2 = p.simd_eq(idx[i + 2]);
+            let eq3 = p.simd_eq(idx[i + 3]);
+            acc0 |= sbox[i] & eq0.to_simd().cast();
+            acc1 |= sbox[i + 1] & eq1.to_simd().cast();
+            acc2 |= sbox[i + 2] & eq2.to_simd().cast();
+            acc3 |= sbox[i + 3] & eq3.to_simd().cast();
+            i += 4;
+        }
+        acc0 | acc1 | acc2 | acc3
+    }
+
+    /// 线性变换 L（字节平面形态，见模块注释）。
+    #[inline]
+    fn l_planes(x: [B; 4]) -> [B; 4] {
+        std::array::from_fn(|j| {
+            let b0 = x[j];
+            let b1 = x[(j + 1) % 4];
+            let b2 = x[(j + 2) % 4];
+            let b3 = x[(j + 3) % 4];
+            b0 ^ b3 ^ ((b0 ^ b1 ^ b2) << 2u8) ^ ((b1 ^ b2 ^ b3) >> 6u8)
+        })
+    }
+
+    /// 加密 L 个连续计数器块（低 32 位大端 ctr0..ctr0+L−1，回绕
+    /// 语义同标量），输出 L×16 字节密钥流。
+    pub(super) fn encrypt_group(sm4: &Sm4, base: [u8; 16], ctr0: u32, out: &mut [u8]) {
+        debug_assert!(out.len() >= L * 16);
+        // 公开常量向量表：索引 0..255 与 S-box 条目各 splat 一份，
+        // 组内 128 次平面扫描共用（构造成本摊销）。
+        let idx: [B; 256] = std::array::from_fn(|i| B::splat(i as u8));
+        let sbox: [B; 256] = std::array::from_fn(|i| B::splat(SBOX[i]));
+        // 初态 = 计数器块：高 12 字节各块相同（splat），低 4 字节按
+        // lane 装载 ctr0+i 的大端字节。
+        let mut x = [[B::splat(0); 4]; 4];
+        for w in 0..3 {
+            for j in 0..4 {
+                x[w][j] = B::splat(base[w * 4 + j]);
+            }
+        }
+        for (j, plane) in x[3].iter_mut().enumerate() {
+            let shift = 24 - 8 * j;
+            *plane = B::from_array(std::array::from_fn(|i| {
+                (ctr0.wrapping_add(i as u32) >> shift) as u8
+            }));
+        }
+        for r in 0..32 {
+            let rk = sm4.rk[r].to_be_bytes();
+            let t_in: [B; 4] =
+                std::array::from_fn(|j| x[1][j] ^ x[2][j] ^ x[3][j] ^ B::splat(rk[j]));
+            let tau_out: [B; 4] = std::array::from_fn(|j| tau_plane(t_in[j], &idx, &sbox));
+            let l_out = l_planes(tau_out);
+            let next: [B; 4] = std::array::from_fn(|j| x[0][j] ^ l_out[j]);
+            x[0] = x[1];
+            x[1] = x[2];
+            x[2] = x[3];
+            x[3] = next;
+        }
+        // 反序输出：Y = X35‖X34‖X33‖X32（字序 x3,x2,x1,x0）。
+        let words = [x[3], x[2], x[1], x[0]];
+        let planes: [[u8; L]; 16] = std::array::from_fn(|k| words[k / 4][k % 4].to_array());
+        for i in 0..L {
+            let mut blk = [0u8; 16];
+            for k in 0..16 {
+                blk[k] = planes[k][i];
+            }
+            out[i * 16..(i + 1) * 16].copy_from_slice(&blk);
+        }
+    }
+}
+
 /// `encrypt_ctr_batch` == 逐块标量 oracle（计数器低 32 位大端递增，
 /// 与 AES 同构语义）；覆盖批量边界。simd 档另测宽批。
 #[cfg(test)]
@@ -235,7 +372,18 @@ mod ctr_batch_tests {
         #[cfg_attr(not(feature = "simd"), allow(unused_mut))]
         let mut sizes = vec![1usize, 2, 17, 63, 64];
         #[cfg(feature = "simd")]
-        sizes.extend([65, 128, 256, 512]);
+        sizes.extend([
+            ctr_simd::L - 1,
+            ctr_simd::L,
+            ctr_simd::L + 1,
+            2 * ctr_simd::L - 1,
+            2 * ctr_simd::L,
+            2 * ctr_simd::L + 1,
+            65,
+            128,
+            256,
+            512,
+        ]);
 
         for n in sizes {
             let mut batch = vec![0u8; n * 16];

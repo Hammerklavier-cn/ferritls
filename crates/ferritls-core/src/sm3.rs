@@ -10,7 +10,11 @@
 //! （V(i+1) = ABCDEFGH ⊕ V(i)，SHA-2 是模加——勿混）。消息扩展
 //! W\[0..68) 经 P1 置换，W'\[j\] = W\[j\] ⊕ W\[j+4\]；轮函数前 16 轮用
 //! FF/GG 的异或形态与 T = 0x79cc4519，后 48 轮用多数/选择形态与
-//! T = 0x7a879d8a。
+//! T = 0x7a879d8a。扩展融合进主循环第 j 轮头部（j < 52 时算
+//! W\[j+16\]，sha2.rs 软流水同款）；等价性由
+//! `fused_compress_matches_two_phase_reference` 双 oracle 守护。
+//! SIMD 无收益面：压缩轮是串行依赖链（同 SHA-2 结论，§9 注记），
+//! 单消息无 lane 并行可开发，保持标量。
 //!
 //! 无 ops 分发：SM3 暂无硬件后端排期，软件直连（ARCHITECTURE §4
 //! 规则 5——不预写无用 trait）。轮索引 j 是公开量，分支不依赖秘密
@@ -158,7 +162,9 @@ fn gg(j: usize, x: u32, y: u32, z: u32) -> u32 {
 }
 
 fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
-    // 消息扩展：W[0..16) 大端装载，W[16..68) 经 P1 递推。
+    // 消息扩展融合进主循环（sha2.rs 软流水同款形态）：第 j 轮头部
+    // 计算 W[j+16]（j < 52），依赖的 W[j..j+13] 均已就绪；避免独立
+    // 扩展趟的数组往返。W[0..16) 大端装载。
     let mut w = [0u32; 68];
     for i in 0..16 {
         w[i] = u32::from_be_bytes([
@@ -168,14 +174,14 @@ fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
             block[i * 4 + 3],
         ]);
     }
-    for j in 16..68 {
-        w[j] = p1(w[j - 16] ^ w[j - 9] ^ w[j - 3].rotate_left(15))
-            ^ w[j - 13].rotate_left(7)
-            ^ w[j - 6];
-    }
 
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
     for j in 0..64usize {
+        if j < 52 {
+            w[j + 16] = p1(w[j] ^ w[j + 7] ^ w[j + 13].rotate_left(15))
+                ^ w[j + 3].rotate_left(7)
+                ^ w[j + 10];
+        }
         let t: u32 = if j < 16 { 0x79cc4519 } else { 0x7a879d8a };
         let ss1 = a
             .rotate_left(12)
@@ -209,4 +215,94 @@ fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
     h[5] ^= f;
     h[6] ^= g;
     h[7] ^= hh;
+}
+
+#[cfg(test)]
+mod compress_oracle_tests {
+    use super::*;
+
+    /// 两段式参照（GB/T 32905 独立转录：先完整扩展 W\[0..68)，再
+    /// 64 轮；布尔函数内联）——融合流水压缩的等价性 oracle。
+    fn compress_ref(h: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 68];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for j in 16..68 {
+            let x = w[j - 16] ^ w[j - 9] ^ w[j - 3].rotate_left(15);
+            w[j] =
+                (x ^ x.rotate_left(15) ^ x.rotate_left(23)) ^ w[j - 13].rotate_left(7) ^ w[j - 6];
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for j in 0..64usize {
+            let t: u32 = if j < 16 { 0x79cc4519 } else { 0x7a879d8a };
+            let ss1 = a
+                .rotate_left(12)
+                .wrapping_add(e)
+                .wrapping_add(t.rotate_left((j % 32) as u32))
+                .rotate_left(7);
+            let ss2 = ss1 ^ a.rotate_left(12);
+            let (ff, gg) = if j < 16 {
+                (a ^ b ^ c, e ^ f ^ g)
+            } else {
+                ((a & b) | (a & c) | (b & c), (e & f) | (!e & g))
+            };
+            let tt1 = ff
+                .wrapping_add(d)
+                .wrapping_add(ss2)
+                .wrapping_add(w[j] ^ w[j + 4]);
+            let tt2 = gg.wrapping_add(hh).wrapping_add(ss1).wrapping_add(w[j]);
+            d = c;
+            c = b.rotate_left(9);
+            b = a;
+            a = tt1;
+            hh = g;
+            g = f.rotate_left(19);
+            f = e;
+            let x = tt2;
+            e = x ^ x.rotate_left(9) ^ x.rotate_left(17);
+        }
+        for (hi, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *hi ^= v;
+        }
+    }
+
+    /// 融合压缩 == 两段式参照：随机块 512 + 边界块 + 多块链式
+    /// （非 IV 初态）。改动 compress 调度前必跑（AGENTS §9 注记）。
+    #[test]
+    fn fused_compress_matches_two_phase_reference() {
+        let mut x = 0x1234_5678u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let mut cases: Vec<[u8; 64]> = vec![[0u8; 64], [0xffu8; 64]];
+        let mut alt = [0u8; 64];
+        for (i, b) in alt.iter_mut().enumerate() {
+            *b = if i % 2 == 0 { 0x55 } else { 0xaa };
+        }
+        cases.push(alt);
+        for _ in 0..512 {
+            let mut b = [0u8; 64];
+            for chunk in b.as_chunks_mut::<4>().0 {
+                chunk.copy_from_slice(&next().to_be_bytes());
+            }
+            cases.push(b);
+        }
+        let mut h_chain = IV;
+        let mut h_chain_ref = IV;
+        for block in cases {
+            let mut h1 = IV;
+            let mut h2 = IV;
+            compress(&mut h1, &block);
+            compress_ref(&mut h2, &block);
+            assert_eq!(h1, h2, "single block");
+            // 链式：上一块输出作为下一块初态。
+            compress(&mut h_chain, &block);
+            compress_ref(&mut h_chain_ref, &block);
+            assert_eq!(h_chain, h_chain_ref, "chained state");
+        }
+    }
 }

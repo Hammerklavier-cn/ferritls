@@ -676,7 +676,10 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   后端排期，不预写 trait）。守护：官方 A.1/A.2 KAT + 100 检查点
   蒙特卡洛 + 填充边界矩阵（tests/sm3.rs）；另经
   tests/sm_differential.rs 与 RustCrypto/gmcrypto-core 做随机长度、
-  流式分块、HMAC/HKDF 差分。
+  流式分块、HMAC/HKDF 差分。消息扩展融合进主循环第 j 轮头部
+  （j<52 算 W\[j+16\]，sha2 软流水同款，2026-12-02）；改调度必跑
+  双 oracle `fused_compress_matches_two_phase_reference`。无 SIMD
+  收益面（压缩轮串行链，同 SHA-2 结论），保持标量。
 - `sm4.rs`（GB/T 32907，M9.2，`sm` feature）：**输出反序**
   （Y = X35‖X34‖X33‖X32）——Feistel 末轮不交换的等价形态，漏反序
   即全错；τ 是 4 路并行 S-box（掩码全扫描，单字节锚 Sbox(EF)=84
@@ -684,7 +687,16 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   (4i+j)×7 mod 256 编译期生成。守护：官方全部 32 轮密钥逐字锚
   （key_expansion_matches_official_round_keys）+ A.1/A.2（10⁶ 迭代）
   + ctr_batch 标量 oracle。`encrypt_ctr_batch` 低 32 位 BE 递增，
-  与 AES 同构（GCM/CCM 引擎共用前提）。差分：RustCrypto 单块
+  与 AES 同构（GCM/CCM 引擎共用前提）。simd feature 下满 L 块组走
+  `ctr_simd` 字节并行掩码全扫描批路径（`Simd<u8, L>` 字节平面，
+  L=32/16 编译期两档（AVX-512 亦 32——L=64 的 32 KiB 向量表占满
+  L1 反而回归，Zen4 实测）；公开常量预 splat 向量表 + 4 独立累加器，
+  2026-12-02），余块标量；改批路径必跑
+  `encrypt_ctr_batch_matches_scalar` 的 L 边界组。
+  **`encrypt_block` 必须保持 `#[inline(always)]`**：独立符号的 τ
+  被 LLVM 降为 cmp/cmov 形态（慢 5×），函数体增大后不内联进 CTR
+  标量尾块会让 1350 B 记录回归（AVX2 实测 +68%，强制内联消除）。
+  差分：RustCrypto 单块
   加解密 + gmcrypto-core 的 SM4-GCM/CCM 随机参数矩阵
   （tests/sm_differential.rs，含 gmssl/OpenSSL 固定 KAT）。
 - `sign.rs`（SM2，M9.3，`sm` feature）：**ZA 的曲线参数全部由域常数
@@ -696,7 +708,9 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   从尾部起 i=0 = 最低位——曾写反 limbs[L−1−i] 致全量签名错误）；
   k/r/s 的 ≥ n 字节比较必须**先假设 ≥、遇小字节推翻**（全等即 = n
   也拒绝——旧"遇大字节才置位"形态漏掉 k=n）。`sign_with_k_for_test` 是
-  doc(hidden) 测试/向量入口。守护：tests/sm2.rs 13 测试 +
+  doc(hidden) 测试/向量入口。公钥点 (d·G) 经 `OnceLock` 懒缓存
+  （公开数据；签名稳态只剩 k·G 一次盲化标量乘，2026-12-02）——
+  勿改回 digest_e 现场算公钥（sign 回归 2×）。守护：tests/sm2.rs 13 测试 +
   GB/T 32918.2 附录 A.2 官方锚（参照链）+ OpenSSL 双向交叉 +
   tests/sm_differential.rs（RustCrypto/gmcrypto-core 互验签名、
   ECDH、标量边界、公钥解析面与无穷远点伪造拒绝）。

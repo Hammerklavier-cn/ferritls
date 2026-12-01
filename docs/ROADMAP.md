@@ -692,6 +692,32 @@ core tests/sm_differential.rs、tests/vectors/sm/）与文档
 `TLSv1.3+GM+Cipher+Suite`）、GM/T 标准号、gmssl/gmcrypto-core 等
 第三方名与中文"国密"措辞不改。全门禁重跑绿。
 
+**SM 性能轮（2026-12-02，标量 + portable simd，数字与 A/B 表见
+BENCHMARKS §5.9）**：① SM2 签名公钥点懒缓存（`OnceLock`，公开数据；
+签名稳态只剩 k·G 一次盲化标量乘）——sm2-sign 1.213 ms → 612 µs
+（−49.5%）；② SM3 消息扩展融合进主循环（sha2 软流水同款，双 oracle
+`fused_compress_matches_two_phase_reference` 守护）——SM3 系 −6~9%；
+③ SM4 SIMD 字节并行 CTR 批（`ctr_simd`：`Simd<u8, L>` 字节平面，
+L=32/16 编译期两档（AVX-512 亦 32，L=64 表占满 L1 实测回归）；τ 保持 256 项掩码全扫描，公开常量预 splat
+向量表 + 4 独立累加器；余块标量）+ `encrypt_block` 强制内联（独立
+符号 τ 降为 cmp/cmov 慢 5× 的内联漂移修复）——默认档 GCM −24~28%、
+CCM −14~16%；AVX2 同 ISA 对照 GCM 16 KiB −37.6%。
+
+**常数时间声明**：三项优化均不引入秘密条件分支/访存——公钥缓存
+存公开值、访问分支只依赖"是否已缓存"（公开状态）；SM3 融合调度的
+轮索引公开；SM4 SIMD 批的 τ 仍是全 256 项掩码扫描（无秘密索引），
+向量表内容为公开 S-box/索引常量、下标为公开循环计数（AGENTS §5.1
+允许类），通道宽度按编译期目标特性、批分发只依赖公开 n。标量路径
+原样保留为永久回退与 oracle 基线。
+
+**验证**：SM 全部向量/差分/双 oracle 一行不改且绿（simd + 标量双
+配置）；workspace 默认/all-features、rustls/interop sm 各腿、
+Tongsuo 仲裁、clippy 四腿、rustdoc、MSRV 1.88 全绿。基准适配：
+core hash/aead/sign/ecdh 增 SM 案例（`--features sm`）、perf example
+增 SM 腿、openssl_matrix 增 matrix-sm 家族（sm3-stream /
+sm4-ecb-16384；SM4-GCM/CCM、SM2 签名/ECDH 因 openssl 绑定缺席不
+入矩阵，原因记录于 BENCHMARKS §8.5）、bench_matrix.py 两腿加 sm。
+
 ## 已知问题
 
 - windows-gnu 工具链构建带 cc 依赖的 dev-deps 需要 ucrt64 在 PATH

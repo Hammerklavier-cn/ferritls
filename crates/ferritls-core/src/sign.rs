@@ -329,7 +329,8 @@ pub mod ecdsa {
 /// `ecdh::sm2` 的盲化阶梯（d′ = d + r·n）；标量域算术全 ct
 /// Montgomery；重试条件 r=0 / r+k=n / s=0 为概率 ~2⁻²⁵⁶ 的秘密分支
 /// （ECDSA `sign` 零检查同先例）；验证路径全公开数据。私钥 d 与
-/// 熵种子 Drop/显式零化。
+/// 熵种子 Drop/显式零化。公钥点 (d·G) 懒缓存（公开数据，见
+/// `SigningKey`）——签名稳态只剩 k·G 一次盲化标量乘。
 ///
 /// 向量：GB/T 32918.2-2016 附录 A.2 示例（示例曲线，独立 Python
 /// 参照锚定）+ curveSM2 派生向量（OpenSSL 交叉），见
@@ -353,9 +354,14 @@ pub mod sm2 {
     const GEN_ATTEMPTS: usize = 8;
 
     /// SM2 签名私钥（d ∈ [1, n−2]，`ZeroizeOnDrop`）。
+    ///
+    /// 公钥点 (d·G) 经 `OnceLock` 懒缓存：ZA 每次签名都要用公钥，
+    /// 缓存后签名只剩 k·G 一次盲化标量乘（公钥是公开数据，缓存无
+    /// ct/零化顾虑；首次计算仍走盲化路径，熵失败照常传播）。
     #[derive(Clone)]
     pub struct SigningKey {
         d: [u64; S::LIMBS],
+        pk: std::sync::OnceLock<(crv::F, crv::F)>,
     }
 
     impl SigningKey {
@@ -389,7 +395,10 @@ pub mod sm2 {
             if (zero | geq_n | eq_n1) != 0 {
                 return Err(crate::Error::InvalidInput);
             }
-            Ok(Self { d: limbs })
+            Ok(Self {
+                d: limbs,
+                pk: std::sync::OnceLock::new(),
+            })
         }
 
         /// 生成新私钥（OS 熵直读 + mod n 归约，拒绝 0 与 n−1）。
@@ -402,21 +411,35 @@ pub mod sm2 {
                 let mut n1 = S::P;
                 n1[0] -= 1;
                 if !d.is_zero() && d.to_raw() != n1 {
-                    return Ok(Self { d: d.to_raw() });
+                    return Ok(Self {
+                        d: d.to_raw(),
+                        pk: std::sync::OnceLock::new(),
+                    });
                 }
             }
             Err(crate::Error::EntropyFailed)
         }
 
         /// 公钥（未压缩 SEC1：0x04 || X || Y）。
-        /// OS 熵不可用（标量盲化需要）返回 `Error::EntropyFailed`。
+        /// 首次调用计算 d·G（盲化标量乘），OS 熵不可用返回
+        /// `Error::EntropyFailed`；结果缓存，后续调用不再消耗熵。
         pub fn public_key_sec1(&self) -> Result<[u8; 1 + 2 * SEED_LEN], crate::Error> {
-            let (x, y) = crv::mul_base(&self.d)?;
+            let (x, y) = self.public_point()?;
             let mut out = [0u8; 1 + 2 * SEED_LEN];
             out[0] = 0x04;
             out[1..1 + SEED_LEN].copy_from_slice(&x.to_bytes_be());
             out[1 + SEED_LEN..].copy_from_slice(&y.to_bytes_be());
             Ok(out)
+        }
+
+        /// 公钥点（懒缓存；公开数据）。并发首次调用可能重复计算，
+        /// `get_or_init` 只保留一份——结果确定性一致，无正确性影响。
+        fn public_point(&self) -> Result<(crv::F, crv::F), crate::Error> {
+            if let Some(p) = self.pk.get() {
+                return Ok(*p);
+            }
+            let p = crv::mul_base(&self.d)?;
+            Ok(*self.pk.get_or_init(|| p))
         }
 
         /// 对消息签名（随机 k，GB/T 32918.2）：返回 DER 编码的
@@ -481,9 +504,9 @@ pub mod sm2 {
             self.try_sign(&e, &k_s)?.ok_or(crate::Error::InvalidInput)
         }
 
-        /// e = SM3(ZA‖M)（mod n 导入；ZA 含公钥，需先算公钥点）。
+        /// e = SM3(ZA‖M)（mod n 导入；ZA 含公钥，经懒缓存取公钥点）。
         fn digest_e(&self, id: &[u8], message: &[u8]) -> Result<S, crate::Error> {
-            let (px, py) = crv::mul_base(&self.d)?;
+            let (px, py) = self.public_point()?;
             let za = za(id, &px, &py)?;
             let mut h = Sm3::new();
             h.update(&za);

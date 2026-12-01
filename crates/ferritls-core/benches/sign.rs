@@ -1,9 +1,11 @@
 //! 签名基准：ECDSA P-256/P-384（RFC 6979 确定性 nonce）、Ed25519、
-//! RSA-2048（PKCS#1 v1.5 与 PSS 的私钥运算 + 公钥验证）。
+//! RSA-2048（PKCS#1 v1.5 与 PSS 的私钥运算 + 公钥验证）；`sm` feature
+//! 下另有 SM2（GB/T 32918.2，随机 k）签名/验证。
 //!
 //! RSA 密钥为本地生成的 2048 位测试密钥（hex 内嵌，仅用于基准测量，
 //! 不承载任何真实身份）；RSA 私钥运算在纯软件实现下较慢，该组调低
-//! sample_size。运行：`cargo bench -p ferritls-core --bench sign`。
+//! sample_size。运行：`cargo bench -p ferritls-core --bench sign`
+//! （SM 案例加 `--features sm`）。
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use ferritls_core::sign;
@@ -64,6 +66,27 @@ fn bench_sign(c: &mut Criterion) {
         let vk = sign::ed25519::VerifyKey::from_raw_bytes(&epk).expect("ed25519 key");
         b.iter(|| vk.verify(&msg, &esig).expect("ed25519 verify"))
     });
+
+    // SM2（sm feature；GB/T 32918.2 随机 k，签名消耗 OS 熵）。
+    // 固定标量与 tests/sm2.rs 官方向量同源；ID 用默认 ID。
+    #[cfg(feature = "sm")]
+    {
+        use ferritls_core::sign::sm2::{ID_DEFAULT, SigningKey, VerifyKey};
+
+        let d: [u8; 32] = hex("3945208f7b2144b13f36e38ac6d39f95889393692860b51a42fb81ef4df7c5b8")
+            .try_into()
+            .expect("32 bytes");
+        let sk_sm2 = SigningKey::from_scalar(&d).expect("sm2 key");
+        let pk_sm2 = sk_sm2.public_key_sec1().expect("sm2 public key");
+        let sig_sm2 = sk_sm2.sign(ID_DEFAULT, &msg).expect("sm2 sign");
+        group.bench_function("sm2-sign", |b| {
+            b.iter(|| sk_sm2.sign(ID_DEFAULT, &msg).expect("sm2 sign"))
+        });
+        group.bench_function("sm2-verify", |b| {
+            let vk = VerifyKey::from_sec1_point(&pk_sm2).expect("sm2 key");
+            b.iter(|| vk.verify(ID_DEFAULT, &msg, &sig_sm2).expect("sm2 verify"))
+        });
+    }
 
     // RSA-2048：私钥运算较慢，调低 sample_size 控制总时长。
     group.sample_size(20);
