@@ -166,8 +166,8 @@ impl Sm4 {
     /// 批量加密计数器块：以 `base` 为第 0 块，加密「base 低 32 位 + i」
     /// （i = 0..n）共 n（≤ [`crate::aes::CTR_BATCH_BLOCKS`]）个块，
     /// 每块 16 字节密钥流写入 `out`。语义与 AES 同构（GCM/CCM 引擎
-    /// 共用）；仅加密方向。初期为逐块标量路径（正确性优先，
-    /// AGENTS §5.5；位切片/批量优化属后续性能轮）。
+    /// 共用）；仅加密方向。实现为逐块标量——SM4 无位切片路径，
+    /// 批量上限沿用 AES（simd 档下引擎仍按宽批提交）。
     pub(crate) fn encrypt_ctr_batch(&self, base: [u8; 16], n: usize, out: &mut [u8]) {
         debug_assert!(n > 0 && n <= crate::aes::CTR_BATCH_BLOCKS && out.len() >= n * 16);
         let mut ctr = u32::from_be_bytes([base[12], base[13], base[14], base[15]]);

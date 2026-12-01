@@ -10,12 +10,12 @@
 //! **不是** GB/T 32918.3 密钥交换协议）、`sm2sig_sm3`（0x0708）签名
 //! 方案（Signer 用握手 ID `TLSv1.3+GM+Cipher+Suite`；webpki 验证算法
 //! 按消息形态分派：证书 TBS 用默认 ID `1234567812345678`，TLS 1.3
-//! CertificateVerify 用握手 ID——见 `Sm2SigSm3` 文档）。
+//! CertificateVerify 用握手 ID——见 [`Sm2SigSm3`]）。
 //!
-//! **严格 profile**：`default_provider()` 把 SM 套件/组/验证算法追加到
-//! 混合栈中，组与证书类型仍可与 SM 套件自由组合，**不是** RFC 8998
-//! 的严格 profile。需要 RFC 8998 仅国密配置（仅两套件、仅 curveSM2、
-//! 仅 SM2 证书/密钥）时使用 `crate::provider::gm_provider()`。
+//! **混合栈与严格 profile**：`default_provider()` 只是把 SM 套件/组/
+//! 验证算法追加到混合栈，组与证书类型仍可与 SM 套件自由组合，
+//! **不是** RFC 8998 的严格 profile。仅国密配置（仅两套件、仅
+//! curveSM2、仅 SM2 证书/密钥）使用 `crate::provider::gm_provider()`。
 //!
 //! 码点经 rustls `enum_builder` 的 `Unknown(u16)` 变体注册（rustls
 //! 0.23.46 实测事实见 docs/GM.md §2 与 ROADMAP M9.4）：
@@ -24,8 +24,10 @@
 //!   `verify_tls13_signature` 只查 `supported_in_tls13`（通过）；
 //! - `SigningKey::algorithm()` 返回 `SignatureAlgorithm::Unknown(8)`
 //!   使 TLS 1.2 套件过滤自然拒绝 SM2 密钥；
-//! - SM3 = `HashAlgorithm::Unknown(7)`：两套件一致 → 可互相会话恢复
-//!   （`can_resume_from` 比较 hash.algorithm()）。
+//! - SM3 = `HashAlgorithm::Unknown(7)`，两套件一致——`can_resume_from`
+//!   的哈希兼容性成立；但跨套件恢复还受 rustls 服务端精确套件检查
+//!   限制，GCM ticket 到 CCM 服务器实际退回 Full（同套件恢复正常，
+//!   见 interop `gm_cross_suite_resumption_*`）。
 //!
 //! **extract_keys 恒 Err**（`ConnectionTrafficSecrets` 无 SM4 变体，
 //! CCM 同款事实）；**quic: None**（RFC 8998 套件 DTLS-OK = No）。
@@ -499,7 +501,8 @@ const PK_SM2: &[u8] = &[
 /// SM2-with-SM3（1.2.156.10197.1.501，参数 absent；GM.md §4）。
 const SIG_SM2_SM3: &[u8] = &[0x06, 0x08, 0x2a, 0x81, 0x1c, 0xcf, 0x55, 0x01, 0x83, 0x75];
 
-/// RFC 8998 §3.2.1 的握手 CertificateVerify ID。
+/// TLS 1.3 CertificateVerify 签名内容的前导空格数（RFC 8446 §4.4.3；
+/// ID 分派见 [`sm2_id_for_message`]）。
 const SM2_TLS13_CONTEXT_SPACES: usize = 64;
 
 /// 根据待验消息形态选择 SM2 ID（RFC 8998 §3.2.1）。
@@ -531,9 +534,8 @@ fn sm2_id_for_message(message: &[u8]) -> &'static [u8] {
 /// **ID 分派**：证书链 TBS 使用默认 ID `1234567812345678`；TLS 1.3
 /// CertificateVerify 使用 `TLSv1.3+GM+Cipher+Suite`。rustls 的验证
 /// trait 无上下文参数，但消息形态由协议固定（见 `sm2_id_for_message`），
-/// 据此分派；Signer 侧固定握手 ID
-/// （[`Sm2Signer`]）。CA 用其他 ID 签发的证书不在接受面（RFC 8998
-/// SHOULD 自行确认）。
+/// 据此精确分派；Signer 侧固定握手 ID（[`Sm2Signer`]）。CA 用其他 ID
+/// 签发的证书不在接受面（RFC 提示 SHOULD 自行确认 ID，docs/GM.md §3）。
 #[derive(Debug)]
 pub struct Sm2SigSm3;
 
