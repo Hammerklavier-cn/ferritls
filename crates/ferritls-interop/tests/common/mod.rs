@@ -20,7 +20,7 @@ fn install_ni_backends_for_tests() {
     }
     // 硬失败：显式要求 Ni 腿时，安装失败若静默降级会变成"软件重跑"的
     // 假覆盖。CI 在调用前按 /proc/cpuinfo 探测 CPU 扩展，缺失时显式
-    // 跳过该腿（见 .forgejo/workflows/ci.yml）；本地调用不受影响。
+    // 跳过该腿（见 .github/workflows/ci.yml）；本地调用不受影响。
     // 批准模式（fips）构建下 core 拒绝一切安装，故该变量不得与 fips
     // feature 腿叠加。
     ferritls_backend_x86_64::install()
