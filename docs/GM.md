@@ -29,6 +29,15 @@ ChaCha20），复用全部基础设施（ct/zeroize/fields/宏）；feature 默�
 国密代码，边界实际不膨胀。`ferritls-rustls` 经 `gm =
 ["ferritls-core/gm"]` 转发（M9.4）。
 
+**严格 profile 与混合栈**：`default_provider()` 在 gm 下把 SM 套件/
+curveSM2/SM2 验证算法**追加**到普通混合 provider，组与证书类型仍可
+自由组合（SM 套件可协商 X25519MLKEM768 或 RSA 证书），**不是**
+RFC 8998 的严格 profile。严格仅国密配置使用
+`ferritls_rustls::gm_provider()`（M9.4 修正，非 fips 构建）：只装配两
+SM 套件、curveSM2、sm2sig_sm3-only 验证集与只接受 SM2 PKCS#8 私钥的
+key provider，满足 RFC 8998 §3.3.1.1/§3.3.1.2/§3.3.2/§3.3.3/§3.3.4。
+两者都非 FIPS 批准。
+
 **FIPS 定位**：SM2/SM3/SM4 全部**非批准**（`Approval::NonApproved`
 口径，同 ChaCha20/Ed25519）——永不进 fips 套件清单，上电自检不
 覆盖，rustls `fips()` 恒 false 不受影响。适配层套件装配双重门控：
@@ -45,8 +54,9 @@ README/文档措辞不得暗示任何合规背书。
   - 曲线组 `curveSM2 = 0x0029`（十进制 41）
 - `SignatureScheme::supported_in_tls13(0x0708)` 通过：denylist 只挡
   NONE/MD5/SHA1/SHA224 哈希与 Anonymous/RSA/DSA 签名；0x0708 的
-  哈希字节 7 → `HashAlgorithm::Unknown`，签名字节 8 → ED448，均不
-  在 denylist。
+  哈希字节 7 → `HashAlgorithm::Unknown`，`algorithm()` 对 Unknown
+  返回 **None**（match 只认命名变体），均不在 denylist，且
+  `verify_tls13_signature` 只检查 `supported_in_tls13`。
 - 客户端 `schemes.retain(|s| s.algorithm().is_some())` 过滤
   （client/hs.rs）**仅在 provider 完全没有 TLS 1.3 套件时**触发——
   我们提供 TLS 1.3 套件，Unknown 方案正常进入 signature_algorithms。
@@ -68,17 +78,19 @@ README/文档措辞不得暗示任何合规背书。
 
 - **双 ID 语义（§3.2.1，最易错点）**：SM2 签名的 ZA 计算输入 ID
   分两套——
-  - 握手 CertificateVerify：`"TLSv1.3+GM+Cipher+Suite"`（21 字节）
+  - 握手 CertificateVerify：`"TLSv1.3+GM+Cipher+Suite"`（23 字节）
   - 证书链验证（Certificate 消息内证书签名）：`"1234567812345678"`
     （16 字节，GM/T 0009-2012 默认 ID）
   - core 签名 API 显式接收 ID 参数；适配层 Signer 固定前者。
-    **验证侧（M9.4 实施决策）**：rustls 的 webpki 链校验与
-    `verify_tls13_signature` **共用同一 SignatureVerificationAlgorithm**
-    （trait 无上下文参数），双 ID 无法按上下文区分——`Sm2SigSm3`
-    验证器依次尝试两个 ID（先握手 ID 后证书 ID）。两类消息结构不同
-    （转录 vs TBS DER），双 ID 接受不构成跨上下文伪造面。
+    **验证侧（M9.4 修正）**：rustls 的 webpki 链校验与
+    `verify_tls13_signature` 共用同一 `SignatureVerificationAlgorithm`
+    （trait 无上下文参数），但两类待验消息的**形态是协议固定的**：
+    TLS 1.3 CertificateVerify 以 64 个 `0x20` 开头（RFC 8446 §4.4.3），
+    证书/CRL TBS 是 DER SEQUENCE（首字节 `0x30`）。`Sm2SigSm3` 据此
+    精确分派：64×`0x20` → 握手 ID，否则 → 证书默认 ID；不再“两个 ID
+    都试”，因此握手 ID 签发的证书不会被当作默认 ID 证书接受。
   - CA 可能用其他 ID 签证书（RFC 提示 SHOULD 自行确认）——本实现
-    只接受上述两个 ID。
+    证书链只接受默认 ID。
 - **密钥交换 = SM2 曲线上的普通 ECDHE**（§3.4）：共享秘密取 x
   坐标，同 P-256 形态；**不是** GB/T 32918.3 的 SM2 密钥交换协议。
 - SM2 签名：ZA = SM3(ENTL‖ID‖a‖b‖Gx‖Gy‖Px‖Py)，e = SM3(ZA‖M)；
@@ -132,7 +144,7 @@ README/文档措辞不得暗示任何合规背书。
   - SM2 任意 ID 签名/验证：
     `pkeyutl -sign/-verify -rawin -digest sm3 -pkeyopt distid:<ID>`
     ——**参数名是 `distid`，不是 `sm2_id`**（后者在 3.5 报
-    "command not supported"）。双 ID 交叉验证失败语义已实测。
+    "command not supported"）。双 ID 签名交叉验证失败语义已实测。
 - **坑**：系统 openssl.cnf 的 `keyid:nonss` 选项被该构建拒绝——
   证书生成需 `-config /dev/null` 或专用最小配置。
 - **坑（2026-12-01 实测，M9.4）**：该构建 SM2 **默认签名 ID 为空**
@@ -173,12 +185,15 @@ RFC 8998 握手互操作的独立对手盘（自编译 OpenSSL 只能仲裁原�
   计数导致服务端提前退出。
 - 仲裁测试：`crates/ferritls-interop/tests/tongsuo.rs`（linux + gm +
   非 fips 门控），`FERRITLS_TONGSUO=<二进制路径>` 启用，未设置显式
-  跳过。本地命令：
+  跳过。`s_client` 侧必须带 `-verify_return_error` 与
+  `-verify_hostname localhost`（否则证书校验失败仍可能继续），
+  双向握手循环均有 deadline。本地命令：
   `FERRITLS_TONGSUO=/tmp/opencode/tongsuo-install/bin/openssl cargo test -p ferritls-interop --features gm --test tongsuo`。
   两套件 × 双向 8/8 稳定（测试串行锁防 free_port 竞态）。
 - **CI 不含 Tongsuo 腿**：源码构建 + Rust 编译超 medium 档预算
-  （AGENTS §6.4）——CI 的 gm 互操作腿只跑自互操作矩阵，Tongsuo
-  仲裁为本地/发布前验证项，覆盖缺口在此显式记录。
+  （AGENTS §6.4）——CI 的 gm 互操作腿只跑自互操作矩阵（simd +
+  `test-gm-scalar` 标量腿），Tongsuo 仲裁为本地/发布前验证项，覆盖
+  缺口在此显式记录。
 
 ## 6. 里程碑拆分（出口条件详见 ROADMAP）
 
@@ -187,7 +202,7 @@ RFC 8998 握手互操作的独立对手盘（自编译 OpenSSL 只能仲裁原�
 | M9.1 | SM3 + HMAC-SM3 + HKDF-SM3（core，`gm` feature） | 完成 2026-11-27 |
 | M9.2 | SM4 + SM4-GCM/CCM（GCM 引擎按 `CcmAes` 先例泛化；不预写 ops trait） | 完成 2026-11-27 |
 | M9.3 | SM2 曲线/ECDH/签名/密钥装载（随机 k + 盲化设计说明） | 完成 2026-11-30 |
-| M9.4 | 适配层 RFC 8998 集成 + Tongsuo 握手仲裁 + SM2 证书链 + CI 扩腿 | 完成 2026-12-01 |
+| M9.4 | 适配层 RFC 8998 集成 + Tongsuo 握手仲裁 + SM2 证书链 + CI 扩腿（含严格 `gm_provider()`） | 完成 2026-12-01 |
 
 **M9.3 门控例外（2026-11-30 决策）**：`der.rs` 的 SM2 曲线 OID
 常量、`ParsedPrivateKey::Sm2` 变体与解析分派**不**随 gm 门控——

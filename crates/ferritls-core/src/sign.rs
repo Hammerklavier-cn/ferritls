@@ -443,8 +443,14 @@ pub mod sm2 {
         /// **测试/向量专用**：固定 nonce k 的确定性签名入口（生产
         /// 路径必须用 [`SigningKey::sign`] 的随机 k）。k 必须严格属于
         /// [1, n−1]；k 触发 r=0 / r+k=n / s=0 退化时返回 `InvalidInput`。
+        ///
+        /// # 安全警告
+        ///
+        /// 调用方必须保证 k 来自密码学安全随机源且**每个签名唯一**。
+        /// 固定、可预测或重复的 k 会直接泄漏私钥 d（SM2/ECDSA 通用
+        /// 结论）；本入口只为 ACVP/官方向量复现而公开，生产代码不得使用。
         #[doc(hidden)]
-        pub fn sign_with_k(
+        pub fn sign_with_k_for_test(
             &self,
             id: &[u8],
             message: &[u8],

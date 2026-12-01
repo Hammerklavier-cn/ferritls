@@ -21,6 +21,8 @@
 //! （`tests/sm3.rs` + `tests/vectors/gm/sm3_vectors.json`，溯源见
 //! docs/VECTOR-PROVENANCE.md）。
 
+use zeroize::Zeroize;
+
 const IV: [u32; 8] = [
     0x7380166f, 0x4914b2b9, 0x172442d7, 0xda8a0600, 0xa96f30bc, 0x163138aa, 0xe38dee4d, 0xb0fb0e4e,
 ];
@@ -122,8 +124,8 @@ impl Drop for Sm3 {
     fn drop(&mut self) {
         // 链值与缓冲可能吸收过秘密（HMAC 密钥块经 update 进入内层/
         // 外层链）——终值提取后零化，Clone 出的每个副本独立零化。
-        self.h.fill(0);
-        self.buf.fill(0);
+        self.h.zeroize();
+        self.buf.zeroize();
     }
 }
 

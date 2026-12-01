@@ -171,7 +171,7 @@ impl<C: GcmCipher + Clone> Clone for GcmCore<C> {
 impl<C: GcmCipher> Drop for GcmCore<C> {
     fn drop(&mut self) {
         // cipher 字段由块密码自身 Drop 零化；这里补 GHASH 的 H。
-        self.h = 0;
+        self.h.zeroize();
     }
 }
 
@@ -424,11 +424,9 @@ impl GhashTables {
 
     fn zeroize(&mut self) {
         for t in &mut self.tables {
-            for row in t.iter_mut() {
-                row.fill(0);
-            }
+            t.zeroize();
         }
-        self.powers.fill(0);
+        self.powers.zeroize();
     }
 
     /// 分组前向 Horner：对每组大小 s，

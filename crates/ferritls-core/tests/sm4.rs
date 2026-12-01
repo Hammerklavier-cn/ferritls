@@ -252,6 +252,12 @@ fn sm4_ccm_length_domain_rejections() {
         ccm.seal(&nonce, &big_aad, b"pt"),
         Err(ferritls_core::Error::InvalidInput)
     );
+    // open 侧同样拒绝超长 AAD（与 seal 对称；先于任何 SM4 运算）。
+    let mut empty = [];
+    assert_eq!(
+        ccm.open_in_place(&nonce, &big_aad, &mut empty, &[0u8; 16]),
+        Err(ferritls_core::Error::VerificationFailed)
+    );
     // open 侧：密文超长度域 → VerificationFailed（不 panic）。
     let mut big_ct = vec![0u8; (1 << 24) + 16];
     assert!(

@@ -168,13 +168,16 @@ rustls（应用层）
   经典 ECDH 不必覆写；KEM/混合组才需要。
 - `ActiveKeyExchange::complete(self: Box<Self>, ...)` **消费 self**；
   `pub_key()` 是方法名（不是 `public_key()`）。
-- `Tls13AeadAlgorithm::extract_keys()` 只服务 `dangerous_extract_secrets`
-  与 `refresh_traffic_keys`——**key log 不经过它**（rustls 0.23.46
-  实测：`KeyLog::log` 由 key_schedule 的原始 traffic secret 直供，
-  CCM 连接同样产生 key log；`session.rs` 的 ccm keylog 测试钉住此
-  事实）；不支持时返回 `Err(UnsupportedOperationError)`
-  ——GCM/ChaCha 按能力实现，CCM 无变体恒 `Err`（推论：CCM 连接的
-  secret 提取与 key update 必 Err）；QUIC 不走此路径。
+- `Tls13AeadAlgorithm::extract_keys()` 服务 `dangerous_extract_secrets`
+  与 unbuffered/kernel 路径的 `update_secrets`——**key log 不经过它**
+  （rustls 0.23.46 实测：`KeyLog::log` 由 key_schedule 的原始 traffic
+  secret 直供，CCM 连接同样产生 key log；`session.rs` 的 ccm keylog
+  测试钉住此事实）；不支持时返回 `Err(UnsupportedOperationError)`
+  ——GCM/ChaCha 按能力实现，CCM/SM4 无变体恒 `Err`。注意：buffered
+  `Connection::refresh_traffic_keys()` **不走** extract_keys（直接
+  `send_key_update_request` 派生并设置 encrypter），CCM/SM 正常可用；
+  Err 影响的是 secret 导出与 unbuffered/kernel 的 `update_secrets`。
+  QUIC 不走此路径。
 - `WebPkiSupportedAlgorithms.mapping`：TLS 1.3 对每个 scheme 只用
   **第一个**算法；TLS 1.2 会尝试全部。
 - `SignatureVerificationAlgorithm`（pki-types 1.15 **本地实测**，
@@ -414,6 +417,8 @@ cargo test -p ferritls-core --features gm            # 国密 M9.1–M9.3（默�
 cargo test -p ferritls-core --no-default-features --features gm  # 国密标量腿
 cargo test -p ferritls-rustls --features gm          # 国密适配层（M9.4）
 cargo test -p ferritls-interop --features gm         # 国密互操作（M9.4）
+cargo test -p ferritls-rustls --no-default-features --features gm,tls12
+cargo test -p ferritls-interop --no-default-features --features gm,tls12 --test gm
 FERRITLS_TONGSUO=/tmp/opencode/tongsuo-install/bin/openssl \
   cargo test -p ferritls-interop --features gm --test tongsuo  # Tongsuo 握手仲裁（本地）
 FERRITLS_TEST_NI=1 cargo test -p ferritls-rustls -p ferritls-interop  # Ni 后端全量腿（x86_64；安装失败即 panic，不与 fips 叠加）
@@ -450,7 +455,7 @@ job）：
 |---|---|---|
 | `codeberg-tiny` | 1 vCPU / 2 min | `fmt`（纯格式检查） |
 | `codeberg-small` | 2 vCPU / 5 min | `clippy`、`msrv`、`docs` |
-| `codeberg-medium` | 4 vCPU / 10 min | `test`、`test-scalar`、`test-ni`、`test-gm`、`test-gm-interop`、`bench-build`、`test-avx`、`fuzz`、`deny`、`audit`、`coverage`、`semver-checks`、`publish` |
+| `codeberg-medium` | 4 vCPU / 10 min | `test`、`test-scalar`、`test-ni`、`test-gm`、`test-gm-interop`、`test-gm-scalar`、`bench-build`、`test-avx`、`fuzz`、`deny`、`audit`、`coverage`、`semver-checks`、`publish` |
 
 纪律：
 
@@ -474,6 +479,8 @@ job）：
   Rust 安装。`test-gm`（core-only）与 `test-gm-interop`（rustls+interop
   gm 腿，M9.4）分 job：interop 拉 ring/reqwest/openssl dev-deps，
   编译量叠加超预算；Tongsuo 仲裁不在 CI（构建预算，docs/GM.md §5.2）。
+  `test-gm-scalar` 独立承载 rustls/interop 的 `--no-default-features`
+  gm 腿（与 simd 腿是两套编译配置）。
 - `[profile.test]` 固定 `opt-level=1` + `codegen-units=1`：托管 runner
   的预算里测试执行占大头，优先缩短运行时间（编译略慢，由 medium 档
   吸收）；不要无故回退到默认 debug 配置。
@@ -674,8 +681,8 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   （d=n−1 使 1+d 不可逆），**BE→limbs 导入是 `limbs[i]`**（rchunks
   从尾部起 i=0 = 最低位——曾写反 limbs[L−1−i] 致全量签名错误）；
   k/r/s 的 ≥ n 字节比较必须**先假设 ≥、遇小字节推翻**（全等即 = n
-  也拒绝——旧"遇大字节才置位"形态漏掉 k=n）。`sign_with_k` 是
-  doc(hidden) 测试/向量入口。守护：tests/sm2.rs 12 测试 +
+  也拒绝——旧"遇大字节才置位"形态漏掉 k=n）。`sign_with_k_for_test` 是
+  doc(hidden) 测试/向量入口。守护：tests/sm2.rs 13 测试 +
   GB/T 32918.2 附录 A.2 官方锚（参照链）+ OpenSSL 双向交叉。
 - `der.rs`（SM2 门控例外，M9.3）：SM2 OID/`ParsedPrivateKey::Sm2`/
   解析分派**不**随 gm 门控（纯 DER 分派无密码学）——保证适配层
@@ -683,23 +690,30 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   边角编译；SM2 密码学（fields/ecdh/sign）全部 gm 门控。
 - `ferritls-rustls/src/gm.rs`（RFC 8998 适配，M9.4）：码点经
   `Unknown(u16)` 注册（0x00C6/0x00C7/0x0708/0x0029）；
-  **双 ID 验证器**——rustls 链校验与 CertificateVerify 共用同一
-  `SignatureVerificationAlgorithm`（无上下文参数），`Sm2SigSm3`
-  依次尝试 ID_TLS13/ID_DEFAULT（Signer 固定 ID_TLS13）；
+  **消息形态 ID 分派**——rustls 链校验与 CertificateVerify 共用同一
+  `SignatureVerificationAlgorithm`（无上下文参数），但 TLS 1.3
+  CertificateVerify 以 64×`0x20` 开头（RFC 8446 §4.4.3），证书/CRL
+  TBS 是 DER SEQUENCE（首字节 `0x30`）。`Sm2SigSm3` 据此选
+  ID_TLS13 / ID_DEFAULT（不再双 ID 尝试；Signer 固定 ID_TLS13）；
+  严格 profile 走 `gm_provider()`（仅两 SM 套件 + curveSM2 +
+  SM2-only 验证集 + `Sm2KeyLoader`），默认 provider 是混合栈。
   `SignatureScheme::Unknown(0x0708).algorithm()` = **None**（不是
   Some(ED448)，match 只认命名变体）——`verify_tls13_signature` 只查
   `supported_in_tls13`（通过），TLS 1.2 的 `verify_tls12_signature`
   拒绝 None 但 SM 仅 TLS 1.3；`SigningKey::algorithm()` =
   `SignatureAlgorithm::Unknown(8)` 使 TLS 1.2 套件过滤自然拒绝；
-  SM3 = `HashAlgorithm::Unknown(7)` 两套件一致 → 跨套件会话恢复
-  成立；extract_keys 恒 Err、quic None；装配双门控
-  `cfg(all(gm, not(fips)))`，interop 的 gm 测试同门控（fips 构建
-  编译为空）。
-- `tongsuo.rs`（M9.4 仲裁测试）三个实测坑：子进程 **stderr 必须
+  SM3 = `HashAlgorithm::Unknown(7)` 两套件哈希一致，但跨套件恢复
+  **不发生**（rustls 服务端 `can_resume` 要求精确套件相等，GCM→CCM
+  退回 Full；同套件恢复 Resumed）；extract_keys 恒 Err、quic None；
+  装配双门控 `cfg(all(gm, not(fips)))`，interop 的 gm 测试同门控
+  （fips 构建编译为空）。
+- `tongsuo.rs`（M9.4 仲裁测试）实测坑：子进程 **stderr 必须
   先 kill 再 read_to_string**（管道 EOF 依赖进程退出，活进程上读
   死锁）；s_server **不加 `-naccept`**（就绪探测连接消耗计数）；
   两测试经 `SERIAL`  Mutex 串行（free_port 释放到子进程绑定的竞态
-  窗口）。Tongsuo CLI：TLS 1.3 套件走 `-ciphersuites`（`-cipher`
+  窗口）；`s_client` 必须带 `-verify_return_error`/`-verify_hostname`
+  （否则证书校验失败仍可能继续）；客户端/服务端握手循环都要有
+  deadline。Tongsuo CLI：TLS 1.3 套件走 `-ciphersuites`（`-cipher`
   是 TLS 1.2 面）。
 - `gcm.rs`（GcmCore 泛化，M9.2）：模式逻辑（GHASH/CTR/tag）收敛在
   泛型 `GcmCore<C: GcmCipher>`（私有 trait，同 ccm.rs `CcmAes`

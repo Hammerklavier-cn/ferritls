@@ -13,10 +13,11 @@
 //!   `derive_logged_secret`）直接以派生出的原始 traffic secret 调用
 //!   `KeyLog::log`，**不经过** `Tls13AeadAlgorithm::extract_keys`——
 //!   故 GCM 与 CCM 的 key log 行为一致（均有全部 5 个 label）。
-//!   extract_keys 的产出只喂给 `dangerous_extract_secrets`（kTLS 式
-//!   导出）与 `refresh_traffic_keys`（key update）两个端点——适配层
-//!   对 CCM 恒 Err（`ConnectionTrafficSecrets` 无 CCM 变体）的契约
-//!   以 `extract_keys` 单元测试（cipher.rs）与下方的
+//!   extract_keys 的产出只喂给 `dangerous_extract_secrets` 与
+//!   unbuffered/kernel 路径的 `update_secrets`——普通 buffered
+//!   `refresh_traffic_keys` 不经过它（rustls 0.23.46 实测）。适配层
+//!   对 CCM/SM4 恒 Err（`ConnectionTrafficSecrets` 无 CCM/SM4 变体）
+//!   的契约以 `extract_keys` 单元测试（cipher.rs）与下方的
 //!   dangerous_extract_secrets 端到端测试共同锚定。
 
 mod common;

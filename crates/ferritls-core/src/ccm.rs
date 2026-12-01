@@ -109,7 +109,10 @@ fn b0_flags(tag_len: usize, has_aad: bool, l: usize) -> u8 {
 /// usize 无法越过，免检）；AAD < 2^16 − 2^8——两字节短形编码上限
 /// （RFC 3610 §2.2 的长形 0xfffe 转义无 TLS 消费者，不支持）。
 fn check_length_domain(l: usize, pt_len: usize, aad_len: usize) -> Result<(), crate::Error> {
-    if l < 8 && pt_len >= 1usize << (8 * l) {
+    // l < usize::BITS/8 时 2^(8l) 才落进 usize 可表示范围；更长的 l
+    // 对应上限 ≥ 2^32/2^64，usize 长度不可能达到，无需检查（也避免
+    // 32 位目标上 `1usize << 32` 的移位溢出）。
+    if l < usize::BITS as usize / 8 && pt_len >= 1usize << (8 * l) {
         return Err(crate::Error::InvalidInput);
     }
     if aad_len >= 0xff00 {
@@ -398,9 +401,9 @@ impl Aes128CcmAny {
         if tag.len() != self.tag_len {
             return Err(crate::Error::VerificationFailed);
         }
-        // 密文长度受同一长度域约束（超出必非本模块产物）；校验先于
-        // 任何 AES 运算。
-        if l < 8 && buf.len() >= 1usize << (8 * l) {
+        // 密文长度受同一长度域约束（超出必非本模块产物）；AAD 长度
+        // 同样校验，先于任何 AES 运算。
+        if check_length_domain(l, buf.len(), aad.len()).is_err() {
             return Err(crate::Error::VerificationFailed);
         }
         match &self.inner {
@@ -551,7 +554,8 @@ impl Aes256CcmAny {
         if tag.len() != self.tag_len {
             return Err(crate::Error::VerificationFailed);
         }
-        if l < 8 && buf.len() >= 1usize << (8 * l) {
+        // 与 AES-128 同一长度域校验（密文与 AAD）。
+        if check_length_domain(l, buf.len(), aad.len()).is_err() {
             return Err(crate::Error::VerificationFailed);
         }
         match &self.inner {
@@ -791,9 +795,9 @@ impl Sm4Ccm {
         if tag.len() != 16 {
             return Err(crate::Error::VerificationFailed);
         }
-        // 密文长度受同一长度域约束（超出必非本模块产物）；校验先于
-        // 任何 SM4 运算。
-        if buf.len() >= 1usize << 24 {
+        // 密文长度与 AAD 长度受同一长度域约束（超出必非本模块产物）；
+        // 校验先于任何 SM4 运算。
+        if check_length_domain(3, buf.len(), aad.len()).is_err() {
             return Err(crate::Error::VerificationFailed);
         }
         open_in_place_core(&self.cipher, nonce, 3, 16, aad, buf, tag)

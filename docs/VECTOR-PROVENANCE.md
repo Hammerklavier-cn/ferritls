@@ -117,6 +117,12 @@
    RSA PKCS#8 解析种子复用 selftest 内建 KAT 密钥。
    `tests/fuzz_seeds.rs` 对全部 target 同构冒烟（valid 必须 Ok、
    tampered/truncated 必须 Err）。
+   `fuzz/corpus/verify-sm2/`（M9.4 后续补）：`default.bin` /
+   `tls13.bin` 由 `tests/vectors/gm/sm2_vectors.json` case 0 的 d/k
+   经独立 Python 参照对固定消息 `ferritls-sm2-fuzz` 签名生成（分别
+   使用 ID_DEFAULT / ID_TLS13），格式 `sel ‖ 65B SEC1 公钥 ‖ DER 签名`；
+   `tests/fuzz_seeds.rs::verify_sm2_seeds_parse_and_verify` 验证两者
+   必须通过。
 8. SM3（M9.1）：官方 KAT 从 gmbz.org.cn 的 GB/T 32905-2016 PDF
    （RFC 8998 参考文献链接）附录 A 核对；派生向量
    `python3 tools/gen_sm3_vectors.py` 一键重生成（独立 Python 参照 +

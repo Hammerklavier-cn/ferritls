@@ -26,9 +26,11 @@ cmake, slow builds) and the unmaintained `rustls-rustcrypto`.
   HKDF-SM3 (GB/T 32905), SM4 / SM4-GCM / SM4-CCM (GB/T 32907), SM2
   curve / ECDH / signatures / PKCS#8 loading (GB/T 32918), and the
   `TLS_SM4_GCM_SM3` / `TLS_SM4_CCM_SM3` TLS 1.3 suites with curveSM2
-  and sm2sig_sm3 in the default provider — see `docs/GM.md`. Not
-  FIPS-approved (never in approved mode); RFC 8998 is an
-  informational, non-IETF-endorsed profile
+  and sm2sig_sm3 — see `docs/GM.md`. `default_provider()` is a mixed
+  stack; for a strict RFC 8998-only profile use `gm_provider()` (SM
+  suites + curveSM2 + SM2-only authentication). Not FIPS-approved
+  (never in approved mode); RFC 8998 is an informational,
+  non-IETF-endorsed profile
 - Optional **x86_64 hardware backend** (AES-NI / SHA-NI):
   [`ferritls-backend-x86_64`](https://crates.io/crates/ferritls-backend-x86_64),
   a separate crate registered at runtime (outside the FIPS boundary)
@@ -66,6 +68,12 @@ let config = rustls::ClientConfig::builder_with_provider(provider)
 
 Detailed usage — server configuration, approved mode, QUIC, reqwest
 integration — lives in the **[API documentation](https://docs.rs/ferritls-rustls)**.
+
+For a strict RFC 8998-only profile (SM suites + curveSM2 + SM2
+authentication; no RSA/ECDSA fallback), enable the `gm` feature in a
+non-fips build and use `ferritls_rustls::gm_provider()` instead of
+`default_provider()`. The default provider with `gm` enabled is a mixed
+stack and is not a strict RFC 8998 profile.
 
 ### Hardware backend (x86_64, optional)
 

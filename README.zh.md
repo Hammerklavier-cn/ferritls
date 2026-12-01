@@ -22,10 +22,12 @@ FIPS 140-3 模块边界组织。它是 `aws-lc-rs`（C/汇编、cmake、编译�
   CTR-DRBG + 上电自检
 - **国密（RFC 8998）**（`gm` feature，默认关闭）：SM3 / HMAC-SM3 /
   HKDF-SM3（GB/T 32905）、SM4 / SM4-GCM / SM4-CCM（GB/T 32907）、
-  SM2 曲线/ECDH/签名/PKCS#8 装载（GB/T 32918），以及默认 provider
-  中的 `TLS_SM4_GCM_SM3` / `TLS_SM4_CCM_SM3` TLS 1.3 套件
-  （curveSM2 + sm2sig_sm3）——见 `docs/GM.md`。非 FIPS 批准
-  （永不进批准模式）；RFC 8998 为 Informational、非 IETF 背书的规范
+  SM2 曲线/ECDH/签名/PKCS#8 装载（GB/T 32918），以及
+  `TLS_SM4_GCM_SM3` / `TLS_SM4_CCM_SM3` TLS 1.3 套件
+  （curveSM2 + sm2sig_sm3）——见 `docs/GM.md`。`default_provider()`
+  是混合栈；严格仅国密 profile 使用 `gm_provider()`（SM 套件 +
+  curveSM2 + 仅 SM2 认证）。非 FIPS 批准（永不进批准模式）；
+  RFC 8998 为 Informational、非 IETF 背书的规范
 - 可选 **x86_64 硬件后端**（AES-NI / SHA-NI）：
   [`ferritls-backend-x86_64`](https://crates.io/crates/ferritls-backend-x86_64)，
   独立 crate、运行时注册（FIPS 边界外）
@@ -63,6 +65,11 @@ let config = rustls::ClientConfig::builder_with_provider(provider)
 
 详细用法——服务端配置、批准模式、QUIC、reqwest 集成——见
 **[API 文档](https://docs.rs/ferritls-rustls)**。
+
+严格 RFC 8998 仅国密 profile（SM 套件 + curveSM2 + 仅 SM2 认证，
+无 RSA/ECDSA 回退）：在非 fips 构建中启用 `gm` feature 并使用
+`ferritls_rustls::gm_provider()`；`gm` 下的 `default_provider()` 是
+混合栈，不是严格 RFC 8998 profile。
 
 ### 硬件后端（x86_64，可选）
 

@@ -10,10 +10,15 @@ use rustls::crypto::CryptoProvider;
 
 /// 默认 provider（非批准模式）：全部 TLS 1.3 套件，并在 `tls12`
 /// feature（默认启用）下追加 10 个 TLS 1.2 套件；七组密钥交换
-/// （经典 ECDH 3 + X25519MLKEM768 混合 1 + 纯 ML-KEM 3）、全部验证
-/// 算法、OS 熵直读。
+/// （经典 ECDH 3 + X25519MLKEM768 混合 1 + 纯 ML-KEM 3；`gm` 开启时
+/// 追加 curveSM2，共八组）、全部验证算法、OS 熵直读。
 ///
 /// `fips()` 返回 `false`（见 lib.rs“fips() 语义”）。
+///
+/// **`gm` 开启时这是混合栈，不是严格 RFC 8998 profile**：SM 套件与
+/// curveSM2 只被追加，组/证书类型仍可按普通 TLS 协商（例如 SM 套件
+/// 可配 X25519MLKEM768 或 RSA 证书）。严格仅国密配置请使用
+/// `gm_provider()`。
 pub fn default_provider() -> CryptoProvider {
     #[cfg_attr(not(feature = "tls12"), allow(unused_mut))]
     let mut cipher_suites = crate::cipher::all_tls13_suites();
@@ -40,6 +45,30 @@ pub fn default_provider() -> CryptoProvider {
         signature_verification_algorithms,
         secure_random: crate::random::SYSTEM_RANDOM,
         key_provider: crate::sign::KEY_LOADER,
+    }
+}
+
+/// 严格 RFC 8998 profile 的 provider（`gm` feature，非 fips）。
+///
+/// 只装配：
+/// - 两个 SM TLS 1.3 套件（`TLS_SM4_GCM_SM3` / `TLS_SM4_CCM_SM3`）；
+/// - 唯一密钥交换组 curveSM2；
+/// - 唯一验证/签名方案 sm2sig_sm3（SM2）；
+/// - 只接受 SM2 PKCS#8 私钥的 key provider。
+///
+/// 这样同时满足 RFC 8998 §3.3.1.1/§3.3.1.2（ClientHello/ServerHello
+/// key_share 只能 curveSM2）、§3.3.2（CertificateRequest 只
+/// sm2sig_sm3）、§3.3.3/§3.3.4（证书与 CertificateVerify 只 SM2）。
+/// 应用需要严格国密配置时应使用本 provider，而不是把 SM 套件追加到
+/// 默认混合 provider 上。
+#[cfg(all(feature = "gm", not(feature = "fips")))]
+pub fn gm_provider() -> CryptoProvider {
+    CryptoProvider {
+        cipher_suites: crate::gm::gm_tls13_suites(),
+        kx_groups: vec![crate::gm::CURVESM2_GROUP],
+        signature_verification_algorithms: crate::gm::GM_ONLY_SUPPORTED_ALGORITHMS,
+        secure_random: crate::random::SYSTEM_RANDOM,
+        key_provider: crate::gm::SM2_KEY_LOADER,
     }
 }
 

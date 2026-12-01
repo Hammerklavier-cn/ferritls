@@ -239,7 +239,12 @@ fn tongsuo_client_ferritls_server() {
                     .map_err(|e| Box::new(e) as _)?;
                 let mut conn =
                     ServerConnection::new(Arc::new(server_cfg)).map_err(|e| Box::new(e) as _)?;
+                let hs_deadline = Instant::now() + Duration::from_secs(15);
                 while conn.is_handshaking() {
+                    if Instant::now() > hs_deadline {
+                        return Err(Box::new(std::io::Error::other("handshake stalled (15s)"))
+                            as Box<dyn std::error::Error + Send>);
+                    }
                     common::drive_server(&mut conn, &mut io).map_err(|e| Box::new(e) as _)?;
                 }
                 assert_eq!(
@@ -296,6 +301,9 @@ fn tongsuo_client_ferritls_server() {
                 "-tls1_3",
                 "-CAfile",
                 &format!("{CERTS}/sm2_root.pem"),
+                "-verify_return_error",
+                "-verify_hostname",
+                "localhost",
                 "-quiet",
             ])
             .stdin(Stdio::piped())
@@ -312,15 +320,27 @@ fn tongsuo_client_ferritls_server() {
             buf
         });
         let server_result = server.join().expect("server thread");
-        // 服务端完成后丢弃 stdin → s_client 退出。
+        // 服务端完成后丢弃 stdin → s_client 退出。等它退出（或超时后
+        // kill），再读 stderr：read_to_string 依赖管道 EOF，活进程上
+        // 读取会死锁（AGENTS §9）。
         drop(client.stdin.take());
+        let exit_deadline = Instant::now() + Duration::from_secs(15);
+        while client.try_wait().ok().flatten().is_none() && Instant::now() < exit_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        kill_wait(&mut client);
         let out = reader.join().expect("reader thread");
         let stderr = client.stderr.take().map(|mut s| {
             let mut buf = String::new();
             let _ = s.read_to_string(&mut buf);
             buf
         });
-        kill_wait(&mut client);
+        if let Some(stderr) = &stderr {
+            assert!(
+                !stderr.to_ascii_lowercase().contains("verify error"),
+                "Tongsuo client reported a certificate verification error: {stderr}"
+            );
+        }
         server_result.unwrap_or_else(|e| {
             panic!(
                 "{cipher}: ferritls server failed: {e}\nstderr: {}",

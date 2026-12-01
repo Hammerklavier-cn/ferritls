@@ -187,7 +187,7 @@ fn sm2_ecdh_peer_key_error_matrix() {
     assert!(sk.diffie_hellman(&zero).is_err());
 }
 
-/// 确定性签名向量（固定 d,k；sign_with_k 逐字节 + 验证 + 随机 k
+/// 确定性签名向量（固定 d,k；sign_with_k_for_test 逐字节 + 验证 + 随机 k
 /// 签名往返）。
 #[test]
 fn sm2_sign_deterministic_vectors() {
@@ -198,7 +198,7 @@ fn sm2_sign_deterministic_vectors() {
         let id = hex(case["id"].as_str().unwrap());
         let msg = hex(case["message"].as_str().unwrap());
         let sk = SigningKey::from_scalar(&d).unwrap();
-        let sig = sk.sign_with_k(&id, &msg, &k).unwrap();
+        let sig = sk.sign_with_k_for_test(&id, &msg, &k).unwrap();
         assert_hex(
             &sig,
             case["sig_der"].as_str().unwrap(),
@@ -415,7 +415,7 @@ fn sm2_pkcs8_loading() {
                 let id = hex(case["id"].as_str().unwrap());
                 let msg = hex(case["message"].as_str().unwrap());
                 let k = scalar(&case["k"]);
-                let sig = sk.sign_with_k(&id, &msg, &k).unwrap();
+                let sig = sk.sign_with_k_for_test(&id, &msg, &k).unwrap();
                 assert_hex(&sig, case["sig_der"].as_str().unwrap(), "pkcs8 → sign");
             }
             other => panic!("case {idx}: expected Sm2, got {other:?}"),
@@ -491,7 +491,7 @@ fn sm2_pkcs8_malformed_matrix() {
     }
 }
 
-/// sign_with_k 的 k 范围校验与 ID 长度边界（ENTL 16 比特）。
+/// sign_with_k_for_test 的 k 范围校验与 ID 长度边界（ENTL 16 比特）。
 #[test]
 fn sm2_nonce_and_id_bounds() {
     let doc = load();
@@ -511,7 +511,7 @@ fn sm2_nonce_and_id_bounds() {
     }
     for bad in [vec![0u8; 32], n.clone(), n_plus_1] {
         assert_eq!(
-            sk.sign_with_k(ID_DEFAULT, msg, &bad.try_into().unwrap()),
+            sk.sign_with_k_for_test(ID_DEFAULT, msg, &bad.try_into().unwrap()),
             Err(Error::InvalidInput),
             "bad k"
         );
@@ -524,4 +524,20 @@ fn sm2_nonce_and_id_bounds() {
     let id_over = vec![0x41u8; 8192];
     assert_eq!(sk.sign(&id_over, msg), Err(Error::InvalidInput));
     assert_eq!(vk.verify(&id_over, msg, &sig), Err(Error::InvalidInput));
+}
+
+/// 零种子/模 n 为零的 ECDH 私钥必须显式拒绝，不能输出 0x04||0…0。
+#[test]
+fn sm2_zero_scalar_public_key_rejected() {
+    for seed in [[0u8; 32], {
+        // d = n 经 mod n 归约为 0（n 的 BE 字节）。
+        let mut n = [0u8; 32];
+        n.copy_from_slice(&hex(
+            "fffffffeffffffffffffffffffffffff7203df6b21c6052b53bbf40939d54123",
+        ));
+        n
+    }] {
+        let sk = ecdh::SecretKey::from_seed(seed);
+        assert_eq!(sk.public_key(), Err(Error::InvalidInput));
+    }
 }

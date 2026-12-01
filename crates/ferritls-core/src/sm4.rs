@@ -132,6 +132,7 @@ impl Sm4 {
             k[i + 4] = k[i] ^ t_prime(k[i + 1] ^ k[i + 2] ^ k[i + 3] ^ CK[i]);
             rk[i] = k[i + 4];
         }
+        k.zeroize(); // 中间密钥调度（K0..K35）不留在栈上
         Self { rk }
     }
 
@@ -231,6 +232,7 @@ mod ctr_batch_tests {
             0xff, 0xfd,
         ];
 
+        #[cfg_attr(not(feature = "simd"), allow(unused_mut))]
         let mut sizes = vec![1usize, 2, 17, 63, 64];
         #[cfg(feature = "simd")]
         sizes.extend([65, 128, 256, 512]);

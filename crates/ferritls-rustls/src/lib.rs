@@ -96,8 +96,11 @@
 //! (0x0029) and the sm2sig_sm3 scheme (0x0708). TLS 1.3 only; never
 //! in approved mode (double-gated `cfg(all(gm, not(fips)))`);
 //! `extract_keys` always errors (no SM4 traffic-secrets variant) and
-//! `quic: None`. See `docs/GM.md` for the dual-ID semantics and
-//! arbitration setup.
+//! `quic: None`. `Sm2SigSm3` dispatches the RFC 8998 certificate ID vs
+//! handshake ID by message shape (TBS `0x30` vs 64×`0x20`). The default
+//! provider is a mixed stack: for a strict RFC 8998-only profile
+//! (SM suites + curveSM2 + SM2 authentication) use `gm_provider()`.
+//! See `docs/GM.md` for details and arbitration setup.
 //!
 //! **TLS 1.2 suites (`tls12` feature, default)** — [`tls12`] provides
 //! ten ECDHE AEAD suites (AES-GCM×4, ChaCha20-Poly1305×2, AES-CCM×4;
@@ -214,7 +217,7 @@
 //!
 //! | Module | Contents |
 //! |---|---|
-//! | [`provider`] | [`default_provider`] / [`fips_mode_provider`] assembly |
+//! | [`provider`] | [`default_provider`] / `gm_provider` / [`fips_mode_provider`] assembly |
 //! | [`cipher`] | TLS 1.3 suite adapters (AEAD, hash, HKDF, QUIC wiring) |
 //! | `gm` | RFC 8998 ShangMi suites (`gm` feature, default off) |
 //! | [`kx`] | `SupportedKxGroup` adapters (ECDH, ML-KEM, hybrid) |
@@ -238,4 +241,6 @@ pub mod sign;
 pub mod tls12;
 pub mod verify;
 
+#[cfg(all(feature = "gm", not(feature = "fips")))]
+pub use provider::gm_provider;
 pub use provider::{default_provider, fips_mode_provider};

@@ -471,11 +471,15 @@ macro_rules! sw_curve {
                 }
 
                 /// 导出对应公钥（未压缩 SEC1：0x04 || X || Y）。
-                /// OS 熵不可用（标量盲化需要）返回 `Error::EntropyFailed`。
+                /// OS 熵不可用（标量盲化需要）返回 `Error::EntropyFailed`；
+                /// 归约后标量为零（退化种子）返回 `InvalidInput`。
                 pub fn public_key(&self) -> Result<[u8; PUBLIC_KEY_LEN], crate::Error> {
                     let (mut dk, bits) = blind(&self.d)?;
                     let p = ladder(&dk, bits, &gx(), &gy());
                     dk.zeroize(); // d + r·n，秘密等价
+                    if p.is_infinity() {
+                        return Err(crate::Error::InvalidInput);
+                    }
                     let (x, y) = to_affine(&p);
                     let mut out = [0u8; PUBLIC_KEY_LEN];
                     out[0] = 0x04;
@@ -556,6 +560,9 @@ macro_rules! sw_curve {
                 let (mut dk, bits) = blind(d)?;
                 let p = ladder(&dk, bits, &gx(), &gy());
                 dk.zeroize(); // d + r·n，秘密等价
+                if p.is_infinity() {
+                    return Err(crate::Error::InvalidInput);
+                }
                 Ok(to_affine(&p))
             }
 

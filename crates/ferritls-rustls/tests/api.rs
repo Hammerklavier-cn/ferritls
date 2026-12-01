@@ -1042,3 +1042,37 @@ fn gm_inventory_and_gating() {
         assert!(!s.fips());
     }
 }
+
+/// 严格 RFC 8998 provider 的清单：只含两 SM 套件、curveSM2、SM2
+/// 验证方案；与默认混合 provider 区分（M9.4 修正）。
+#[cfg(all(feature = "gm", not(feature = "fips")))]
+#[test]
+fn gm_provider_is_strict() {
+    use rustls::{CipherSuite, NamedGroup, SignatureScheme};
+
+    let p = ferritls_rustls::gm_provider();
+    assert!(!p.fips());
+    assert_eq!(p.cipher_suites.len(), 2);
+    assert_eq!(u16::from(p.cipher_suites[0].suite()), 0x00C6);
+    assert_eq!(u16::from(p.cipher_suites[1].suite()), 0x00C7);
+    assert_eq!(p.kx_groups.len(), 1);
+    assert_eq!(p.kx_groups[0].name(), NamedGroup::Unknown(0x0029));
+    assert_eq!(p.signature_verification_algorithms.all.len(), 1);
+    assert_eq!(p.signature_verification_algorithms.mapping.len(), 1);
+    assert_eq!(
+        p.signature_verification_algorithms.mapping[0].0,
+        SignatureScheme::Unknown(0x0708)
+    );
+    assert_eq!(p.signature_verification_algorithms.mapping[0].1.len(), 1);
+    // 严格 provider 的 key provider 拒绝非 SM2 密钥（类型层面已由
+    // interop 配置期测试覆盖）；这里钉住 fips 口径。
+    assert!(!p.key_provider.fips());
+    // 默认 provider 仍保留混合面（SM 套件只是追加）。
+    let def = ferritls_rustls::default_provider();
+    assert!(def.cipher_suites.len() > p.cipher_suites.len());
+    assert!(
+        def.cipher_suites
+            .iter()
+            .any(|s| s.suite() == CipherSuite::Unknown(0x00C6))
+    );
+}

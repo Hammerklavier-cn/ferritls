@@ -8,8 +8,14 @@
 //!
 //! 配套：`curveSM2`（0x0029）密钥交换组（普通 ECDHE，RFC 8998 §3.4——
 //! **不是** GB/T 32918.3 密钥交换协议）、`sm2sig_sm3`（0x0708）签名
-//! 方案（Signer 用握手 ID `TLSv1.3+GM+Cipher+Suite`，webpki 验证算法
-//! 用证书默认 ID `1234567812345678`——双 ID 语义见 docs/GM.md §3）。
+//! 方案（Signer 用握手 ID `TLSv1.3+GM+Cipher+Suite`；webpki 验证算法
+//! 按消息形态分派：证书 TBS 用默认 ID `1234567812345678`，TLS 1.3
+//! CertificateVerify 用握手 ID——见 `Sm2SigSm3` 文档）。
+//!
+//! **严格 profile**：`default_provider()` 把 SM 套件/组/验证算法追加到
+//! 混合栈中，组与证书类型仍可与 SM 套件自由组合，**不是** RFC 8998
+//! 的严格 profile。需要 RFC 8998 仅国密配置（仅两套件、仅 curveSM2、
+//! 仅 SM2 证书/密钥）时使用 `crate::provider::gm_provider()`。
 //!
 //! 码点经 rustls `enum_builder` 的 `Unknown(u16)` 变体注册（rustls
 //! 0.23.46 实测事实见 docs/GM.md §2 与 ROADMAP M9.4）：
@@ -33,7 +39,10 @@
 //! draft-irtf-aead-limits 无 SM4 条目——保守取 AES-GCM/CCM 同值
 //! （1<<24 / 1<<23，ROADMAP M9.4 记录）。
 
+use std::sync::Arc;
+
 use rustls::crypto::CipherSuiteCommon;
+use rustls::crypto::KeyProvider;
 use rustls::crypto::cipher::{
     AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter, MessageEncrypter,
     Nonce, OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload, Tls13AeadAlgorithm,
@@ -45,7 +54,9 @@ use rustls::crypto::tls13::HkdfUsingHmac;
 use rustls::crypto::{
     ActiveKeyExchange, SharedSecret, SupportedKxGroup, WebPkiSupportedAlgorithms,
 };
-use rustls::pki_types::{AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm};
+use rustls::pki_types::{
+    AlgorithmIdentifier, InvalidSignature, PrivateKeyDer, SignatureVerificationAlgorithm,
+};
 use rustls::sign::{Signer, SigningKey};
 use rustls::{
     CipherSuite, ConnectionTrafficSecrets, ContentType, Error, NamedGroup, ProtocolVersion,
@@ -114,7 +125,8 @@ impl Hash for Sm3Hash {
     fn algorithm(&self) -> HashAlgorithm {
         // SM3 无 IANA HashAlgorithm 命名值；0x07 与 sm2sig_sm3 的
         // 哈希字节一致（GM/T 0024 口径）。两 SM 套件同值 → 会话恢复
-        // 的 can_resume_from 哈希一致性成立。
+        // 的 can_resume_from 哈希兼容性成立（实际跨套件恢复受服务端
+        // 精确套件检查限制，见 interop `gm_cross_suite_resumption_*`）。
         HashAlgorithm::Unknown(7)
     }
 }
@@ -128,7 +140,6 @@ pub(crate) static SM3_HASH: &dyn Hash = &Sm3Hash;
 #[derive(Debug)]
 pub(crate) struct HmacSm3Impl;
 
-#[derive(Debug)]
 struct HmacSm3Key(Vec<u8>);
 
 impl Key for HmacSm3Key {
@@ -453,10 +464,13 @@ impl SupportedKxGroup for CurveSm2 {
 
 impl ActiveKeyExchange for ActiveCurveSm2 {
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
-        let ss = self
-            .sk
-            .diffie_hellman(peer_pub_key)
-            .map_err(|_| Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare))?;
+        let ss = self.sk.diffie_hellman(peer_pub_key).map_err(|e| match e {
+            ferritls_core::Error::InvalidInput | ferritls_core::Error::VerificationFailed => {
+                Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare)
+            }
+            // OS 熵失败（标量盲化）是本地故障，不应报成对端 misbehavior。
+            _ => Error::General("local SM2 ECDH failure".into()),
+        })?;
         Ok(SharedSecret::from(ss.as_bytes().to_vec()))
     }
 
@@ -473,7 +487,7 @@ impl ActiveKeyExchange for ActiveCurveSm2 {
 pub static CURVESM2_GROUP: &dyn SupportedKxGroup = &CurveSm2;
 
 // ---------------------------------------------------------------------------
-// SM2 签名验证算法（webpki；证书链验证用默认 ID，RFC 8998 §3.2.1）
+// SM2 签名验证算法（webpki；按消息形态分派证书/握手 ID）
 // ---------------------------------------------------------------------------
 
 /// ecPublicKey + curveSM2 OID（SEQUENCE 内容，GM.md §4 自编译
@@ -485,17 +499,41 @@ const PK_SM2: &[u8] = &[
 /// SM2-with-SM3（1.2.156.10197.1.501，参数 absent；GM.md §4）。
 const SIG_SM2_SM3: &[u8] = &[0x06, 0x08, 0x2a, 0x81, 0x1c, 0xcf, 0x55, 0x01, 0x83, 0x75];
 
-/// SM2-with-SM3 证书签名验证（RFC 8998；非批准）。
+/// RFC 8998 §3.2.1 的握手 CertificateVerify ID。
+const SM2_TLS13_CONTEXT_SPACES: usize = 64;
+
+/// 根据待验消息形态选择 SM2 ID（RFC 8998 §3.2.1）。
 ///
-/// **ID 语义（M9.4 实施决策）**：RFC 8998 §3.2.1 的双 ID（证书链用
-/// `1234567812345678`、握手 CertificateVerify 用
-/// `TLSv1.3+GM+Cipher+Suite`）在 rustls 模型下**无法按上下文区分**——
-/// webpki 链校验与 `verify_tls13_signature` 共用同一
-/// `SignatureVerificationAlgorithm`，trait 无上下文参数。故本验证器
-/// **依次尝试两个 ID**（先握手 ID 后证书 ID）。安全性：两类消息结构
-/// 不同（转录 vs TBS DER），ID 仅是 ZA 的域分隔，双 ID 接受不构成
-/// 跨上下文伪造面。CA 用其他 ID 签发的证书不在接受面（RFC 8998
-/// SHOULD 自行确认）。Signer 侧仍固定握手 ID（[`Sm2Signer`]）。
+/// rustls 的 `SignatureVerificationAlgorithm` 没有上下文参数，证书链
+/// 校验（TBS 证书 DER）与 TLS 1.3 CertificateVerify 共用同一个算法。
+/// 但两者的消息形态是协议固定的：
+/// - TLS 1.3 CertificateVerify 的签名内容以 **64 个 0x20** 开头
+///   （RFC 8446 §4.4.3；rustls `VerifyMessage` 由 64 空格 + 上下文 +
+///   转录哈希构成）；
+/// - X.509 证书/CRL 的 TBS 是 DER `SEQUENCE`，首字节 0x30。
+///
+/// 因此按前 64 字节是否为空格即可精确分派，不需要“两个 ID 都试”，
+/// 也不会把握手 ID 签发的证书当作默认 ID 证书接受。
+fn sm2_id_for_message(message: &[u8]) -> &'static [u8] {
+    if message.len() >= SM2_TLS13_CONTEXT_SPACES
+        && message[..SM2_TLS13_CONTEXT_SPACES]
+            .iter()
+            .all(|&b| b == 0x20)
+    {
+        ID_TLS13
+    } else {
+        ID_DEFAULT
+    }
+}
+
+/// SM2-with-SM3 签名验证（RFC 8998；非批准）。
+///
+/// **ID 分派**：证书链 TBS 使用默认 ID `1234567812345678`；TLS 1.3
+/// CertificateVerify 使用 `TLSv1.3+GM+Cipher+Suite`。rustls 的验证
+/// trait 无上下文参数，但消息形态由协议固定（见 `sm2_id_for_message`），
+/// 据此分派；Signer 侧固定握手 ID
+/// （[`Sm2Signer`]）。CA 用其他 ID 签发的证书不在接受面（RFC 8998
+/// SHOULD 自行确认）。
 #[derive(Debug)]
 pub struct Sm2SigSm3;
 
@@ -507,12 +545,7 @@ impl SignatureVerificationAlgorithm for Sm2SigSm3 {
         signature: &[u8],
     ) -> Result<(), InvalidSignature> {
         let vk = sign_sm2::VerifyKey::from_sec1_point(public_key).map_err(|_| InvalidSignature)?;
-        // 握手 CertificateVerify（ID_TLS13）优先，证书链（ID_DEFAULT）
-        // 回退——两者共用本算法，见类型文档。
-        if vk.verify(ID_TLS13, message, signature).is_ok() {
-            return Ok(());
-        }
-        vk.verify(ID_DEFAULT, message, signature)
+        vk.verify(sm2_id_for_message(message), message, signature)
             .map_err(|_| InvalidSignature)
     }
 
@@ -589,6 +622,20 @@ pub static GM_SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedA
     mapping: GM_SCHEME_MAP,
 };
 
+/// 严格 RFC 8998 profile 的验证算法集：只有 sm2sig_sm3 / SM2。
+///
+/// 供 `crate::provider::gm_provider()` 使用，确保证书链与
+/// CertificateVerify 都不会接受 RSA/ECDSA/Ed25519。
+static SM2_ONLY_VERIFIERS: &[&dyn SignatureVerificationAlgorithm] = &[&Sm2SigSm3];
+static SM2_ONLY_SCHEME_MAP: &[(SignatureScheme, &[&dyn SignatureVerificationAlgorithm])] =
+    &[(SM2SIG_SM3, &[&Sm2SigSm3])];
+
+/// 严格 RFC 8998 profile 的 webpki 算法集（仅 SM2）。
+pub static GM_ONLY_SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: SM2_ONLY_VERIFIERS,
+    mapping: SM2_ONLY_SCHEME_MAP,
+};
+
 // ---------------------------------------------------------------------------
 // SM2 签名密钥/签名器（握手 CertificateVerify 用 TLSv1.3 ID）
 // ---------------------------------------------------------------------------
@@ -627,6 +674,38 @@ impl SigningKey for Sm2Key {
         SignatureAlgorithm::Unknown(8)
     }
 }
+
+/// 严格 RFC 8998 profile 的密钥装载器：只接受 SM2 PKCS#8 私钥。
+///
+/// 供 `gm_provider()` 使用，防止严格 SM 服务器/客户端在配置期
+/// 意外装载 RSA/ECDSA/Ed25519 密钥（RFC 8998 §3.3.3/§3.3.4）。
+#[derive(Debug)]
+pub struct Sm2KeyLoader;
+
+impl KeyProvider for Sm2KeyLoader {
+    fn load_private_key(
+        &self,
+        key_der: PrivateKeyDer<'static>,
+    ) -> Result<Arc<dyn SigningKey>, Error> {
+        let parsed = ferritls_core::der::parse_pkcs8_private_key(key_der.secret_der())
+            .map_err(|_| Error::General("invalid SM2 private key".into()))?;
+        match parsed {
+            ferritls_core::der::ParsedPrivateKey::Sm2 { scalar, .. } => {
+                Sm2Key::new(&scalar).map(|k| Arc::new(k) as Arc<dyn SigningKey>)
+            }
+            _ => Err(Error::General(
+                "gm_provider accepts only SM2 private keys".into(),
+            )),
+        }
+    }
+
+    fn fips(&self) -> bool {
+        false
+    }
+}
+
+/// 严格 RFC 8998 profile 的 key provider 单例。
+pub static SM2_KEY_LOADER: &dyn KeyProvider = &Sm2KeyLoader;
 
 /// SM2 签名器（`choose_scheme` 的产物；握手 ID = `ID_TLS13`）。
 pub struct Sm2Signer(sign_sm2::SigningKey);
@@ -728,7 +807,9 @@ mod tests {
         assert_eq!(u16::from(SM4_CCM_SM3_SUITE), 0x00C7);
         assert_eq!(u16::from(SM2SIG_SM3), 0x0708);
         assert_eq!(u16::from(CURVESM2), 0x0029);
-        // 两套件哈希一致 → 可互相会话恢复。
+        // 两套件哈希一致 → can_resume_from 哈希兼容（仅此；实际
+        // 跨套件握手被 rustls 服务端精确套件检查退回 Full，见 interop
+        // gm_cross_suite_resumption_falls_back_to_full）。
         assert!(
             TLS13_SM4_GCM_SM3
                 .can_resume_from(&TLS13_SM4_CCM_SM3)
@@ -807,9 +888,10 @@ mod tests {
     }
 
     /// SM2 alg id 锚（GM.md §4 自编译 OpenSSL 实测 DER 的 SEQUENCE
-    /// 内容）+ 双 ID 语义：Signer 用 ID_TLS13，验证算法用 ID_DEFAULT。
+    /// 内容）+ 消息形态 ID 分派：64×0x20 开头 = 握手 CertificateVerify
+    /// （ID_TLS13），否则 = 证书 TBS（ID_DEFAULT）。
     #[test]
-    fn sm2_alg_ids_and_dual_id() {
+    fn sm2_alg_ids_and_context_dispatch() {
         assert_eq!(
             Sm2SigSm3.public_key_alg_id().as_ref(),
             &hex("06072a8648ce3d020106082a811ccf5501822d")[..]
@@ -820,8 +902,7 @@ mod tests {
         );
         assert!(!Sm2SigSm3.fips());
 
-        // 固定测试标量（M9.3 向量同源）：Signer 产物只能被 ID_TLS13
-        // 验证；ID_DEFAULT 验证必须失败（双 ID 交叉语义）。
+        // 固定测试标量（M9.3 向量同源）。
         let d: [u8; 32] = hex("3945208f7b2144b13f36e38ac6d39f95889393692860b51a42fb81ef4df7c5b8")
             .try_into()
             .unwrap();
@@ -830,24 +911,42 @@ mod tests {
         let signer = key.choose_scheme(&[SM2SIG_SM3]).expect("scheme offered");
         assert_eq!(signer.scheme(), SM2SIG_SM3);
         assert!(key.choose_scheme(&[SignatureScheme::ED25519]).is_none());
-        let msg = b"handshake transcript";
-        let sig = signer.sign(msg).unwrap();
         let pk = key.0.public_key_sec1().unwrap();
-        // 握手 ID 签名：core 层 ID_TLS13 验证通过、ID_DEFAULT 失败
-        //（双 ID 域分隔在 core 层保持严格）。
         let vk = sign_sm2::VerifyKey::from_sec1_point(&pk).unwrap();
-        vk.verify(ID_TLS13, msg, &sig).unwrap();
-        assert!(vk.verify(ID_DEFAULT, msg, &sig).is_err());
-        // webpki 验证器双 ID 接受（rustls 链校验与 CertificateVerify
-        // 共用同一算法，无上下文参数——见 Sm2SigSm3 文档）。
-        Sm2SigSm3.verify_signature(&pk, msg, &sig).unwrap();
-        // ID_DEFAULT 签名（证书链形态）同样被验证器接受。
-        let sig2 = key.0.sign(ID_DEFAULT, msg).unwrap();
-        Sm2SigSm3.verify_signature(&pk, msg, &sig2).unwrap();
-        // 篡改消息必须失败（两个 ID 都试过后）。
-        assert!(Sm2SigSm3.verify_signature(&pk, b"other", &sig2).is_err());
-        // 错误公钥长度/离曲线 → InvalidSignature。
-        assert!(Sm2SigSm3.verify_signature(&pk[..64], msg, &sig2).is_err());
+
+        // TLS 1.3 CertificateVerify 形态：64 个空格 + 上下文 + 哈希。
+        let mut cv_msg = vec![0x20u8; 64];
+        cv_msg.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
+        cv_msg.extend_from_slice(&[0x42u8; 32]);
+        assert_eq!(sm2_id_for_message(&cv_msg), ID_TLS13);
+        // Signer 固定握手 ID；验证器按消息形态选 ID_TLS13。
+        let cv_sig = signer.sign(&cv_msg).unwrap();
+        vk.verify(ID_TLS13, &cv_msg, &cv_sig).unwrap();
+        assert!(vk.verify(ID_DEFAULT, &cv_msg, &cv_sig).is_err());
+        Sm2SigSm3.verify_signature(&pk, &cv_msg, &cv_sig).unwrap();
+        // 用默认 ID 签同一个 CV 形态消息必须被拒绝（不再双 ID 尝试）。
+        let cv_sig_default = key.0.sign(ID_DEFAULT, &cv_msg).unwrap();
+        assert!(
+            Sm2SigSm3
+                .verify_signature(&pk, &cv_msg, &cv_sig_default)
+                .is_err()
+        );
+
+        // 证书 TBS 形态：DER SEQUENCE 首字节 0x30 → ID_DEFAULT。
+        let tbs = [0x30u8, 0x03, 0x02, 0x01, 0x01];
+        assert_eq!(sm2_id_for_message(&tbs), ID_DEFAULT);
+        let tbs_sig = key.0.sign(ID_DEFAULT, &tbs).unwrap();
+        Sm2SigSm3.verify_signature(&pk, &tbs, &tbs_sig).unwrap();
+        let tbs_sig_tls = key.0.sign(ID_TLS13, &tbs).unwrap();
+        assert!(Sm2SigSm3.verify_signature(&pk, &tbs, &tbs_sig_tls).is_err());
+
+        // 篡改消息/错误公钥长度/离曲线 → InvalidSignature。
+        assert!(Sm2SigSm3.verify_signature(&pk, b"other", &tbs_sig).is_err());
+        assert!(
+            Sm2SigSm3
+                .verify_signature(&pk[..64], &tbs, &tbs_sig)
+                .is_err()
+        );
     }
 
     /// curveSM2 组形状 + 密钥交换往返（自洽）。
