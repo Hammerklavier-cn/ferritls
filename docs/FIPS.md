@@ -156,7 +156,7 @@ FIPS 140-3（ISO/IEC 19790）对软件模块的核心要求与对应物：
 | SHA3-224/256/384/512、SHAKE-128/256 | FIPS 202 | 批准 | 待 CAVP |
 | ML-KEM-512/768/1024 | FIPS 203 | 批准（KEM；参数例外：512 的 η₁=3、1024 的 (du,dv)=(11,5)；混合组合批准规则见 SP 800-56C r2 与 SP 800-227） | 待 CAVP |
 | X25519、Ed25519、ChaCha20-Poly1305 | — | 非批准（Allowed but not approved；X25519 仅经 X25519MLKEM768 混合进入批准模式） | — |
-| SM3（M9.1）/ SM4（M9.2）/ SM2（M9.3，国密，`gm` feature 默认关闭） | GB/T 32905/32907/32918，RFC 8998 | 非批准（gm 开启时仅默认模式提供；送审构建 gm 不开，编译产物不含国密密码学——见 docs/GM.md） | — |
+| SM3（M9.1）/ SM4（M9.2）/ SM2（M9.3，国密，`sm` feature 默认关闭） | GB/T 32905/32907/32918，RFC 8998 | 非批准（sm 开启时仅默认模式提供；送审构建 sm 不开，编译产物不含国密密码学——见 docs/SM.md） | — |
 
 注（M8.6）：批准模式的 TLS 1.2 套件面 = GCM×4（ECDHE_RSA/ECDSA ×
 AES-128/256）+ AES-128/256-CCM M=16（仅 ECDSA）；ChaCha20-Poly1305 与

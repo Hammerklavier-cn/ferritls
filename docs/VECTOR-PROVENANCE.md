@@ -32,11 +32,11 @@
 | `ccm.rs`（CCMVS 补齐，2026-11-05；AES-256 扩展，2026-11-21） | **NIST SP800-38C CAVS 官方向量**，经 OpenSSL `test/recipes/30-test_evp_data/evpciph_aes_ccm_cavs.txt` 转载（文件头注明 "Tests from NIST CCM Test Vectors (SP800-38C)"，Apache-2.0）：aes-128-ccm / aes-256-ccm 各 955 块——14 个 (nonce 7–13, tag 4–16 偶数) 形状的 Variable Tag/Nonce/Plaintext/AAD 加密用例 + 477 个 Decryption-Verification 失败用例；落盘 `tests/vectors/ccm/ccmvs_aes128.json` 与 `ccmvs_aes256.json`（每形状 ≤2 加密 + 失败 1/4 抽样，各 68；AES-256 侧为 OpenSSL 3.5.5 源文件，2026-11-21） | 程序化提取（tools/extract_ccmvs.py，密钥长度参数化；aes-128 重生成逐字节未漂移）：官方期望值原样搬运为数据文件；ENCRYPT → seal 逐字节 + 往返，DECRYPT(CIPHERUPDATE_ERROR) → open 必须拒绝（tests/ccm.rs `ccmvs_nist_aes128_official_vectors` / `ccmvs_nist_aes256_official_vectors`）；AES-256 全部 68 例另经 python-cryptography（OpenSSL 后端）独立复算（28 加密逐字节、40 拒绝）。2026-09-07 修订所记 "CCMVS 未实际引入" 至此由官方转载件补齐（直接 URL 已失效，转载链路注明） |
 | `ferritls-rustls/src/tls12.rs`（M8.6，2026-11-21） | **PRF**：IETF TLS 邮件列表 PRF 向量（同 rustls v/0.23.46 `src/testdata/prf-result.1.bin` / `prf-result.3.bin`，SHA-256 分别 `ba86827dfe61b8dd2037e4e8f094d15f1bb574850ae205c8b412814f8ec1284e` / `85d5b7006cbc1186403ea4123b4d6f46b1fd80edda493b55f523257326440ee4`，100/148 B）；**记录层**：python-cryptography 50.0.0（OpenSSL 后端）按 RFC 5246 §6.2.3.3 / RFC 5288 / RFC 6655 / RFC 7905 构造生成的固定记录（AES-128-GCM、AES-128/256-CCM M16/M8、ChaCha20-Poly1305；非空与零长度明文两组，2026-11-21） | PRF 逐字节比对（`prf_matches_ietf_vectors`）；记录向量 seal 逐字节 + open 往返 + 标签篡改拒绝（`record_vectors_match_openssl`）；零长度明文记录向量（`empty_payload_record_vectors_match_openssl`）；`OutboundChunks` 多分片拼接等价（`outbound_chunks_are_concatenated`）；key-block 形状与 `extract_keys` 映射钉住；**AES-CCM 的 PRF 按 RFC 6655 §3 固定 SHA-256**（AES-256-CCM/CCM_8 曾误用 SHA-384，由 OpenSSL 仲裁以 bad_record_mac 拦截）；`tls12.rs` 对 AES-256-GCM/ChaCha 与 rustls-ring 做同 key/iv/seq 记录差分，`openssl_tls12.rs` 对全部 10 个套件做双向握手仲裁（linux 门控） |
 | `attacker_corpus.rs`（2026-11-05） | OpenSSL master `test/d2i-tests/` 10 文件（Apache-2.0；CVE-2016-2108/2109/7053 官方回归 + 非最小 INTEGER 双符号 + 高 tag 号）→ `tests/vectors/d2i/`；BoringSSL master `fuzz/{pkcs8,privkey,spki,cert,der_roundtrip}_corpus` 精选 31 文件（ISC License / OpenSSL dual，LibFuzzer 演化语料）→ `tests/vectors/corpus/` | 一次性全量烟测（2026-11-05）：BoringSSL 7 语料目录 **438 文件**喂全部解析/验证入口（PKCS#8/SPKI/裸 RSA/EC 点/Ed25519/ECDH 对端/三 AEAD open/DER 原语）**零 panic**；入库子集逐文件钉住解析结果（3 个合法 PKCS#8 + 其余 Err），防"静默从拒绝变接受"回归 |
-| `sm3.rs`（M9.1，2026-11-27，`gm` feature） | **官方 KAT**：GB/T 32905-2016 附录 A.1/A.2（"abc"、"abcd"×16），gmbz.org.cn 官方 PDF（RFC 8998 参考文献链接，2026-11-27 下载）原文逐字节核对（IV/T 常量/P0/P1/扩展式/异或链值更新同页核对）；**派生向量** `tests/vectors/gm/sm3_vectors.json`：填充边界 14 长度 + 长消息 6 + 百万字节 'a' + 蒙特卡洛 100 检查点×100 迭代（SHAVS §4.3 滚动三摘要链结构，**无官方 SM3 MCT**，规模自定）+ HMAC-SM3 9 例（RFC 4231 输入形态含 131 B 超块长密钥/空密钥/块边界密钥）+ HKDF-SM3 3 例（RFC 5869 TC1–3 形态）——期望值非官方文档值，由独立 Python 参照（tools/gen_sm3_vectors.py）生成 | 官方 KAT 逐字节核对；派生向量**全部**经自编译 OpenSSL 3.5.5 交叉核对（`dgst -sm3` / `dgst -mac HMAC` / `kdf HKDF` EXTRACT_ONLY/EXPAND_ONLY；LD_LIBRARY_PATH 与 `distid` 等环境要点见 docs/GM.md §5.1）；空密钥 HMAC 仅参照链覆盖（OpenSSL CLI 不接受空 hexkey） |
-| `sm4.rs`（M9.2，2026-11-27，`gm` feature） | **官方 KAT**：GB/T 32907-2016 附录 A.1（单块，另全部 32 轮密钥内联 src/sm4.rs 单元测试）/A.2（10⁶ 次迭代），gmbz.org.cn 官方 PDF 原文逐字节核对（S-box 全表/FK/CK/L/L'/反序输出同页核对）；RFC 8998 附录 A.1/A.2（SM4-GCM/SM4-CCM）与 RFC 原文逐字节核对；**派生向量** `tests/vectors/gm/sm4_vectors.json`：SM4-ECB 64 块 + AEAD 40 组（空/部分块/整块/长明文 × 空/短/长 AAD，覆盖 GHASH 两路径），由独立 Python 参照（tools/gen_sm4_vectors.py）生成 | 官方 KAT 逐字节核对；SM4-ECB 派生值经自编译 OpenSSL 3.5.5 `enc -sm4-ecb` 交叉；AEAD 参照先对 RFC 8998 官方向量锚定后生成（python-cryptography 不支持 SM4-GCM/CCM、OpenSSL CLI 无 AEAD 入口——同 ccm.rs M=16 链路）；GCM 引擎泛化经 criterion aead `pre-m92` 基线对比无 AES 回归 |
-| `sm2.rs`（M9.3，2026-11-30，`gm` feature） | **官方锚**：GB/T 32918.2-2016 附录 A.2 示例 1（**示例曲线**——RFC 8998 §3.2.1 明确允许测试用例使用其他参数集），gmbz.org.cn 官方 PDF（RFC 8998 参考文献链接，2026-11-30 下载）全部中间值（ZA/e/k·G/r/(1+d)⁻¹/s/t/s·G/t·P/和点/R）由独立 Python 参照逐字节复现；curveSM2 参数与 RFC 8998 §3.2.1 + GB/T 32918.5-2017 双重逐字节核对（内联守护 tests/sm2.rs）；**派生向量** `tests/vectors/gm/sm2_vectors.json`：k·G 锚 8 组（含 k=1/n−1）+ ECDH 3 对（含 d=1/n−2）+ 确定性签名 8 组（双 ID × 空消息/长消息/空 ID/200B 长 ID/d=n−2/k=n−1 边界），由锚定后的参照生成（tools/gen_sm2_vectors.py） | 点运算/ECDH 经第三方 `ecdsa` 库（pip install ecdsa）逐值独立核对——OpenSSL 3.5 SM2 密钥类型**无普通 ECDH derive**（实测 "operation not supported"，显式曲线参数同被识别为 SM2）；签名经自编译 OpenSSL 3.5.5 双向交叉 7/8（`pkeyutl -rawin -digest sm3 -pkeyopt distid`，错误 ID 必须失败）；空 ID 一例仅参照链覆盖（CLI distid 不接受空值，NUL 字节 ID 不可经 argv）；PKCS#8/SPKI 样本由参照构造并与 OpenSSL 密钥导入互认 |
-| `gm_differential.rs`（M9 社区参照差分，2026-12-02，`gm` feature） | **固定锚**：RustCrypto `sm2` 0.14 仓库的 OpenSSL 3.x 生成向量（ID=`example@rustcrypto.org`、M=`testing`、r/s 见测试）；`gmcrypto-core` 1.21 的 SM4-GCM KAT（gmssl 3.1.1 生成，4 组）与 SM4-CCM KAT（OpenSSL 3.x EVP 生成，取 nonce 12/tag 16 的 3 组）。**动态差分**：`sm3` 0.5 / `sm4` 0.6 / `sm2` 0.14 与 `gmcrypto-core` 1.21 作为独立实现，随机输入逐字节对比（SM3/HMAC/HKDF、SM4 单块、SM4-GCM/CCM、SM2 公钥/ECDH/签名/公钥解析） | 固定锚逐字节核对来源 crate 的测试文件/注释；动态差分不存期望值，以参照实现运行时输出为准。升级参照 crate 必须重跑并在 PR 记录版本与差异；官方 KAT（上三行）仍是最终仲裁 |
-| SM2 测试证书链（M9.4，2026-12-01，interop `tests/certs/sm2_*`） | 自编译 OpenSSL 3.5.5 生成的本地测试专用链（root→int→leaf + 客户端链，SAN localhost，无任何真实安全性）；**每次签发显式 `-sigopt distid:1234567812345678`**——该构建 SM2 默认签名 ID 为空（实测坑，docs/GM.md §5.1），不带 distid 的产物不符合 RFC 8998 §3.2.1 | 再生成命令与自检形态见 certs/README.md；ferritls 侧经 Sm2SigSm3 验证算法全链校验（gm.rs 互操作矩阵），Tongsuo 侧经 `-CAfile` 独立校验（tongsuo.rs 双向仲裁） |
+| `sm3.rs`（M9.1，2026-11-27，`sm` feature） | **官方 KAT**：GB/T 32905-2016 附录 A.1/A.2（"abc"、"abcd"×16），gmbz.org.cn 官方 PDF（RFC 8998 参考文献链接，2026-11-27 下载）原文逐字节核对（IV/T 常量/P0/P1/扩展式/异或链值更新同页核对）；**派生向量** `tests/vectors/sm/sm3_vectors.json`：填充边界 14 长度 + 长消息 6 + 百万字节 'a' + 蒙特卡洛 100 检查点×100 迭代（SHAVS §4.3 滚动三摘要链结构，**无官方 SM3 MCT**，规模自定）+ HMAC-SM3 9 例（RFC 4231 输入形态含 131 B 超块长密钥/空密钥/块边界密钥）+ HKDF-SM3 3 例（RFC 5869 TC1–3 形态）——期望值非官方文档值，由独立 Python 参照（tools/gen_sm3_vectors.py）生成 | 官方 KAT 逐字节核对；派生向量**全部**经自编译 OpenSSL 3.5.5 交叉核对（`dgst -sm3` / `dgst -mac HMAC` / `kdf HKDF` EXTRACT_ONLY/EXPAND_ONLY；LD_LIBRARY_PATH 与 `distid` 等环境要点见 docs/SM.md §5.1）；空密钥 HMAC 仅参照链覆盖（OpenSSL CLI 不接受空 hexkey） |
+| `sm4.rs`（M9.2，2026-11-27，`sm` feature） | **官方 KAT**：GB/T 32907-2016 附录 A.1（单块，另全部 32 轮密钥内联 src/sm4.rs 单元测试）/A.2（10⁶ 次迭代），gmbz.org.cn 官方 PDF 原文逐字节核对（S-box 全表/FK/CK/L/L'/反序输出同页核对）；RFC 8998 附录 A.1/A.2（SM4-GCM/SM4-CCM）与 RFC 原文逐字节核对；**派生向量** `tests/vectors/sm/sm4_vectors.json`：SM4-ECB 64 块 + AEAD 40 组（空/部分块/整块/长明文 × 空/短/长 AAD，覆盖 GHASH 两路径），由独立 Python 参照（tools/gen_sm4_vectors.py）生成 | 官方 KAT 逐字节核对；SM4-ECB 派生值经自编译 OpenSSL 3.5.5 `enc -sm4-ecb` 交叉；AEAD 参照先对 RFC 8998 官方向量锚定后生成（python-cryptography 不支持 SM4-GCM/CCM、OpenSSL CLI 无 AEAD 入口——同 ccm.rs M=16 链路）；GCM 引擎泛化经 criterion aead `pre-m92` 基线对比无 AES 回归 |
+| `sm2.rs`（M9.3，2026-11-30，`sm` feature） | **官方锚**：GB/T 32918.2-2016 附录 A.2 示例 1（**示例曲线**——RFC 8998 §3.2.1 明确允许测试用例使用其他参数集），gmbz.org.cn 官方 PDF（RFC 8998 参考文献链接，2026-11-30 下载）全部中间值（ZA/e/k·G/r/(1+d)⁻¹/s/t/s·G/t·P/和点/R）由独立 Python 参照逐字节复现；curveSM2 参数与 RFC 8998 §3.2.1 + GB/T 32918.5-2017 双重逐字节核对（内联守护 tests/sm2.rs）；**派生向量** `tests/vectors/sm/sm2_vectors.json`：k·G 锚 8 组（含 k=1/n−1）+ ECDH 3 对（含 d=1/n−2）+ 确定性签名 8 组（双 ID × 空消息/长消息/空 ID/200B 长 ID/d=n−2/k=n−1 边界），由锚定后的参照生成（tools/gen_sm2_vectors.py） | 点运算/ECDH 经第三方 `ecdsa` 库（pip install ecdsa）逐值独立核对——OpenSSL 3.5 SM2 密钥类型**无普通 ECDH derive**（实测 "operation not supported"，显式曲线参数同被识别为 SM2）；签名经自编译 OpenSSL 3.5.5 双向交叉 7/8（`pkeyutl -rawin -digest sm3 -pkeyopt distid`，错误 ID 必须失败）；空 ID 一例仅参照链覆盖（CLI distid 不接受空值，NUL 字节 ID 不可经 argv）；PKCS#8/SPKI 样本由参照构造并与 OpenSSL 密钥导入互认 |
+| `sm_differential.rs`（M9 社区参照差分，2026-12-02，`sm` feature） | **固定锚**：RustCrypto `sm2` 0.14 仓库的 OpenSSL 3.x 生成向量（ID=`example@rustcrypto.org`、M=`testing`、r/s 见测试）；`gmcrypto-core` 1.21 的 SM4-GCM KAT（gmssl 3.1.1 生成，4 组）与 SM4-CCM KAT（OpenSSL 3.x EVP 生成，取 nonce 12/tag 16 的 3 组）。**动态差分**：`sm3` 0.5 / `sm4` 0.6 / `sm2` 0.14 与 `gmcrypto-core` 1.21 作为独立实现，随机输入逐字节对比（SM3/HMAC/HKDF、SM4 单块、SM4-GCM/CCM、SM2 公钥/ECDH/签名/公钥解析） | 固定锚逐字节核对来源 crate 的测试文件/注释；动态差分不存期望值，以参照实现运行时输出为准。升级参照 crate 必须重跑并在 PR 记录版本与差异；官方 KAT（上三行）仍是最终仲裁 |
+| SM2 测试证书链（M9.4，2026-12-01，interop `tests/certs/sm2_*`） | 自编译 OpenSSL 3.5.5 生成的本地测试专用链（root→int→leaf + 客户端链，SAN localhost，无任何真实安全性）；**每次签发显式 `-sigopt distid:1234567812345678`**——该构建 SM2 默认签名 ID 为空（实测坑，docs/SM.md §5.1），不带 distid 的产物不符合 RFC 8998 §3.2.1 | 再生成命令与自检形态见 certs/README.md；ferritls 侧经 Sm2SigSm3 验证算法全链校验（sm.rs 互操作矩阵），Tongsuo 侧经 `-CAfile` 独立校验（tongsuo.rs 双向仲裁） |
 
 ## 2026-09-07 修订说明
 
@@ -119,7 +119,7 @@
    `tests/fuzz_seeds.rs` 对全部 target 同构冒烟（valid 必须 Ok、
    tampered/truncated 必须 Err）。
    `fuzz/corpus/verify-sm2/`（M9.4 后续补）：`default.bin` /
-   `tls13.bin` 由 `tests/vectors/gm/sm2_vectors.json` case 0 的 d/k
+   `tls13.bin` 由 `tests/vectors/sm/sm2_vectors.json` case 0 的 d/k
    经独立 Python 参照对固定消息 `ferritls-sm2-fuzz` 签名生成（分别
    使用 ID_DEFAULT / ID_TLS13），格式 `sel ‖ 65B SEC1 公钥 ‖ DER 签名`；
    `tests/fuzz_seeds.rs::verify_sm2_seeds_parse_and_verify` 验证两者
@@ -128,7 +128,7 @@
    （RFC 8998 参考文献链接）附录 A 核对；派生向量
    `python3 tools/gen_sm3_vectors.py` 一键重生成（独立 Python 参照 +
    自编译 OpenSSL 全量交叉，输出确定；OpenSSL 路径经
-   `--openssl`/`FERRITLS_SM_OPENSSL` 覆盖，环境要点见 docs/GM.md §5.1）。
+   `--openssl`/`FERRITLS_SM_OPENSSL` 覆盖，环境要点见 docs/SM.md §5.1）。
 9. SM4（M9.2）：官方 KAT 从 gmbz.org.cn 的 GB/T 32907-2016 PDF
    附录 A 核对（S-box/FK/CK 同页）；AEAD 锚值从 RFC 8998 附录 A 核对；
    派生向量 `python3 tools/gen_sm4_vectors.py` 一键重生成
@@ -140,11 +140,11 @@
     核对；派生向量 `python3 tools/gen_sm2_vectors.py` 一键重生成
     （依赖 `pip install ecdsa` 作点运算/ECDH 独立仲裁 + 自编译
     OpenSSL 签名双向交叉；OpenSSL 路径经 `--openssl`/
-    `FERRITLS_SM_OPENSSL` 覆盖，环境要点见 docs/GM.md §5.1）。
-11. M9 社区参照差分（`tests/gm_differential.rs`）：固定锚取自
+    `FERRITLS_SM_OPENSSL` 覆盖，环境要点见 docs/SM.md §5.1）。
+11. M9 社区参照差分（`tests/sm_differential.rs`）：固定锚取自
     RustCrypto `sm2` 0.14 的 `tests/sm2dsa.rs`（OpenSSL 生成）与
     `gmcrypto-core` 1.21 的 `tests/sm4_gcm_kat.rs`（gmssl 3.1.1）/
     `tests/sm4_ccm_kat.rs`（OpenSSL 3.x EVP）。动态差分直接调用
     `sm3` 0.5、`sm4` 0.6、`sm2` 0.14、`gmcrypto-core` 1.21；升级
-    版本时先跑 `cargo test -p ferritls-core --features gm --test
-    gm_differential`，再以官方 KAT 复核差异（参照实现非最终仲裁）。
+    版本时先跑 `cargo test -p ferritls-core --features sm --test
+    sm_differential`，再以官方 KAT 复核差异（参照实现非最终仲裁）。

@@ -245,7 +245,7 @@ fn ecdh_peer_seeds_complete_exchange() {
 
 /// verify-sm2 种子：与 `fuzz/fuzz_targets/verify_sm2.rs` 同构。
 /// 两个 valid 种子分别覆盖 ID_DEFAULT / ID_TLS13（固定消息的签名）。
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 #[test]
 fn verify_sm2_seeds_parse_and_verify() {
     use ferritls_core::sign::sm2::{ID_DEFAULT, ID_TLS13, VerifyKey};

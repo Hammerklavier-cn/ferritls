@@ -1,5 +1,5 @@
 //! 椭圆曲线 Diffie-Hellman 密钥交换：X25519（RFC 7748）与
-//! NIST P-256/P-384（SP 800-56A）。`gm` feature 下另有 SM2
+//! NIST P-256/P-384（SP 800-56A）。`sm` feature 下另有 SM2
 //! （curveSM2，RFC 8998，M9.3）——非批准。
 //!
 //! 批准状态：P-256/P-384 为 FIPS 批准；**X25519 独立使用为非批准**。
@@ -24,7 +24,7 @@
 
 use crate::ct::zeroize::Zeroize;
 use crate::fields::{Fp256, Fp256Scalar, Fp384, Fp384Scalar, Fp25519};
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 use crate::fields::{FpSm2, FpSm2Scalar};
 
 /// 单字节 -> 掩码（全 1 / 全 0）。
@@ -211,7 +211,7 @@ pub mod x25519 {
 /// 生成一条短 Weierstrass 曲线的 ECDH 模块。
 ///
 /// `$approval` 为该曲线的 FIPS 批准状态（P-256/384 = Approved；
-/// SM2（gm）= NonApproved，M9.3 参数化）。曲线公式固定 a = −3。
+/// SM2（sm）= NonApproved，M9.3 参数化）。曲线公式固定 a = −3。
 macro_rules! sw_curve {
     (
         $modname:ident, $field:ident, $scalar:ident, $bits:expr,
@@ -684,11 +684,11 @@ sw_curve!(
     crate::Approval::Approved
 );
 
-// SM2（curveSM2，RFC 8998 §3.2.1 / GB/T 32918.5，M9.3，gm feature）：
+// SM2（curveSM2，RFC 8998 §3.2.1 / GB/T 32918.5，M9.3，sm feature）：
 // 非批准。a = p − 3（−3 mod p），上方 a=−3 公式直接适用；cofactor
 // h = 1。RFC 8998 §3.4 的密钥交换就是本模块的普通 ECDHE（共享秘密
 // 取 x 坐标）——**不是** GB/T 32918.3 的 SM2 密钥交换协议。
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 sw_curve!(
     sm2,
     FpSm2,
@@ -908,10 +908,10 @@ mod tests {
         );
     }
 
-    // SM2（M9.3，gm）：锚值由独立 Python 实现交叉核对
+    // SM2（M9.3，sm）：锚值由独立 Python 实现交叉核对
     //（tools/gen_sm2_vectors.py 同源算法；参数 RFC 8998 §3.2.1 +
     // GB/T 32918.5 双重核对）。
-    #[cfg(feature = "gm")]
+    #[cfg(feature = "sm")]
     #[test]
     fn sm2_generator_on_curve_and_order() {
         let gx = sm2::gx();
@@ -926,7 +926,7 @@ mod tests {
         assert!(p.is_infinity(), "n·G must be infinity");
     }
 
-    #[cfg(feature = "gm")]
+    #[cfg(feature = "sm")]
     #[test]
     fn sm2_scalar_mult_anchored() {
         let cases: [(u64, [u64; 4], [u64; 4]); 4] = [
@@ -1003,7 +1003,7 @@ mod tests {
     }
 
     /// k ≥ n 规范化回归（P-256 同款历史缺陷面）：(n+2)·G = 2G。
-    #[cfg(feature = "gm")]
+    #[cfg(feature = "sm")]
     #[test]
     fn sm2_mul_point_pub_scalar_ge_n_reduced_mod_n() {
         // n + 2（n = curveSM2 群阶）
@@ -1063,7 +1063,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "gm")]
+    #[cfg(feature = "sm")]
     #[test]
     fn sm2_small_scalar_blind_path_regression() {
         for k in [1u64, 2, 3, 5, 12345] {

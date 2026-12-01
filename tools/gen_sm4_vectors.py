@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SM4 独立参照实现 + M9.2 向量生成（docs/GM.md / docs/ROADMAP.md M9.2）。
+"""SM4 独立参照实现 + M9.2 向量生成（docs/SM.md / docs/ROADMAP.md M9.2）。
 
 链路纪律（AGENTS.md 规则 7，同 gen_sm3_vectors.py / ccm.rs M=16 模式）：
 
@@ -11,7 +11,7 @@
    AEAD 派生向量由已锚定的参照生成（python-cryptography 不支持
    SM4-GCM/CCM，OpenSSL CLI 无 AEAD 入口——同 ccm.rs M=16 链路）；
 4. 输出确定，落盘
-   crates/ferritls-core/tests/vectors/gm/sm4_vectors.json。
+   crates/ferritls-core/tests/vectors/sm/sm4_vectors.json。
 
 用法：
     python3 tools/gen_sm4_vectors.py [--openssl PATH] [--out PATH]
@@ -204,7 +204,7 @@ def main() -> None:
         "FERRITLS_SM_OPENSSL", "/usr/local/bin/openssl"))
     ap.add_argument("--out", default=os.path.join(
         os.path.dirname(__file__), "..", "crates", "ferritls-core",
-        "tests", "vectors", "gm", "sm4_vectors.json"))
+        "tests", "vectors", "sm", "sm4_vectors.json"))
     args = ap.parse_args()
     ossl = OpenSSL(args.openssl)
 

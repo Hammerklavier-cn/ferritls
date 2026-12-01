@@ -1,6 +1,6 @@
 # verify-sm2 fuzz seeds
 
-Generated from `crates/ferritls-core/tests/vectors/gm/sm2_vectors.json`
+Generated from `crates/ferritls-core/tests/vectors/sm/sm2_vectors.json`
 case 0 (`d`, `k`) with an independent Python SM2 reference over the
 fixed message `ferritls-sm2-fuzz`:
 

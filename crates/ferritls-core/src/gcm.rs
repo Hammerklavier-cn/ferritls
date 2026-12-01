@@ -2,7 +2,7 @@
 //!
 //! FIPS 批准；TLS 1.3 批准套件 `TLS_AES_128_GCM_SHA256` /
 //! `TLS_AES_256_GCM_SHA384` 的记录层 AEAD。上电自检覆盖（M5）。
-//! `gm` feature 下另有 `Sm4Gcm`（SM4-GCM，RFC 8998 §3.5.1，
+//! `sm` feature 下另有 `Sm4Gcm`（SM4-GCM，RFC 8998 §3.5.1，
 //! 非批准，M9.2）——与 AES 共用同一 GCM 模式引擎（`GcmCore`），
 //! 仅块密码不同；软件直通（无 SM4 硬件后端排期，无 ops 分发）。
 //!
@@ -23,12 +23,12 @@
 
 use crate::aes::{Aes128, Aes256, CTR_BATCH_BLOCKS};
 use crate::ops::AeadGcm as _;
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 use crate::sm4::Sm4;
 use zeroize::Zeroize;
 
 /// GCM 引擎的块原语抽象（同 ccm.rs `CcmAes` 先例）：AES-128/256 与
-/// SM4（gm）的 GCM 构造完全同构，仅块密码不同。保持私有——公开
+/// SM4（sm）的 GCM 构造完全同构，仅块密码不同。保持私有——公开
 /// API 面按算法类型化（[`Aes128Gcm`]/[`Aes256Gcm`]/[`Sm4Gcm`]）。
 trait GcmCipher {
     fn gcm_encrypt_block(&self, block: &mut [u8; 16]);
@@ -55,7 +55,7 @@ impl GcmCipher for Aes256 {
     }
 }
 
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 impl GcmCipher for Sm4 {
     fn gcm_encrypt_block(&self, block: &mut [u8; 16]) {
         Sm4::encrypt_block(self, block);
@@ -483,19 +483,19 @@ gcm_impl!(
     "AES-256-GCM AEAD 实例（密钥 Drop 时零化）。"
 );
 
-/// SM4-GCM AEAD 实例（RFC 8998 §3.5.1，`gm` feature，M9.2）。
+/// SM4-GCM AEAD 实例（RFC 8998 §3.5.1，`sm` feature，M9.2）。
 ///
 /// **非 FIPS 批准**（同 ChaCha20-Poly1305 口径）；与 AES-GCM 共用
 /// 同一模式引擎（`GcmCore`），仅块密码为 SM4。软件直通——无 SM4
 /// 硬件后端排期，不经 ops 分发（ARCHITECTURE §4 规则 5）。
 /// nonce 固定 96 位、标签 128 位（RFC 8998 §3.5.1）；先验后出、
 /// 失败零化纪律同 AES-GCM。密钥材料（含 GHASH 的 H）Drop 时零化。
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 pub struct Sm4Gcm {
     core: GcmCore<Sm4>,
 }
 
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 impl Sm4Gcm {
     /// 密钥字节数。
     pub const KEY_LEN: usize = 16;
@@ -570,7 +570,7 @@ impl Sm4Gcm {
     }
 }
 
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 impl Clone for Sm4Gcm {
     fn clone(&self) -> Self {
         Self {
@@ -579,7 +579,7 @@ impl Clone for Sm4Gcm {
     }
 }
 
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 impl std::fmt::Debug for Sm4Gcm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Sm4Gcm")

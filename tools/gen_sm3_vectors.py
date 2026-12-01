@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SM3 独立参照实现 + M9.1 向量生成（docs/GM.md / docs/ROADMAP.md M9.1）。
+"""SM3 独立参照实现 + M9.1 向量生成（docs/SM.md / docs/ROADMAP.md M9.1）。
 
 用途：为 ferritls-core 的 SM3/HMAC-SM3/HKDF-SM3 测试生成派生向量。
 链路纪律（AGENTS.md 规则 7，同 extract_shavs.py 模式）：
@@ -10,7 +10,7 @@
    由参照实现计算，并逐一与**自编译 OpenSSL 3.5.5** 交叉核对
    （dgst -sm3 / dgst -mac HMAC / kdf HKDF），不一致即中止；
 3. 输出确定（固定种子/固定模式字节），落盘
-   crates/ferritls-core/tests/vectors/gm/sm3_vectors.json。
+   crates/ferritls-core/tests/vectors/sm/sm3_vectors.json。
 
 蒙特卡洛说明：SM3 无官方 MCT（NIST CAVP 不覆盖 SM 算法）——结构
 仿 SHAVS §4.3 滚动三摘要链 MD_i = SM3(MD_{i-3}‖MD_{i-2}‖MD_{i-1})，
@@ -22,7 +22,7 @@
 
 OpenSSL 默认 /usr/local/bin/openssl（自编译构建，SM2/SM4 未裁剪），
 经 LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64/ 加载自家库——
-非交互 shell 不继承 bashrc alias，必须显式设置（docs/GM.md §5.1）。
+非交互 shell 不继承 bashrc alias，必须显式设置（docs/SM.md §5.1）。
 """
 
 import argparse
@@ -128,7 +128,7 @@ def hkdf_expand_sm3(prk: bytes, info: bytes, length: int) -> bytes:
 
 
 class OpenSSL:
-    """自编译 OpenSSL 交叉核对器（docs/GM.md §5.1）。"""
+    """自编译 OpenSSL 交叉核对器（docs/SM.md §5.1）。"""
 
     def __init__(self, path: str):
         self.path = path
@@ -183,7 +183,7 @@ def main() -> None:
         "FERRITLS_SM_OPENSSL", "/usr/local/bin/openssl"))
     ap.add_argument("--out", default=os.path.join(
         os.path.dirname(__file__), "..", "crates", "ferritls-core",
-        "tests", "vectors", "gm", "sm3_vectors.json"))
+        "tests", "vectors", "sm", "sm3_vectors.json"))
     args = ap.parse_args()
     ossl = OpenSSL(args.openssl)
 
@@ -308,7 +308,7 @@ def main() -> None:
             "monte_carlo": "SHAVS-style rolling 3-digest chain, 100 checkpoints x 100 iterations (no official SM3 MCT exists)",
             "pattern_byte": "(13*i + 7) mod 256",
             "mct_seed": "SM3('SM3 MCT seed (GB/T 32905, SHAVS-style rolling chain)')",
-            "note": "regenerate: python3 tools/gen_sm3_vectors.py; all values cross-checked against self-compiled OpenSSL (docs/GM.md §5.1)",
+            "note": "regenerate: python3 tools/gen_sm3_vectors.py; all values cross-checked against self-compiled OpenSSL (docs/SM.md §5.1)",
         },
         "official": official,
         "empty_digest": empty_digest,

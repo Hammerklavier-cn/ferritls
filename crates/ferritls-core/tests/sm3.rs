@@ -1,18 +1,18 @@
-//! SM3 / HMAC-SM3 / HKDF-SM3 向量测试（M9.1，`gm` feature）。
+//! SM3 / HMAC-SM3 / HKDF-SM3 向量测试（M9.1，`sm` feature）。
 //!
 //! 来源与核对（docs/VECTOR-PROVENANCE.md）：
 //! - 官方 KAT：GB/T 32905-2016 附录 A.1/A.2（"abc"、"abcd"×16），
 //!   2026-11-27 与 gmbz.org.cn 官方 PDF 原文逐字节核对（IV/T 常量/
 //!   P0/P1/扩展式/异或链值更新同页核对）。
 //! - 派生向量（填充边界/长消息/百万字节 'a'/蒙特卡洛/HMAC/HKDF）：
-//!   `tests/vectors/gm/sm3_vectors.json`，由独立 Python 参照
+//!   `tests/vectors/sm/sm3_vectors.json`，由独立 Python 参照
 //!   （tools/gen_sm3_vectors.py）生成，全部经自编译 OpenSSL 3.5.5
-//!   交叉核对（docs/GM.md §5.1）。蒙特卡洛无官方 SM3 MCT——结构仿
+//!   交叉核对（docs/SM.md §5.1）。蒙特卡洛无官方 SM3 MCT——结构仿
 //!   SHAVS §4.3 滚动三摘要链，100 检查点 × 100 迭代（规模自定）。
 //! - HMAC-SM3 输入形态取 RFC 4231（含 131 B 超块长密钥），HKDF-SM3
 //!   取 RFC 5869 TC1–3 形态；期望值非官方文档值，由参照链生成。
 
-#![cfg(feature = "gm")]
+#![cfg(feature = "sm")]
 
 mod common;
 
@@ -22,7 +22,7 @@ use ferritls_core::hmac::HmacSm3;
 use ferritls_core::sm3::Sm3;
 
 fn load() -> serde_json::Value {
-    let data = include_str!("vectors/gm/sm3_vectors.json");
+    let data = include_str!("vectors/sm/sm3_vectors.json");
     serde_json::from_str(data).unwrap_or_else(|e| panic!("parse sm3_vectors.json: {e}"))
 }
 

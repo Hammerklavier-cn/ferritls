@@ -29,9 +29,9 @@
 | CI 迁回 GitHub | Codeberg/Forgejo Actions → GitHub Actions（`.github/workflows/ci.yml`）；恢复 Dependabot 与 GitHub Environments 发布批准；只保留 Linux x86_64 | 完成（2026-12-02） |
 | M8.6 | TLS 1.2（10 AEAD 套件，`tls12` 默认开启） | 完成（2026-11-21） |
 | M8 余项 | aarch64 后端；候选 X448 / P-521 / Ed448 | **未排期** |
-| M9.1 | 国密 SM3 + HMAC/HKDF-SM3（`gm` feature，见 docs/GM.md） | 完成（2026-11-27） |
+| M9.1 | 国密 SM3 + HMAC/HKDF-SM3（`sm` feature，见 docs/SM.md） | 完成（2026-11-27） |
 | M9.2 | 国密 SM4 + SM4-GCM/CCM（GCM 引擎泛化） | 完成（2026-11-27） |
-| M9.3 | 国密 SM2 曲线/ECDH/签名/密钥装载（core，`gm` feature） | 完成（2026-11-30） |
+| M9.3 | 国密 SM2 曲线/ECDH/签名/密钥装载（core，`sm` feature） | 完成（2026-11-30） |
 | M9.4 | RFC 8998 适配层集成 + Tongsuo 握手仲裁 | 完成（2026-12-01） |
 
 ## 测试完备性轮（完成 2026-11-05）
@@ -395,20 +395,20 @@ core，后端只算不比；失败 open 零化）。
 ECDH/ECDSA 硬件加速（握手对 ring ~8.5× 差距的主因）——见
 BENCHMARKS §5.8.3。
 
-## M9 — 国密（RFC 8998，计划与事实见 docs/GM.md）
+## M9 — 国密（RFC 8998，计划与事实见 docs/SM.md）
 
 决策（2026-11-27）：范围 = RFC 8998 TLS 1.3 商密套件（不做 TLCP/
 GM/T 0024——rustls CryptoProvider 模型无法表达）；代码在 core 内
-经 `gm` feature 门控（**默认关闭**，FIPS 送审产物不含国密代码）；
+经 `sm` feature 门控（**默认关闭**，FIPS 送审产物不含国密代码）；
 SM2/SM3/SM4 全部非批准（同 ChaCha20/Ed25519 口径）。仲裁分工：
 原语/证书层 = 自编译 OpenSSL 3.5.5（`distid` 参数、`-config` 绕过，
-见 GM.md §5.1）；握手层 = Tongsuo（M9.4 前编译）。
+见 SM.md §5.1）；握手层 = Tongsuo（M9.4 前编译）。
 
 ### M9.1 — SM3 + HMAC-SM3 + HKDF-SM3（出口条件，动手前钉死）
 
 1. core：`sm3.rs`（GB/T 32905-2016，照 `sha2.rs` 形态：流式 +
    one_shot + Drop 零化）；`HmacSm3`/`extract_sm3`/`expand_sm3`
-   经现有宏实例化；全部 `#[cfg(feature = "gm")]`。
+   经现有宏实例化；全部 `#[cfg(feature = "sm")]`。
 2. 向量：GB/T 32905 官方两组（"abc"、"abcd"×16）+ 空串逐字节核对；
    填充边界/长消息/百万字节 'a'/SHAVS 风格蒙特卡洛（滚动三摘要链，
    无官方 SM3 MCT——结构同 SHAVS §4.3，迭代规模自定并记录）由
@@ -416,25 +416,25 @@ SM2/SM3/SM4 全部非批准（同 ChaCha20/Ed25519 口径）。仲裁分工：
    自编译 OpenSSL 交叉核对；HMAC-SM3（RFC 4231 输入形态 + 131 B
    超块长密钥）与 HKDF-SM3（RFC 5869 TC1–3 形态）同链生成，
    OpenSSL `dgst -mac hmac` / `kdf HKDF` 交叉。落盘
-   `tests/vectors/gm/sm3_vectors.json` + `tests/sm3.rs`。
-3. 门：`cargo test -p ferritls-core --features gm` 与
-   `--no-default-features --features gm` 双配置绿；默认/fips 构建
-   （gm 关）零影响（既有测试一行不改）；clippy（含 gm）/fmt 绿。
-4. 文档同步：GM.md（新建）、ROADMAP、AGENTS（§6 布局/命令、§9
+   `tests/vectors/sm/sm3_vectors.json` + `tests/sm3.rs`。
+3. 门：`cargo test -p ferritls-core --features sm` 与
+   `--no-default-features --features sm` 双配置绿；默认/fips 构建
+   （sm 关）零影响（既有测试一行不改）；clippy（含 sm）/fmt 绿。
+4. 文档同步：SM.md（新建）、ROADMAP、AGENTS（§6 布局/命令、§9
    注记）、ARCHITECTURE（L1 层）、FIPS §6.6（非批准行）、lib.rs
    模块表、VECTOR-PROVENANCE（sm3 行 + 再核对指引）。
-5. CI：新增 `test-gm` job（medium，core gm 双腿 + gm clippy）；
-   既有各腿零改动（`--all-features` 自动含 gm）。
+5. CI：新增 `test-sm` job（medium，core sm 双腿 + sm clippy）；
+   既有各腿零改动（`--all-features` 自动含 sm）。
 
 **完成记录（2026-11-27）**：`sm3.rs`（流式 + one_shot + Drop 零化，
 异或链值更新）+ `HmacSm3`/`extract_sm3`/`expand_sm3` 宏实例化，全部
-`gm` 门控；`tests/sm3.rs` 12 测试——官方 A.1/A.2 KAT 与 gmbz.org.cn
+`sm` 门控；`tests/sm3.rs` 12 测试——官方 A.1/A.2 KAT 与 gmbz.org.cn
 PDF 原文逐字节核对，派生向量（14 填充边界 + 6 长消息 + 百万 'a' +
 100 检查点 MCT + 9 HMAC + 3 HKDF）经独立 Python 参照生成并全量
-OpenSSL 交叉（tools/gen_sm3_vectors.py）。验证：gm simd/标量双腿、
-默认 workspace、all-features（gm+fips）、core/rustls fips、clippy
-三配置（默认/gm/all-features）、fmt、MSRV 1.88（gm 标量 check）均绿；
-既有测试一行未改。CI 新增 test-gm job + msrv gm check 腿。
+OpenSSL 交叉（tools/gen_sm3_vectors.py）。验证：sm simd/标量双腿、
+默认 workspace、all-features（sm+fips）、core/rustls fips、clippy
+三配置（默认/sm/all-features）、fmt、MSRV 1.88（sm 标量 check）均绿；
+既有测试一行未改。CI 新增 test-sm job + msrv sm check 腿。
 
 ### M9.2 — SM4 + SM4-GCM/CCM（出口条件，动手前钉死）
 
@@ -456,8 +456,8 @@ OpenSSL 交叉（tools/gen_sm3_vectors.py）。验证：gm simd/标量双腿、
    （回归 oracle；内部单元测试的构造脚手架可随引擎重构调整）+
    新向量绿 + ct 声明 + **基准前后对比**（criterion aead
    `--save-baseline`/`--baseline`，GCM 泛化不得引入 AES 路径回归）。
-5. 双配置（gm simd/标量）+ 默认/fips 零影响 + clippy/fmt/rustdoc 绿。
-6. 文档同步：GM.md、ROADMAP、AGENTS §9 注记（sm4.rs + GcmCore）、
+5. 双配置（sm simd/标量）+ 默认/fips 零影响 + clippy/fmt/rustdoc 绿。
+6. 文档同步：SM.md、ROADMAP、AGENTS §9 注记（sm4.rs + GcmCore）、
    ARCHITECTURE、FIPS §6.6、lib.rs 模块表、VECTOR-PROVENANCE。
 
 **完成记录（2026-11-27）**：`sm4.rs`（掩码扫描 τ、CK 编译期生成、
@@ -466,14 +466,14 @@ OpenSSL 交叉（tools/gen_sm3_vectors.py）。验证：gm simd/标量双腿、
 nonce 12/L=3 固定形态）。向量：GB/T 32907 A.1/A.2 与官方 PDF 逐字节
 核对（含全部 32 轮密钥锚）；RFC 8998 A.1/A.2 逐字节核对；派生
 ECB 64 块 OpenSSL 交叉 + AEAD 40 组参照锚定生成
-（tools/gen_sm4_vectors.py）。验证：gm simd/标量双腿、既有 AES-GCM/
+（tools/gen_sm4_vectors.py）。验证：sm simd/标量双腿、既有 AES-GCM/
 CCM 向量与断言零改动全绿、criterion aead `pre-m92` 基线对比 16 项
 全部 −1.8%…−0.3%（噪声带，无回归）、clippy 三配置/fmt/rustdoc
-双配置（-D warnings）、MSRV 1.88（gm 标量）均绿。
+双配置（-D warnings）、MSRV 1.88（sm 标量）均绿。
 
 ### M9.3 — SM2 曲线/ECDH/签名/密钥装载（出口条件，动手前钉死）
 
-**侧信道设计说明（先写，GM.md 风险登记；P-256 先例）**：
+**侧信道设计说明（先写，SM.md 风险登记；P-256 先例）**：
 
 - **标量乘**：复用 `sw_curve!` 的 (R0, R1=R0+Q) 不变式阶梯 +
   标量盲化 d′ = d + r·n（r 为 OS 熵 64 位随机整数，整数加法不取模）
@@ -497,7 +497,7 @@ CCM 向量与断言零改动全绿、criterion aead `pre-m92` 基线对比 16 �
 
 **出口条件**：
 
-1. core（全部 `#[cfg(feature = "gm")]` 门控密码学实现）：
+1. core（全部 `#[cfg(feature = "sm")]` 门控密码学实现）：
    - `fields.rs`：`FpSm2`/`FpSm2Scalar`（`fp_field!` 4 limb，参数
      编译期推导 R/R²/N0，不手抄）；
    - `ecdh.rs`：`sw_curve!` 增加批准状态参数（P-256/384 传 Approved
@@ -505,24 +505,24 @@ CCM 向量与断言零改动全绿、criterion aead `pre-m92` 基线对比 16 �
      §3.4，**不是** GB/T 32918.3 密钥交换协议），共享秘密取 x 坐标；
    - `sign.rs`：`sm2` 模块——`SigningKey`（d ∈ [1, n−2] 装载校验，
      d=n−1 使 1+d 不可逆）、`sign(id, message)` 显式 ID 参数（双 ID
-     语义由调用方选择，GM.md §3）、随机 k、DER SEQUENCE{r,s}；
+     语义由调用方选择，SM.md §3）、随机 k、DER SEQUENCE{r,s}；
      `VerifyKey::from_sec1_point` + `verify(id, message, sig)`
      （t=(r+s) mod n ≠ 0、R=(e+x₁) mod n 比对）；测试/向量专用
      `sign_with_k_for_test`（doc(hidden)，生产禁用）；
    - `der.rs`：SM2 曲线 OID（1.2.156.10197.1.301）识别 +
-     `ParsedPrivateKey::Sm2`。**门控例外（记录于 GM.md）**：OID 常量/
-     枚举变体/解析分派**不** gm 门控——纯 DER 分派无密码学，保证
-     ferritls-rustls 穷举 match 在任意 feature 组合下编译（core/gm
-     开而 rustls/gm 关的 unification 边角）；SM2 密码学实现全部 gm
+     `ParsedPrivateKey::Sm2`。**门控例外（记录于 SM.md）**：OID 常量/
+     枚举变体/解析分派**不** sm 门控——纯 DER 分派无密码学，保证
+     ferritls-rustls 穷举 match 在任意 feature 组合下编译（core/sm
+     开而 rustls/sm 关的 unification 边角）；SM2 密码学实现全部 sm
      门控不变。适配层 KeyLoader 的 Sm2 臂 M9.3 返回显式错误
-     （RFC 8998 装配属 M9.4），ferritls-rustls 增加 `gm` 转发 feature。
+     （RFC 8998 装配属 M9.4），ferritls-rustls 增加 `sm` 转发 feature。
 2. 向量（AGENTS 规则 7 链路，同 SM4-AEAD 先例）：
    - **官方锚**：GB/T 32918.2-2016 附录 A.2 示例 1（**示例曲线**，
      RFC 8998 §3.2.1 明确允许用于测试用例）——独立 Python 参照
      （tools/gen_sm2_vectors.py，通用曲线参数）逐字节复现全部中间值
      （ZA/e/k·G/r/(1+d)⁻¹/s/t/s·G/t·P/R），与 gmbz.org.cn 官方 PDF
      核对；curveSM2 参数与 RFC 8998 §3.2.1 + GB/T 32918.5 双重核对；
-   - **派生向量**（参照锚定后生成，落盘 tests/vectors/gm/sm2_vectors.json）：
+   - **派生向量**（参照锚定后生成，落盘 tests/vectors/sm/sm2_vectors.json）：
      curveSM2 的 k·G 锚、ECDH 共享秘密、固定 (d,k) 确定性签名
      （双 ID：`1234567812345678` / `TLSv1.3+GM+Cipher+Suite`，含空
      消息/空 ID/长 ID 形态）；
@@ -535,10 +535,10 @@ CCM 向量与断言零改动全绿、criterion aead `pre-m92` 基线对比 16 �
 3. 对抗性测试（Wycheproof 不覆盖 SM，自建）：离曲线/非法编码公钥、
    r/s 零/超阶/负数/非最短 DER/尾随字节、错误 ID、篡改消息、
    d=0/n−1 装载拒绝、PKCS#8 畸形矩阵——全部 Err 不 panic。
-4. 门：gm simd/标量双腿绿；**默认/fips 构建零影响（既有测试一行不改）**；
+4. 门：sm simd/标量双腿绿；**默认/fips 构建零影响（既有测试一行不改）**；
    `sw_curve!` 参数化不改变 P-256/384 行为（既有 ECDH/ECDSA 向量即
    回归 oracle）；clippy 三配置/fmt/rustdoc 双配置（-D warnings）/
-   MSRV 1.88（gm 标量）绿。
+   MSRV 1.88（sm 标量）绿。
 5. **实施中发现的既有缺陷（2026-11-30，SM2 小标量锚测试暴露）**：
    `sw_curve!` 盲化阶梯的 madd 在 h=0∧r=0（等点相加）时误返无穷远。
    均匀随机标量触发概率 ~2⁻²⁵⁶（旧注记据此认为不可达），但**小标量
@@ -548,7 +548,7 @@ CCM 向量与断言零改动全绿、criterion aead `pre-m92` 基线对比 16 �
    对全部标量诚实。该修复触碰 P-256/384 热路径：**基准前后对比**
    （criterion ecdh/sign `pre-sm2fix` 基线）+ 既有全部向量一行不改
    全绿为硬门；AGENTS §9 旧注记同步修订。
-6. 文档同步：GM.md（状态+门控例外）、ROADMAP、AGENTS §9 注记、
+6. 文档同步：SM.md（状态+门控例外）、ROADMAP、AGENTS §9 注记、
    ARCHITECTURE、lib.rs 模块表、VECTOR-PROVENANCE（sm2 行+再核对
    指引）、README 中英。
 
@@ -556,7 +556,7 @@ CCM 向量与断言零改动全绿、criterion aead `pre-m92` 基线对比 16 �
 推导 + 常数锚 + 双 oracle）；`sw_curve!` 批准状态参数化 + `ecdh::sm2`
 （NonApproved）；`sign::sm2`（ZA 参数由域常数派生、随机 k = 64B OS 熵
 mod n、d ∈ [1, n−2] 装载校验、双 ID 常量、sign_with_k_for_test 测试入口）；
-`der.rs` SM2 PKCS#8 分派（门控例外见 GM.md）+ ferritls-rustls `gm`
+`der.rs` SM2 PKCS#8 分派（门控例外见 SM.md）+ ferritls-rustls `sm`
 转发 feature + KeyLoader Sm2 臂（M9.4 替换）。**等点完备化修复**：
 add_or_copy 显式返回预计算 2Q（小标量盲化路径旧缺陷，d=2 失败率
 ~50%）+ p256/sm2 小标量回归测试（每标量 20 次独立盲化抽样）。
@@ -565,18 +565,18 @@ add_or_copy 显式返回预计算 2Q（小标量盲化路径旧缺陷，d=2 失�
 GB/T 32918.5 双重核对（内联守护）；派生 k·G 8 组 + ECDH 3 对 +
 确定性签名 8 组（tools/gen_sm2_vectors.py），点运算/ECDH 经第三方
 ecdsa 库交叉、签名经 OpenSSL 双向交叉 7/8（空 ID 仅参照链）。
-验证：tests/sm2.rs 13 测试 + core gm lib 76 测试绿；gm simd/标量、
+验证：tests/sm2.rs 13 测试 + core sm lib 76 测试绿；sm simd/标量、
 workspace 默认/all-features、core/rustls fips 全绿（既有测试一行
 未改）；clippy 三配置/fmt/rustdoc 双配置（-D warnings）/MSRV 1.88
-（gm 标量）绿；criterion ecdh/sign `pre-sm2fix` 基线对比 16 项全部
+（sm 标量）绿；criterion ecdh/sign `pre-sm2fix` 基线对比 16 项全部
 −1.44%…+0.18%（噪声带，等点修复无性能回归）。
 
 ### M9.4 — RFC 8998 适配层集成 + Tongsuo 握手仲裁（出口条件，动手前钉死）
 
-**已核实的 rustls 0.23.46 补充事实（本地源码逐行，修订 GM.md §2）**：
+**已核实的 rustls 0.23.46 补充事实（本地源码逐行，修订 SM.md §2）**：
 
 - `SignatureScheme::algorithm()` 对 `Unknown(0x0708)` 返回 **None**
-  （match 只认命名变体，`_ => None`）——GM.md 旧记"签名字节 8 →
+  （match 只认命名变体，`_ => None`）——SM.md 旧记"签名字节 8 →
   ED448"有误。影响面：客户端 `schemes.retain(algorithm().is_some())`
   仅在 provider 无 TLS 1.3 套件时触发（我们提供，无影响）；
   `verify_tls12_signature` 拒绝 algorithm()=None 的 scheme，但 SM2
@@ -600,8 +600,8 @@ workspace 默认/all-features、core/rustls fips 全绿（既有测试一行
 
 **出口条件**：
 
-1. 适配层（ferritls-rustls，全部 `#[cfg(feature = "gm")]`；装配双门控
-   `cfg(all(gm, not(fips)))` + FIPS 独立清单）：
+1. 适配层（ferritls-rustls，全部 `#[cfg(feature = "sm")]`；装配双门控
+   `cfg(all(sm, not(fips)))` + FIPS 独立清单）：
    - cipher.rs：`Sm3Hash`（Unknown(7)）+ `HmacSm3Impl` +
      `HkdfUsingHmac`；`Sm4GcmAead`/`Sm4CcmAead`（key_len 16、
      **extract_keys 恒 Err**——ConnectionTrafficSecrets 无 SM4 变体、
@@ -612,66 +612,66 @@ workspace 默认/all-features、core/rustls fips 全绿（既有测试一行
    - kx.rs：`CurveSm2`（Unknown(0x0029)，`usable_for_version` 仅
      TLS 1.3——RFC 8998 §3.1 MUST NOT 旧版本）；
    - verify.rs：`Sm2SigSm3` 验证算法（按消息形态分派证书默认 ID /
-     握手 ID，alg id 字节按 GM.md §4 实测）+ gm 扩展清单；
+     握手 ID，alg id 字节按 SM.md §4 实测）+ sm 扩展清单；
    - sign.rs：`Sm2Key`/`Sm2Signer`（**ID_TLS13**，scheme
-     Unknown(0x0708)）；KeyLoader Sm2 臂：cfg(all(gm,not(fips)))
+     Unknown(0x0708)）；KeyLoader Sm2 臂：cfg(all(sm,not(fips)))
      真实装配，其余组合显式错误；严格 profile 的 SM2-only key
      provider（`Sm2KeyLoader`）；
    - provider.rs：default_provider 追加 SM 套件（偏好序末尾）+
-     混合 gm 面；另提供严格 `gm_provider()`（两 SM 套件 +
+     混合 sm 面；另提供严格 `sm_provider()`（两 SM 套件 +
      curveSM2 + SM2-only 验证集/密钥装载）；fips_mode_provider
      永不 SM。
 2. **Tongsuo 握手仲裁**：8.4.0 源码静态构建（no-shared）；CLI
    `s_server`/`s_client` 子进程仲裁（openssl crate 链接系统库无法
-   指向 Tongsuo）；linux + gm + `FERRITLS_TONGSUO` 门控（缺二进制
+   指向 Tongsuo）；linux + sm + `FERRITLS_TONGSUO` 门控（缺二进制
    显式跳过）；**两套件 × 双向**（ferritls 客户端 ↔ Tongsuo 服务端、
    Tongsuo 客户端 ↔ ferritls 服务端），SM2 证书链 + curveSM2。
    CI 不含 Tongsuo 腿（构建预算超 medium 档）——覆盖缺口显式记录
-   （GM.md 风险登记退路）。
+   （SM.md 风险登记退路）。
 3. SM2 证书链：自编译 OpenSSL 生成 root→leaf（SM2-with-SM3，默认
    ID 签发），落 interop tests/certs/ + README 再生成命令；webpki
    真实链校验经 ferritls 验证算法。
-4. 测试：rustls api.rs gm 清单断言 + 单元测试（SM3/HMAC-SM3 KAT、
-   extract_keys Err、SM 记录往返）；interop `tests/gm.rs` 自互操作
+4. 测试：rustls api.rs sm 清单断言 + 单元测试（SM3/HMAC-SM3 KAT、
+   extract_keys Err、SM 记录往返）；interop `tests/sm.rs` 自互操作
    矩阵（两套件 × 双向 + SM2 链校验 + keylog + fips 拒绝 + TLS 1.2
-   拒绝）+ `tests/tongsuo.rs` 仲裁；interop 增加 `gm` 转发 feature。
-5. 门：gm simd/标量双腿绿；**默认/fips 构建零影响（既有测试一行
+   拒绝）+ `tests/tongsuo.rs` 仲裁；interop 增加 `sm` 转发 feature。
+5. 门：sm simd/标量双腿绿；**默认/fips 构建零影响（既有测试一行
    不改）**；clippy 三配置/fmt/rustdoc 双配置/MSRV 1.88 绿；纯新增
    无热路径重构，免基准门。
-6. CI：test-gm 保持 core-only；新增 `test-gm-interop` job（medium，
-   rustls + interop 的 gm 腿）与 `test-gm-scalar`（外加上两者的
-   `--no-default-features` gm 标量腿）。
-7. 文档同步：GM.md（状态+事实修订+Tongsuo 构建记录）、ROADMAP、
+6. CI：test-sm 保持 core-only；新增 `test-sm-interop` job（medium，
+   rustls + interop 的 sm 腿）与 `test-sm-scalar`（外加上两者的
+   `--no-default-features` sm 标量腿）。
+7. 文档同步：SM.md（状态+事实修订+Tongsuo 构建记录）、ROADMAP、
    AGENTS（§4 事实/§6 布局/§9 注记）、ARCHITECTURE、lib.rs 模块表、
    README 中英、VECTOR-PROVENANCE（证书来源）。
 
-**完成记录（2026-12-01）**：`ferritls-rustls/src/gm.rs`（Sm3Hash/
+**完成记录（2026-12-01）**：`ferritls-rustls/src/sm.rs`（Sm3Hash/
 HmacSm3Impl/HkdfUsingHmac、Sm4GcmAead/Sm4CcmAead、两套件静态
 Unknown(0x00C6/0x00C7)、CurveSm2 组、Sm2SigSm3 消息形态 ID 分派、
-Sm2Key/Sm2Signer 握手 ID、GM 扩展清单）；provider 双门控装配
-（`cfg(all(gm, not(fips)))`）与严格 `gm_provider()`；KeyLoader Sm2
-臂真实装配 + SM2-only `Sm2KeyLoader`；interop `gm`/`fips` 转发
+Sm2Key/Sm2Signer 握手 ID、SM 扩展清单）；provider 双门控装配
+（`cfg(all(sm, not(fips)))`）与严格 `sm_provider()`；KeyLoader Sm2
+臂真实装配 + SM2-only `Sm2KeyLoader`；interop `sm`/`fips` 转发
 feature。**实施中发现并记录**：rustls 链校验与 CertificateVerify
 共用验证算法 → 早期按双 ID 依次尝试，后续审查改为按消息形态精确
-分派（证书 TBS 0x30 vs CertificateVerify 64×0x20；GM.md §3）；
+分派（证书 TBS 0x30 vs CertificateVerify 64×0x20；SM.md §3）；
 自编译 OpenSSL SM2 默认空 ID → 证书链显式 `-sigopt distid`
 重生成（certs/README.md）；`SignatureScheme::algorithm()` 对
-Unknown 返回 None（GM.md §2 旧记修订）。Tongsuo 8.4.0 源码构建
+Unknown 返回 None（SM.md §2 旧记修订）。Tongsuo 8.4.0 源码构建
 （gh-proxy 镜像）+ tongsuo.rs 双向仲裁 **8/8 稳定**（两套件 ×
 双向；stderr 先 kill 再读、-naccept 坑、SERIAL 锁三处实测修复；
 后续加 `-verify_return_error`/hostname 校验与握手 deadline）。
-测试：rustls gm lib + api 绿；interop gm 测试 + tongsuo 2 测试绿；
-gm simd/标量（core/rustls/interop）、workspace 默认/all-features
-（gm+fips 门控空编译）、core/rustls fips 全绿（既有测试除 gm 感知
+测试：rustls sm lib + api 绿；interop sm 测试 + tongsuo 2 测试绿；
+sm simd/标量（core/rustls/interop）、workspace 默认/all-features
+（sm+fips 门控空编译）、core/rustls fips 全绿（既有测试除 sm 感知
 计数断言外零改动）；clippy 三配置/fmt/rustdoc 双配置（-D warnings）
-/MSRV 1.88 绿。CI：新增 test-gm-interop / test-gm-scalar job
-（medium），publish needs 补 test-gm/test-gm-interop/
-test-gm-scalar；Tongsuo 腿不在 CI（预算，覆盖缺口显式记录）。
+/MSRV 1.88 绿。CI：新增 test-sm-interop / test-sm-scalar job
+（medium），publish needs 补 test-sm/test-sm-interop/
+test-sm-scalar；Tongsuo 腿不在 CI（预算，覆盖缺口显式记录）。
 跨套件恢复实测为 Full（rustls 服务端要求精确套件），同套件恢复
 保持 Resumed；测试已锁定。
 
 **后续加固（2026-12-02，M9 完成后的测试补强）**：新增
-`crates/ferritls-core/tests/gm_differential.rs`——以 RustCrypto
+`crates/ferritls-core/tests/sm_differential.rs`——以 RustCrypto
 `sm3` 0.5 / `sm4` 0.6 / `sm2` 0.14 与 `gmcrypto-core` 1.21 为独立
 代码基做原语差分（13 测试）：SM3 全长度/流式分块、HMAC/HKDF-SM3、
 SM4 单块双向、SM4-GCM/CCM 随机参数矩阵、SM2 公钥/ECDH/签名双 ID/
@@ -680,6 +680,17 @@ RustCrypto 的 OpenSSL SM2 向量与 gmcrypto-core 的 gmssl/OpenSSL
 GCM/CCM KAT；参照 crate 仅列 dev-dependencies（不进发布依赖或
 FIPS 边界），来源记录见 VECTOR-PROVENANCE。simd/标量双腿、clippy/
 fmt 绿；官方 KAT 仍为最终仲裁。
+
+**feature 更名（2026-12-02，发布前收口）**：`gm` → `sm`，与 RFC 8998
+的 ShangMi 术语及 SM2/SM3/SM4 算法族对齐（决策与保护词清单见
+docs/SM.md §1）。`gm` 名从未发布（crates.io 停在 0.6.0），零 semver
+影响。范围：三 crate + fuzz 的 feature、`sm_provider()` 等公开 API、
+`ferritls_rustls::sm` 模块、全部 cfg 门控、CI job（test-sm /
+test-sm-interop / test-sm-scalar）、测试文件（interop tests/sm.rs、
+core tests/sm_differential.rs、tests/vectors/sm/）与文档
+（docs/GM.md → docs/SM.md）。协议固定串（握手 ID
+`TLSv1.3+GM+Cipher+Suite`）、GM/T 标准号、gmssl/gmcrypto-core 等
+第三方名与中文"国密"措辞不改。全门禁重跑绿。
 
 ## 已知问题
 

@@ -1,4 +1,4 @@
-//! M9 国密实现的社区参照差分测试（`gm` feature）。
+//! M9 国密实现的社区参照差分测试（`sm` feature）。
 //!
 //! 目标不是再抄一遍官方向量，而是用**独立代码基**交叉验证本实现的
 //! 每一条秘密/公开路径，覆盖官方 KAT 难以枚举的随机长度、分块、
@@ -15,10 +15,10 @@
 //!   与本实现参数面（nonce 12 / tag 16）重合的固定向量内联为编译期
 //!   锚点。
 //!
-//! 差分测试只依赖 `gm` feature；dev-dependencies 不进入发布依赖或
+//! 差分测试只依赖 `sm` feature；dev-dependencies 不进入发布依赖或
 //! FIPS 边界（AGENTS.md §2 规则 2）。
 
-#![cfg(feature = "gm")]
+#![cfg(feature = "sm")]
 
 mod common;
 

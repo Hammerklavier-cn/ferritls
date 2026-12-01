@@ -1,5 +1,5 @@
 //! 数字签名：ECDSA（P-256/P-384，RFC 6979 确定性 nonce）、Ed25519
-//! （RFC 8032）、RSA（PKCS#1 v1.5 / PSS，M4b 落地）。`gm` feature 下
+//! （RFC 8032）、RSA（PKCS#1 v1.5 / PSS，M4b 落地）。`sm` feature 下
 //! 另有 SM2（GB/T 32918.2 / RFC 8998，随机 k，M9.3）。
 //!
 //! 批准状态：ECDSA P-256/384 与 RSA 为 FIPS 批准；**Ed25519 非批准**
@@ -309,17 +309,17 @@ pub mod ecdsa {
 }
 
 // ---------------------------------------------------------------------------
-// SM2（GB/T 32918.2 / RFC 8998，M9.3）——FIPS 非批准，gm feature
+// SM2（GB/T 32918.2 / RFC 8998，M9.3）——FIPS 非批准，sm feature
 // ---------------------------------------------------------------------------
 
-/// SM2 签名命名空间（curveSM2 固定，RFC 8998 §3.2.1；`gm` feature）。
+/// SM2 签名命名空间（curveSM2 固定，RFC 8998 §3.2.1；`sm` feature）。
 ///
 /// 与 ECDSA 的算法差异（GB/T 32918.2）：
 /// - 消息先与 ZA 联合哈希：`e = SM3(ZA‖M)`，其中
 ///   `ZA = SM3(ENTL‖ID‖a‖b‖Gx‖Gy‖Px‖Py)`（ENTL = ID 比特长的 2 字节
 ///   BE）；**ID 由调用方显式传入**——RFC 8998 双 ID 语义（握手
 ///   CertificateVerify 用 `ID_TLS13`，证书链验证用 `ID_DEFAULT`，
-///   见 docs/GM.md §3）；
+///   见 docs/SM.md §3）；
 /// - nonce k **随机**（GB/T 32918.2 要求；OS 熵 64 字节 mod n 归约，
 ///   偏置 ≤ 2⁻²⁵⁶，同 `ecdh::SecretKey::generate` 先例），不套 RFC 6979；
 /// - `r = (e + x(k·G)) mod n`，`s = (1+d)⁻¹·(k − r·d) mod n`；
@@ -334,7 +334,7 @@ pub mod ecdsa {
 /// 向量：GB/T 32918.2-2016 附录 A.2 示例（示例曲线，独立 Python
 /// 参照锚定）+ curveSM2 派生向量（OpenSSL 交叉），见
 /// `tests/sm2.rs` 与 docs/VECTOR-PROVENANCE.md。
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 pub mod sm2 {
     use crate::ct::zeroize::Zeroize;
     use crate::ecdh::sm2 as crv;

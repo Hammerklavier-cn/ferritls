@@ -287,17 +287,17 @@ impl KeyLoader {
                 Ok(Arc::new(Ed25519Key::new(&seed)))
             }
             ferritls_core::der::ParsedPrivateKey::Sm2 { scalar, .. } => {
-                // M9.4：gm 开且 fips 关时真实装配（RFC 8998 sm2sig_sm3）；
-                // 其余 feature 组合显式错误（SM2 密码学 gm 门控）。
-                #[cfg(all(feature = "gm", not(feature = "fips")))]
+                // M9.4：sm 开且 fips 关时真实装配（RFC 8998 sm2sig_sm3）；
+                // 其余 feature 组合显式错误（SM2 密码学 sm 门控）。
+                #[cfg(all(feature = "sm", not(feature = "fips")))]
                 {
-                    crate::gm::Sm2Key::new(&scalar).map(|k| Arc::new(k) as Arc<dyn SigningKey>)
+                    crate::sm::Sm2Key::new(&scalar).map(|k| Arc::new(k) as Arc<dyn SigningKey>)
                 }
-                #[cfg(not(all(feature = "gm", not(feature = "fips"))))]
+                #[cfg(not(all(feature = "sm", not(feature = "fips"))))]
                 {
                     let _ = scalar;
                     Err(RustlsError::General(
-                        "SM2 keys require the gm feature (non-fips build)".into(),
+                        "SM2 keys require the sm feature (non-fips build)".into(),
                     ))
                 }
             }

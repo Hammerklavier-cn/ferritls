@@ -131,11 +131,11 @@ fn kx_group_names_are_stable() {
 fn default_provider_smoke() {
     let p = ferritls_rustls::default_provider();
     assert!(!p.fips(), "认证前 fips() 必须为 false");
-    // gm（非 fips）追加 2 个 SM 套件与 curveSM2 组（M9.4）。
-    let gm_extra = usize::from(cfg!(all(feature = "gm", not(feature = "fips"))));
-    let expected = if cfg!(feature = "tls12") { 15 } else { 5 } + 2 * gm_extra;
+    // sm（非 fips）追加 2 个 SM 套件与 curveSM2 组（M9.4）。
+    let sm_extra = usize::from(cfg!(all(feature = "sm", not(feature = "fips"))));
+    let expected = if cfg!(feature = "tls12") { 15 } else { 5 } + 2 * sm_extra;
     assert_eq!(p.cipher_suites.len(), expected);
-    assert_eq!(p.kx_groups.len(), 7 + gm_extra);
+    assert_eq!(p.kx_groups.len(), 7 + sm_extra);
 }
 
 #[test]
@@ -206,8 +206,8 @@ fn tls12_suite_inventory_and_provider_assembly() {
     }
 
     let def = ferritls_rustls::default_provider();
-    let gm_extra = usize::from(cfg!(all(feature = "gm", not(feature = "fips"))));
-    assert_eq!(def.cipher_suites.len(), 15 + 2 * gm_extra);
+    let sm_extra = usize::from(cfg!(all(feature = "sm", not(feature = "fips"))));
+    assert_eq!(def.cipher_suites.len(), 15 + 2 * sm_extra);
     let fips_p = ferritls_rustls::fips_mode_provider();
     assert_eq!(fips_p.cipher_suites.len(), 9);
     assert!(
@@ -325,10 +325,10 @@ fn providers_consume_their_verification_tables() {
     let def = ferritls_rustls::default_provider();
     let fips = ferritls_rustls::fips_mode_provider();
 
-    // gm（非 fips）下默认 provider 消费 gm 扩展表（M9.4）。
-    #[cfg(all(feature = "gm", not(feature = "fips")))]
-    let def_table = ferritls_rustls::gm::GM_SUPPORTED_ALGORITHMS;
-    #[cfg(not(all(feature = "gm", not(feature = "fips"))))]
+    // sm（非 fips）下默认 provider 消费 sm 扩展表（M9.4）。
+    #[cfg(all(feature = "sm", not(feature = "fips")))]
+    let def_table = ferritls_rustls::sm::SM_SUPPORTED_ALGORITHMS;
+    #[cfg(not(all(feature = "sm", not(feature = "fips"))))]
     let def_table = ferritls_rustls::verify::SUPPORTED_ALGORITHMS;
 
     assert!(ptr::eq(
@@ -948,23 +948,23 @@ fn key_provider_fips_and_exact_suite_ordering() {
     );
 }
 
-/// RFC 8998 SM 清单防漂移（M9.4，gm 门控）：码点、套件/组/方案装配、
-/// 批准模式排除、双门控（fips 构建下 gm 不装配）。
-#[cfg(feature = "gm")]
+/// RFC 8998 SM 清单防漂移（M9.4，sm 门控）：码点、套件/组/方案装配、
+/// 批准模式排除、双门控（fips 构建下 sm 不装配）。
+#[cfg(feature = "sm")]
 #[test]
-fn gm_inventory_and_gating() {
+fn sm_inventory_and_gating() {
     use rustls::{CipherSuite, NamedGroup, SignatureScheme};
 
-    assert_eq!(ferritls_rustls::gm::GM_SUITE_NAMES.len(), 2);
-    let suites = ferritls_rustls::gm::gm_tls13_suites();
+    assert_eq!(ferritls_rustls::sm::SM_SUITE_NAMES.len(), 2);
+    let suites = ferritls_rustls::sm::sm_tls13_suites();
     assert_eq!(suites.len(), 2);
     assert_eq!(u16::from(suites[0].suite()), 0x00C6);
     assert_eq!(u16::from(suites[1].suite()), 0x00C7);
     assert_eq!(
-        ferritls_rustls::gm::CURVESM2_GROUP.name(),
+        ferritls_rustls::sm::CURVESM2_GROUP.name(),
         NamedGroup::Unknown(0x0029)
     );
-    assert_eq!(u16::from(ferritls_rustls::gm::SM2SIG_SM3), 0x0708);
+    assert_eq!(u16::from(ferritls_rustls::sm::SM2SIG_SM3), 0x0708);
 
     let def = ferritls_rustls::default_provider();
     let fips = ferritls_rustls::fips_mode_provider();
@@ -1045,12 +1045,12 @@ fn gm_inventory_and_gating() {
 
 /// 严格 RFC 8998 provider 的清单：只含两 SM 套件、curveSM2、SM2
 /// 验证方案；与默认混合 provider 区分（M9.4 修正）。
-#[cfg(all(feature = "gm", not(feature = "fips")))]
+#[cfg(all(feature = "sm", not(feature = "fips")))]
 #[test]
-fn gm_provider_is_strict() {
+fn sm_provider_is_strict() {
     use rustls::{CipherSuite, NamedGroup, SignatureScheme};
 
-    let p = ferritls_rustls::gm_provider();
+    let p = ferritls_rustls::sm_provider();
     assert!(!p.fips());
     assert_eq!(p.cipher_suites.len(), 2);
     assert_eq!(u16::from(p.cipher_suites[0].suite()), 0x00C6);

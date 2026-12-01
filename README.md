@@ -21,9 +21,9 @@ toolchain (unlike `aws-lc-rs`) and replaces the unmaintained
 - **QUIC** packet protection (RFC 9001) for the GCM and ChaCha suites
 - **Approved mode** (`fips` feature): NIST-approved algorithms only,
   SP 800-90A CTR-DRBG, power-on self-tests
-- **ShangMi** (`gm` feature, default off): the RFC 8998 TLS 1.3 suites
+- **ShangMi** (`sm` feature, default off): the RFC 8998 TLS 1.3 suites
   `TLS_SM4_GCM_SM3` / `TLS_SM4_CCM_SM3` with curveSM2 and sm2sig_sm3 —
-  see [docs/GM.md](docs/GM.md)
+  see [docs/SM.md](docs/SM.md)
 - Optional **x86_64 hardware backend** (AES-NI / SHA-NI):
   [`ferritls-backend-x86_64`](https://crates.io/crates/ferritls-backend-x86_64),
   a separate crate registered at runtime, outside the FIPS boundary
@@ -61,9 +61,9 @@ let config = rustls::ClientConfig::builder_with_provider(provider)
 
 Server configuration, approved mode, QUIC and reqwest integration are
 covered in the **[API documentation](https://docs.rs/ferritls-rustls)**.
-With `gm` enabled, `default_provider()` is a mixed stack; a strict
-RFC 8998-only profile is available as `gm_provider()`
-([docs/GM.md](docs/GM.md)).
+With `sm` enabled, `default_provider()` is a mixed stack; a strict
+RFC 8998-only profile is available as `sm_provider()`
+([docs/SM.md](docs/SM.md)).
 
 ### Hardware backend (x86_64, optional)
 
@@ -107,7 +107,7 @@ ferritls-rustls = { version = "0.9", default-features = false, features = ["tls1
 cargo test --workspace                              # full suite (--all-features adds ring cross-interop)
 cargo test -p ferritls-core --no-default-features   # scalar fallback
 cargo test -p ferritls-core --features fips         # approved-mode gates
-cargo test -p ferritls-core --features gm           # ShangMi primitives
+cargo test -p ferritls-core --features sm           # ShangMi primitives
 ```
 
 The full matrix — TLS 1.2 legs, the AES-NI/SHA-NI re-run

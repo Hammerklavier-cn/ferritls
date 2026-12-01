@@ -22,18 +22,27 @@ CryptoProvider 提供。
 - **SM2 公钥加密（GB/T 32918.4）与 SM2 密钥交换协议**：RFC 8998
   不需要（§3.4 明确密钥交换就是普通 ECDHE，禁用 SM2 密钥交换协议）。
 
-**代码位置**：`ferritls-core` 内，`gm` cargo feature 门控，**默认
+**代码位置**：`ferritls-core` 内，`sm` cargo feature 门控，**默认
 关闭**。理由：符合非批准算法在边界内的现有先例（X25519/Ed25519/
 ChaCha20），复用全部基础设施（ct/zeroize/fields/宏）；feature 默认
-关闭使 FIPS 送审编译产物（`--features fips`，gm 不开）天然不含
-国密代码，边界实际不膨胀。`ferritls-rustls` 经 `gm =
-["ferritls-core/gm"]` 转发（M9.4）。
+关闭使 FIPS 送审编译产物（`--features fips`，sm 不开）天然不含
+国密代码，边界实际不膨胀。`ferritls-rustls` 经 `sm =
+["ferritls-core/sm"]` 转发（M9.4）。
 
-**严格 profile 与混合栈**：`default_provider()` 在 gm 下把 SM 套件/
+**命名（2026-12-02 更名）**：feature 与公开 API 原名 `gm`（国密
+GuoMi），0.9.2 发布前统一更名 `sm`——与 RFC 8998 的 ShangMi 术语及
+SM2/SM3/SM4 算法族对齐，国际语境辨识度更高。`gm` 名从未出现在任何
+已发布版本（crates.io 停在 0.6.0，早于 M9），零下游影响。范围：
+feature、`sm_provider()`、`sm` 模块、cfg 门控、CI job（`test-sm*`）、
+测试文件名与本文件名（GM.md → SM.md）。**不改**：协议固定字符串
+（RFC 8998 握手 ID `TLSv1.3+GM+Cipher+Suite`）、GM/T 标准号、
+第三方名（gmssl/GmSSL/gmcrypto-core）与中文行文的"国密"措辞。
+
+**严格 profile 与混合栈**：`default_provider()` 在 sm 下把 SM 套件/
 curveSM2/SM2 验证算法**追加**到普通混合 provider，组与证书类型仍可
 自由组合（SM 套件可协商 X25519MLKEM768 或 RSA 证书），**不是**
 RFC 8998 的严格 profile。严格仅国密配置使用
-`ferritls_rustls::gm_provider()`（M9.4 修正，非 fips 构建）：只装配两
+`ferritls_rustls::sm_provider()`（M9.4 修正，非 fips 构建）：只装配两
 SM 套件、curveSM2、sm2sig_sm3-only 验证集与只接受 SM2 PKCS#8 私钥的
 key provider，满足 RFC 8998 §3.3.1.1/§3.3.1.2/§3.3.2/§3.3.3/§3.3.4。
 两者都非 FIPS 批准。
@@ -41,7 +50,7 @@ key provider，满足 RFC 8998 §3.3.1.1/§3.3.1.2/§3.3.2/§3.3.3/§3.3.4。
 **FIPS 定位**：SM2/SM3/SM4 全部**非批准**（`Approval::NonApproved`
 口径，同 ChaCha20/Ed25519）——永不进 fips 套件清单，上电自检不
 覆盖，rustls `fips()` 恒 false 不受影响。适配层套件装配双重门控：
-`#[cfg(all(feature = "gm", not(feature = "fips")))]` + 策略过滤
+`#[cfg(all(feature = "sm", not(feature = "fips")))]` + 策略过滤
 （M9.4）。RFC 8998 本身是 Informational RFC，IETF 不推荐其套件——
 README/文档措辞不得暗示任何合规背书。
 
@@ -183,19 +192,19 @@ RFC 8998 握手互操作的独立对手盘（自编译 OpenSSL 只能仲裁原�
   `Cipher is <套件名>`，仲裁断言锚）；`s_client -CAfile` 走真实链
   校验。**不要加 `-naccept 1`**——就绪探测的 TCP 连接会消耗 accept
   计数导致服务端提前退出。
-- 仲裁测试：`crates/ferritls-interop/tests/tongsuo.rs`（linux + gm +
+- 仲裁测试：`crates/ferritls-interop/tests/tongsuo.rs`（linux + sm +
   非 fips 门控），`FERRITLS_TONGSUO=<二进制路径>` 启用，未设置显式
   跳过。`s_client` 侧必须带 `-verify_return_error` 与
   `-verify_hostname localhost`（否则证书校验失败仍可能继续），
   双向握手循环均有 deadline。本地命令：
-  `FERRITLS_TONGSUO=/tmp/opencode/tongsuo-install/bin/openssl cargo test -p ferritls-interop --features gm --test tongsuo`。
+  `FERRITLS_TONGSUO=/tmp/opencode/tongsuo-install/bin/openssl cargo test -p ferritls-interop --features sm --test tongsuo`。
   两套件 × 双向 8/8 稳定（测试串行锁防 free_port 竞态）。
 - **CI 不含 Tongsuo 腿**：源码构建 + Rust 编译超 medium 档预算
-  （AGENTS §6.4）——CI 的 gm 互操作腿只跑自互操作矩阵（simd +
-  `test-gm-scalar` 标量腿），Tongsuo 仲裁为本地/发布前验证项，覆盖
+  （AGENTS §6.4）——CI 的 sm 互操作腿只跑自互操作矩阵（simd +
+  `test-sm-scalar` 标量腿），Tongsuo 仲裁为本地/发布前验证项，覆盖
   缺口在此显式记录。
 
-### 5.3 社区参照差分测试（原语层，`tests/gm_differential.rs`）
+### 5.3 社区参照差分测试（原语层，`tests/sm_differential.rs`）
 
 官方 KAT 只给少量固定示例，无法覆盖随机长度/分块/标量形态。M9 另以
 **两个独立代码基**做差分，防止“官方向量全绿但实现只对示例正确”：
@@ -215,12 +224,12 @@ SM2 无穷远点伪造拒绝用例（与 RustCrypto 的
 `verify_rejects_point_at_infinity` 同构）。
 
 这些 crate **只**是 `ferritls-core` 的 dev-dependencies：不进入发布
-依赖、不进入 FIPS 边界，`gm` 关闭时测试文件编译为空。运行：
+依赖、不进入 FIPS 边界，`sm` 关闭时测试文件编译为空。运行：
 
 ```bash
-cargo test -p ferritls-core --features gm --test gm_differential
-cargo test -p ferritls-core --no-default-features --features gm \
-  --test gm_differential          # 标量回退腿
+cargo test -p ferritls-core --features sm --test sm_differential
+cargo test -p ferritls-core --no-default-features --features sm \
+  --test sm_differential          # 标量回退腿
 ```
 
 来源与版本固定记录见 docs/VECTOR-PROVENANCE.md；升级任一参照 crate
@@ -231,17 +240,17 @@ cargo test -p ferritls-core --no-default-features --features gm \
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
-| M9.1 | SM3 + HMAC-SM3 + HKDF-SM3（core，`gm` feature） | 完成 2026-11-27 |
+| M9.1 | SM3 + HMAC-SM3 + HKDF-SM3（core，`sm` feature） | 完成 2026-11-27 |
 | M9.2 | SM4 + SM4-GCM/CCM（GCM 引擎按 `CcmAes` 先例泛化；不预写 ops trait） | 完成 2026-11-27 |
 | M9.3 | SM2 曲线/ECDH/签名/密钥装载（随机 k + 盲化设计说明） | 完成 2026-11-30 |
-| M9.4 | 适配层 RFC 8998 集成 + Tongsuo 握手仲裁 + SM2 证书链 + CI 扩腿（含严格 `gm_provider()`） | 完成 2026-12-01 |
+| M9.4 | 适配层 RFC 8998 集成 + Tongsuo 握手仲裁 + SM2 证书链 + CI 扩腿（含严格 `sm_provider()`） | 完成 2026-12-01 |
 
 **M9.3 门控例外（2026-11-30 决策）**：`der.rs` 的 SM2 曲线 OID
-常量、`ParsedPrivateKey::Sm2` 变体与解析分派**不**随 gm 门控——
+常量、`ParsedPrivateKey::Sm2` 变体与解析分派**不**随 sm 门控——
 纯 DER 分派无密码学，保证 ferritls-rustls 的穷举 match 在任意
-feature 组合下编译（cargo feature unification 允许 core/gm 开而
-rustls/gm 关）。SM2 密码学实现（fields/ecdh/sign）全部 gm 门控
-不变；FIPS 送审产物不含 SM2 密码学。ferritls-rustls 的 `gm` 转发
+feature 组合下编译（cargo feature unification 允许 core/sm 开而
+rustls/sm 关）。SM2 密码学实现（fields/ecdh/sign）全部 sm 门控
+不变；FIPS 送审产物不含 SM2 密码学。ferritls-rustls 的 `sm` 转发
 feature 自 M9.3 起存在（KeyLoader 的 Sm2 臂 M9.3 返回显式错误，
 M9.4 替换为真实装配）。
 
@@ -258,7 +267,7 @@ cipher/kx/sign/verify 全套现有模式。
   盲化阶梯 madd 等点退化对小标量高频（旧"概率 ~2⁻²⁵⁶ 不可达"注记
   仅对均匀随机标量成立）——`add_or_copy` 完备化修复 + ecdh/sign
   基准前后对比，详见 ROADMAP M9.3 出口条件 5。
-- **CI 预算**：test-gm 独占 medium；超时就拆腿（AGENTS §6.4）。
+- **CI 预算**：test-sm 独占 medium；超时就拆腿（AGENTS §6.4）。
 - **Tongsuo 构建**（M9.4）：CI 容器内可行性需提前验证；退路 =
   自互操作 + 原语仲裁 + 显式记录覆盖缺口。
 - SM4 软件性能初期较低（掩码 S-box）——优化属后续性能轮，

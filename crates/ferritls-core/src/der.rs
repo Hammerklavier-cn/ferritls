@@ -25,7 +25,7 @@ pub mod oid {
     /// + 本曲线 OID 参数，内层 RFC 5915 ECPrivateKey）。
     pub const SM2: &[u8] = &[0x2a, 0x81, 0x1c, 0xcf, 0x55, 0x01, 0x82, 0x2d];
     /// SM2-with-SM3 签名算法（1.2.156.10197.1.501；参数 absent，
-    /// docs/GM.md §4 实测 DER）。M9.4 适配层验证算法用。
+    /// docs/SM.md §4 实测 DER）。M9.4 适配层验证算法用。
     pub const SM2_WITH_SM3: &[u8] = &[0x2a, 0x81, 0x1c, 0xcf, 0x55, 0x01, 0x83, 0x75];
 }
 
@@ -149,11 +149,11 @@ pub enum ParsedPrivateKey {
     Ed25519(Vec<u8>),
     /// SM2（curveSM2，M9.3）：32 字节标量与（可选携带的）未压缩
     /// SEC1 公钥点。装载范围校验（d ∈ [1, n−2]）在
-    /// `sign::sm2::SigningKey::from_scalar`（gm feature）。
+    /// `sign::sm2::SigningKey::from_scalar`（sm feature）。
     ///
     /// 门控例外（docs/ROADMAP.md M9.3）：本变体与 SM2 OID 解析分派
-    /// **不**随 gm 门控——纯 DER 分派无密码学，保证适配层穷举 match
-    /// 在任意 feature 组合下编译；SM2 密码学实现全部 gm 门控。
+    /// **不**随 sm 门控——纯 DER 分派无密码学，保证适配层穷举 match
+    /// 在任意 feature 组合下编译；SM2 密码学实现全部 sm 门控。
     Sm2 {
         /// SEC1 privateKey OCTET STRING 内的标量。
         scalar: [u8; 32],

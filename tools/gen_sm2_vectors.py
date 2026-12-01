@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SM2 独立参照实现 + M9.3 向量生成（docs/GM.md / docs/ROADMAP.md M9.3）。
+"""SM2 独立参照实现 + M9.3 向量生成（docs/SM.md / docs/ROADMAP.md M9.3）。
 
 用途：为 ferritls-core 的 SM2 曲线/ECDH/签名/密钥装载测试生成派生向量。
 链路纪律（AGENTS.md 规则 7，同 gen_sm4_vectors.py 的 AEAD 锚定模式）：
@@ -21,10 +21,10 @@
      ecdsa 库 + 官方锚定参照双链；
    - 签名：自编译 OpenSSL 3.5.5 双向（参照签名 OpenSSL 验、OpenSSL
      签名参照验；`pkeyutl -rawin -digest sm3 -pkeyopt distid:<ID>`，
-     docs/GM.md §5.1）；错误 ID 必须验证失败；
+     docs/SM.md §5.1）；错误 ID 必须验证失败；
    - SM3：复用 gen_sm3_vectors.py 的参照（已全量 OpenSSL 交叉）。
 5. 输出确定（固定标量/固定模式字节），落盘
-   crates/ferritls-core/tests/vectors/gm/sm2_vectors.json。
+   crates/ferritls-core/tests/vectors/sm/sm2_vectors.json。
 
 用法：
     python3 tools/gen_sm2_vectors.py [--openssl PATH] [--out PATH]
@@ -290,7 +290,7 @@ def spki_sm2(P) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# OpenSSL 交叉（签名双向；docs/GM.md §5.1）
+# OpenSSL 交叉（签名双向；docs/SM.md §5.1）
 # ---------------------------------------------------------------------------
 
 class OpenSSL:
@@ -364,7 +364,7 @@ def main() -> None:
         "FERRITLS_SM_OPENSSL", "/usr/local/bin/openssl"))
     ap.add_argument("--out", default=os.path.normpath(os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "..",
-        "crates/ferritls-core/tests/vectors/gm/sm2_vectors.json")))
+        "crates/ferritls-core/tests/vectors/sm/sm2_vectors.json")))
     args = ap.parse_args()
     ossl = OpenSSL(args.openssl)
 

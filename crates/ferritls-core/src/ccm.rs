@@ -17,7 +17,7 @@
 //!
 //! AES-256-CCM 供 TLS 1.2 的 RFC 6655 套件面（[`Aes256CcmAny`]），
 //! 与 AES-128 共用同一引擎、仅密钥调度不同；AES-192-CCM 无 TLS
-//! 消费者，属显式省略。`gm` feature 下另有 `Sm4Ccm`（SM4-CCM，
+//! 消费者，属显式省略。`sm` feature 下另有 `Sm4Ccm`（SM4-CCM，
 //! RFC 8998 §3.5.2 固定参数集，非批准，M9.2）——同一引擎、块密码
 //! 为 SM4，软件直通（无 ops 分发）。
 //!
@@ -71,7 +71,7 @@ impl CcmAes for Aes256 {
     }
 }
 
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 impl CcmAes for crate::sm4::Sm4 {
     fn ccm_encrypt_block(&self, block: &mut [u8; 16]) {
         crate::sm4::Sm4::encrypt_block(self, block);
@@ -695,19 +695,19 @@ ccm_impl!(
 );
 
 /// SM4-CCM 实例（M=16，12 字节 nonce，L=3）——RFC 8998 §3.5.2 的
-/// AEAD_SM4_CCM 参数集（`gm` feature，M9.2）。
+/// AEAD_SM4_CCM 参数集（`sm` feature，M9.2）。
 ///
 /// **非 FIPS 批准**；与 AES-CCM 共用同一运行时引擎（`CcmAes`），
 /// 仅块密码为 SM4。软件直通——无 SM4 硬件后端排期，不经 ops 分发。
 /// 参数为编译期常量（RFC 8998 固定 nonce=12/tag=16/q=3），构造必不
 /// 失败；先验后出、失败零化纪律同 AES-CCM。
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 #[derive(Clone)]
 pub struct Sm4Ccm {
     cipher: crate::sm4::Sm4,
 }
 
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 impl Sm4Ccm {
     /// 密钥字节数。
     pub const KEY_LEN: usize = 16;
@@ -804,7 +804,7 @@ impl Sm4Ccm {
     }
 }
 
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 impl std::fmt::Debug for Sm4Ccm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Sm4Ccm")

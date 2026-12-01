@@ -21,8 +21,8 @@ CSR、.srl 序号文件不留存（丢弃后无法延签，重新生成整链即
 | Ed25519 | `ed25519_root`/`ed25519_int`/`ed25519_leaf` | Ed25519（`webpki_ed25519_*`） |
 | P-384 | `p384_root`/`p384_int`/`p384_leaf` | ECDSA P-384/SHA-384（`webpki_p384_*`） |
 | 客户端链 | `client_root`/`client_leaf` | mTLS 客户端认证（mtls.rs；EKU clientAuth） |
-| SM2（M9.4） | `sm2_root`/`sm2_int`/`sm2_leaf` | RFC 8998 SM 套件（gm.rs/tongsuo.rs；SM2-with-SM3） |
-| SM2 客户端链 | `sm2_client_root`/`sm2_client_leaf` | SM2 mTLS（gm.rs；EKU clientAuth） |
+| SM2（M9.4） | `sm2_root`/`sm2_int`/`sm2_leaf` | RFC 8998 SM 套件（sm.rs/tongsuo.rs；SM2-with-SM3） |
+| SM2 客户端链 | `sm2_client_root`/`sm2_client_leaf` | SM2 mTLS（sm.rs；EKU clientAuth） |
 | 无关根 | `root2.pem` | 「不可信根」负例 |
 
 客户端链 profile：`client_root` 自签（`CA:TRUE, pathlen:0` +
@@ -115,7 +115,7 @@ distid 生成的证书不符合 RFC 8998 §3.2.1，ferritls/Tongsuo 的标准 ID
 （`req -x509` 与 `x509 -req` 均适用）。同理该构建的 `openssl verify`
 默认按空 ID 验证，对标准 ID 链会报 certificate signature failure——
 自检改用 `pkeyutl -verify -rawin -digest sm3 -pkeyopt
-distid:1234567812345678`（TBS/签名提取见 docs/GM.md §5.1）。
+distid:1234567812345678`（TBS/签名提取见 docs/SM.md §5.1）。
 环境：`LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64/`、
 `-config /dev/null`（系统 openssl.cnf 的 keyid 选项被拒）。
 

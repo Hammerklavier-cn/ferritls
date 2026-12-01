@@ -1,6 +1,6 @@
 //! SM4 分组密码（GB/T 32907-2016 / ISO/IEC 18033-3:2010/Amd 1）。
 //!
-//! `gm` feature（默认关闭，见 docs/GM.md）；**非 FIPS 批准**。
+//! `sm` feature（默认关闭，见 docs/SM.md）；**非 FIPS 批准**。
 //! RFC 8998 商密套件的记录层 AEAD（SM4-GCM/CCM，M9.2）建立在它之上。
 //!
 //! 结构：128 bit 块 / 128 bit 密钥 / 32 轮非平衡 Feistel。

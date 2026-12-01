@@ -1,4 +1,4 @@
-//! SM2 曲线/ECDH/签名/密钥装载向量测试（M9.3，`gm` feature）。
+//! SM2 曲线/ECDH/签名/密钥装载向量测试（M9.3，`sm` feature）。
 //!
 //! 来源与核对（docs/VECTOR-PROVENANCE.md）：
 //! - **官方锚**：GB/T 32918.2-2016 附录 A.2 示例 1（示例曲线，
@@ -8,13 +8,13 @@
 //!   `sm2_official_anchor_transcription` 以内联 PDF 值守护转录。
 //! - **curveSM2 参数**：RFC 8998 §3.2.1 与 GB/T 32918.5-2017 双重
 //!   逐字节核对（内联于 `sm2_curve_params_match_official`）。
-//! - **派生向量** `tests/vectors/gm/sm2_vectors.json`：k·G/ECDH 经
+//! - **派生向量** `tests/vectors/sm/sm2_vectors.json`：k·G/ECDH 经
 //!   第三方 `ecdsa` 库独立核对（OpenSSL 3.5 SM2 密钥类型无普通
 //!   ECDH derive）；签名经自编译 OpenSSL 3.5.5 双向交叉
 //!   （`pkeyutl -rawin -digest sm3 -pkeyopt distid`，错误 ID 必须
 //!   失败）；空 ID 一例仅参照链覆盖（CLI distid 不接受空值）。
 
-#![cfg(feature = "gm")]
+#![cfg(feature = "sm")]
 
 mod common;
 
@@ -25,7 +25,7 @@ use ferritls_core::ecdh::sm2 as ecdh;
 use ferritls_core::sign::sm2::{ID_DEFAULT, ID_TLS13, SigningKey, VerifyKey};
 
 fn load() -> serde_json::Value {
-    let data = include_str!("vectors/gm/sm2_vectors.json");
+    let data = include_str!("vectors/sm/sm2_vectors.json");
     serde_json::from_str(data).unwrap_or_else(|e| panic!("parse sm2_vectors.json: {e}"))
 }
 

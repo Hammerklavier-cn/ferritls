@@ -184,9 +184,9 @@ jobs:
           FERRITLS_TEST_NI: "1"
         run: cargo test --locked -p ferritls-rustls -p ferritls-interop
 
-  test-gm:
-    # 国密腿（M9.1，docs/GM.md）：gm feature 默认关闭，既有各腿零改动
-    # （test job 的 --all-features 自动含 gm）。本 job 覆盖 gm 单独开启
+  test-sm:
+    # 国密腿（M9.1，docs/SM.md）：sm feature 默认关闭，既有各腿零改动
+    # （test job 的 --all-features 自动含 sm）。本 job 覆盖 sm 单独开启
     # （不与 fips 叠加）的 clippy 与 simd/标量双配置测试。core-only
     # 编译量。
     runs-on: ubuntu-latest
@@ -199,16 +199,16 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked --workspace --all-targets --features ferritls-core/gm -- -D warnings
-      - run: cargo test --locked -p ferritls-core --features gm
-      - run: cargo test --locked -p ferritls-core --no-default-features --features gm
+      - run: cargo clippy --locked --workspace --all-targets --features ferritls-core/sm -- -D warnings
+      - run: cargo test --locked -p ferritls-core --features sm
+      - run: cargo test --locked -p ferritls-core --no-default-features --features sm
 
-  test-gm-interop:
+  test-sm-interop:
     # 国密适配层 + 互操作腿（M9.4）：ferritls-rustls/ferritls-interop 的
-    # gm feature（RFC 8998 套件装配 + 自互操作矩阵 + SM2 证书链）。
+    # sm feature（RFC 8998 套件装配 + 自互操作矩阵 + SM2 证书链）。
     # Tongsuo 仲裁不在 CI（源码构建预算）——tongsuo.rs 在
-    # FERRITLS_TONGSUO 未设置时显式跳过；本地仲裁见 docs/GM.md §5.2。
-    # 与 test-gm（core-only）分 job：interop 拉 ring/reqwest/openssl
+    # FERRITLS_TONGSUO 未设置时显式跳过；本地仲裁见 docs/SM.md §5.2。
+    # 与 test-sm（core-only）分 job：interop 拉 ring/reqwest/openssl
     # dev-deps，编译量叠加。
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -220,14 +220,14 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked -p ferritls-rustls -p ferritls-interop --all-targets --features ferritls-interop/gm -- -D warnings
-      - run: cargo test --locked -p ferritls-rustls --features gm
-      - run: cargo test --locked -p ferritls-interop --features gm
+      - run: cargo clippy --locked -p ferritls-rustls -p ferritls-interop --all-targets --features ferritls-interop/sm -- -D warnings
+      - run: cargo test --locked -p ferritls-rustls --features sm
+      - run: cargo test --locked -p ferritls-interop --features sm
 
-  test-gm-scalar:
-    # gm 标量腿（M9.1–M9.4）：core gm 标量由 test-gm 覆盖；这里补
+  test-sm-scalar:
+    # sm 标量腿（M9.1–M9.4）：core sm 标量由 test-sm 覆盖；这里补
     # rustls + interop 的 --no-default-features（无 portable_simd）
-    # gm 适配层与互操作矩阵。独立 job：与 simd 腿是两套编译配置。
+    # sm 适配层与互操作矩阵。独立 job：与 simd 腿是两套编译配置。
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -236,8 +236,8 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p ferritls-rustls --no-default-features --features gm,tls12
-      - run: cargo test --locked -p ferritls-interop --no-default-features --features gm,tls12 --test gm
+      - run: cargo test --locked -p ferritls-rustls --no-default-features --features sm,tls12
+      - run: cargo test --locked -p ferritls-interop --no-default-features --features sm,tls12 --test sm
 
   bench-build:
     # bench 编译冒烟（防止基准腐化；实际测量在本地/按需进行）。
@@ -298,7 +298,7 @@ jobs:
       - run: cargo +1.88.0 check --locked -p ferritls-core --no-default-features --features fips
       - run: cargo +1.88.0 check --locked -p ferritls-rustls --no-default-features --features fips
       - run: cargo +1.88.0 check --locked -p ferritls-rustls --no-default-features --features tls12
-      - run: cargo +1.88.0 check --locked -p ferritls-core --no-default-features --features gm
+      - run: cargo +1.88.0 check --locked -p ferritls-core --no-default-features --features sm
 
   fuzz:
     runs-on: ubuntu-latest
@@ -449,7 +449,7 @@ jobs:
   # 单次 `cargo publish` 按依赖拓扑发布 workspace（core → backend →
   # rustls；interop 为 publish=false，自动跳过）。
   publish:
-    needs: [fmt, clippy, test, test-scalar, test-ni, bench-build, test-avx, msrv, fuzz, deny, audit, docs, test-gm, test-gm-interop, test-gm-scalar]
+    needs: [fmt, clippy, test, test-scalar, test-ni, bench-build, test-avx, msrv, fuzz, deny, audit, docs, test-sm, test-sm-interop, test-sm-scalar]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
     timeout-minutes: 30

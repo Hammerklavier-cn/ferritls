@@ -10,33 +10,33 @@ use rustls::crypto::CryptoProvider;
 
 /// 默认 provider（非批准模式）：全部 TLS 1.3 套件，并在 `tls12`
 /// feature（默认启用）下追加 10 个 TLS 1.2 套件；七组密钥交换
-/// （经典 ECDH 3 + X25519MLKEM768 混合 1 + 纯 ML-KEM 3；`gm` 开启时
+/// （经典 ECDH 3 + X25519MLKEM768 混合 1 + 纯 ML-KEM 3；`sm` 开启时
 /// 追加 curveSM2，共八组）、全部验证算法、OS 熵直读。
 ///
 /// `fips()` 返回 `false`（见 lib.rs“fips() 语义”）。
 ///
-/// **`gm` 开启时这是混合栈，不是严格 RFC 8998 profile**：SM 套件与
+/// **`sm` 开启时这是混合栈，不是严格 RFC 8998 profile**：SM 套件与
 /// curveSM2 只被追加，组/证书类型仍可按普通 TLS 协商（例如 SM 套件
 /// 可配 X25519MLKEM768 或 RSA 证书）。严格仅国密配置请使用
-/// `gm_provider()`。
+/// `sm_provider()`。
 pub fn default_provider() -> CryptoProvider {
     #[cfg_attr(not(feature = "tls12"), allow(unused_mut))]
     let mut cipher_suites = crate::cipher::all_tls13_suites();
     #[cfg(feature = "tls12")]
     cipher_suites.extend(crate::tls12::all_tls12_suites());
-    // RFC 8998 SM 套件（M9.4）：双门控——gm 开且 fips 关；追加在
+    // RFC 8998 SM 套件（M9.4）：双门控——sm 开且 fips 关；追加在
     // 偏好序末尾（RFC 8998 非 IETF 背书）。批准模式清单永不 SM。
-    #[cfg(all(feature = "gm", not(feature = "fips")))]
-    cipher_suites.extend(crate::gm::gm_tls13_suites());
+    #[cfg(all(feature = "sm", not(feature = "fips")))]
+    cipher_suites.extend(crate::sm::sm_tls13_suites());
 
-    #[cfg_attr(not(all(feature = "gm", not(feature = "fips"))), allow(unused_mut))]
+    #[cfg_attr(not(all(feature = "sm", not(feature = "fips"))), allow(unused_mut))]
     let mut kx_groups = crate::kx::ALL_KX_GROUPS.to_vec();
-    #[cfg(all(feature = "gm", not(feature = "fips")))]
-    kx_groups.push(crate::gm::CURVESM2_GROUP);
+    #[cfg(all(feature = "sm", not(feature = "fips")))]
+    kx_groups.push(crate::sm::CURVESM2_GROUP);
 
-    #[cfg(all(feature = "gm", not(feature = "fips")))]
-    let signature_verification_algorithms = crate::gm::GM_SUPPORTED_ALGORITHMS;
-    #[cfg(not(all(feature = "gm", not(feature = "fips"))))]
+    #[cfg(all(feature = "sm", not(feature = "fips")))]
+    let signature_verification_algorithms = crate::sm::SM_SUPPORTED_ALGORITHMS;
+    #[cfg(not(all(feature = "sm", not(feature = "fips"))))]
     let signature_verification_algorithms = crate::verify::SUPPORTED_ALGORITHMS;
 
     CryptoProvider {
@@ -48,7 +48,7 @@ pub fn default_provider() -> CryptoProvider {
     }
 }
 
-/// 严格 RFC 8998 profile 的 provider（`gm` feature，非 fips）。
+/// 严格 RFC 8998 profile 的 provider（`sm` feature，非 fips）。
 ///
 /// 只装配：
 /// - 两个 SM TLS 1.3 套件（`TLS_SM4_GCM_SM3` / `TLS_SM4_CCM_SM3`）；
@@ -61,14 +61,14 @@ pub fn default_provider() -> CryptoProvider {
 /// sm2sig_sm3）、§3.3.3/§3.3.4（证书与 CertificateVerify 只 SM2）。
 /// 应用需要严格国密配置时应使用本 provider，而不是把 SM 套件追加到
 /// 默认混合 provider 上。
-#[cfg(all(feature = "gm", not(feature = "fips")))]
-pub fn gm_provider() -> CryptoProvider {
+#[cfg(all(feature = "sm", not(feature = "fips")))]
+pub fn sm_provider() -> CryptoProvider {
     CryptoProvider {
-        cipher_suites: crate::gm::gm_tls13_suites(),
-        kx_groups: vec![crate::gm::CURVESM2_GROUP],
-        signature_verification_algorithms: crate::gm::GM_ONLY_SUPPORTED_ALGORITHMS,
+        cipher_suites: crate::sm::sm_tls13_suites(),
+        kx_groups: vec![crate::sm::CURVESM2_GROUP],
+        signature_verification_algorithms: crate::sm::SM_ONLY_SUPPORTED_ALGORITHMS,
         secure_random: crate::random::SYSTEM_RANDOM,
-        key_provider: crate::gm::SM2_KEY_LOADER,
+        key_provider: crate::sm::SM2_KEY_LOADER,
     }
 }
 

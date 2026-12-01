@@ -19,9 +19,9 @@ ferritls 是纯 Rust 的 [rustls](https://github.com/rustls/rustls)
 - **QUIC** 包保护（RFC 9001，GCM 与 ChaCha 套件）
 - **批准模式**（`fips` feature）：仅 NIST 批准算法、SP 800-90A
   CTR-DRBG、上电自检
-- **国密**（`gm` feature，默认关闭）：RFC 8998 TLS 1.3 套件
+- **国密**（`sm` feature，默认关闭）：RFC 8998 TLS 1.3 套件
   `TLS_SM4_GCM_SM3` / `TLS_SM4_CCM_SM3`（curveSM2 + sm2sig_sm3）——
-  见 [docs/GM.md](docs/GM.md)
+  见 [docs/SM.md](docs/SM.md)
 - 可选 **x86_64 硬件后端**（AES-NI / SHA-NI）：
   [`ferritls-backend-x86_64`](https://crates.io/crates/ferritls-backend-x86_64)，
   独立 crate、运行时注册，FIPS 边界外
@@ -58,9 +58,9 @@ let config = rustls::ClientConfig::builder_with_provider(provider)
 ```
 
 服务端配置、批准模式、QUIC、reqwest 集成见
-**[API 文档](https://docs.rs/ferritls-rustls)**。`gm` 开启时
-`default_provider()` 是混合栈；严格仅国密配置用 `gm_provider()`
-（[docs/GM.md](docs/GM.md)）。
+**[API 文档](https://docs.rs/ferritls-rustls)**。`sm` 开启时
+`default_provider()` 是混合栈；严格仅国密配置用 `sm_provider()`
+（[docs/SM.md](docs/SM.md)）。
 
 ### 硬件后端（x86_64，可选）
 
@@ -103,7 +103,7 @@ ferritls-rustls = { version = "0.9", default-features = false, features = ["tls1
 cargo test --workspace                              # 全量（--all-features 加跑 ring 交叉互操作）
 cargo test -p ferritls-core --no-default-features   # 标量回退路径
 cargo test -p ferritls-core --features fips         # 批准模式门控
-cargo test -p ferritls-core --features gm           # 国密原语
+cargo test -p ferritls-core --features sm           # 国密原语
 ```
 
 完整矩阵——TLS 1.2 各腿、AES-NI/SHA-NI 后端重跑

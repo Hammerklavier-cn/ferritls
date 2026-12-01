@@ -8,7 +8,7 @@
   "monte_carlo": "SHAVS-style rolling 3-digest chain, 100 checkpoints x 100 iterations (no official SM3 MCT exists)",
   "pattern_byte": "(13*i + 7) mod 256",
   "mct_seed": "SM3('SM3 MCT seed (GB/T 32905, SHAVS-style rolling chain)')",
-  "note": "regenerate: python3 tools/gen_sm3_vectors.py; all values cross-checked against self-compiled OpenSSL (docs/GM.md \u00a75.1)"
+  "note": "regenerate: python3 tools/gen_sm3_vectors.py; all values cross-checked against self-compiled OpenSSL (docs/SM.md \u00a75.1)"
  },
  "official": [
   {

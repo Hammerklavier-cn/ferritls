@@ -3,14 +3,14 @@
 //! FIPS 批准；上电自检覆盖（M5）。TLS 1.3 密钥调度（经 rustls 的
 //! `HkdfUsingHmac` 辅助器）与 HKDF、TLS 1.2 PRF（M8）都建立在它之上。
 //!
-//! `gm` feature 下另有 `HmacSm3`（HMAC-SM3，非批准，M9.1）——
-//! RFC 8998 商密套件的密钥调度消费（docs/GM.md）。
+//! `sm` feature 下另有 `HmacSm3`（HMAC-SM3，非批准，M9.1）——
+//! RFC 8998 商密套件的密钥调度消费（docs/SM.md）。
 //!
 //! 向量：RFC 4231（`tests/hmac.rs`，Test Case 1–3 + 验证/篡改路径）；
 //! HMAC-SM3 见 `tests/sm3.rs`（RFC 4231 输入形态，参照链生成）。
 
 use crate::sha2::{Sha256, Sha384, Sha512};
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 use crate::sm3::Sm3;
 
 macro_rules! hmac_impl {
@@ -97,11 +97,11 @@ macro_rules! hmac_impl {
 hmac_impl!(HmacSha256, Sha256, 32, 64, "HMAC-SHA-256 流式计算器。");
 hmac_impl!(HmacSha384, Sha384, 48, 128, "HMAC-SHA-384 流式计算器。");
 hmac_impl!(HmacSha512, Sha512, 64, 128, "HMAC-SHA-512 流式计算器。");
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 hmac_impl!(
     HmacSm3,
     Sm3,
     32,
     64,
-    "HMAC-SM3 流式计算器（`gm` feature，非 FIPS 批准）。"
+    "HMAC-SM3 流式计算器（`sm` feature，非 FIPS 批准）。"
 );

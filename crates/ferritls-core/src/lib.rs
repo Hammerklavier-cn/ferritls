@@ -76,13 +76,13 @@
 //! |---|---|---|
 //! | [`sha2`] | SHA-256/384/512 | approved |
 //! | [`sha3`] | SHA3-224/256/384/512, SHAKE-128/256 (full FIPS 202 family) | approved |
-//! | [`hmac`] / [`hkdf`] | HMAC, HKDF (SHA-2 approved; SM3 instances under `gm`) | mixed |
-//! | [`aes`] / [`gcm`] / [`ccm`] | AES, AES-GCM, AES-CCM (SM4-GCM/CCM under `gm`) | mixed |
+//! | [`hmac`] / [`hkdf`] | HMAC, HKDF (SHA-2 approved; SM3 instances under `sm`) | mixed |
+//! | [`aes`] / [`gcm`] / [`ccm`] | AES, AES-GCM, AES-CCM (SM4-GCM/CCM under `sm`) | mixed |
 //! | [`chacha20poly1305`] | ChaCha20-Poly1305 | not approved |
-//! | [`ecdh`] | X25519 (not approved), P-256/384 (approved), SM2 under `gm` | mixed |
+//! | [`ecdh`] | X25519 (not approved), P-256/384 (approved), SM2 under `sm` | mixed |
 //! | [`mlkem`] | ML-KEM-512/768/1024 (FIPS 203) | approved |
-//! | [`sign`] | ECDSA, RSA (approved), Ed25519 (not approved), SM2 under `gm` | mixed |
-//! | `sm3` / `sm4` | SM3 (GB/T 32905), SM4 (GB/T 32907) (`gm` feature, default off) | not approved |
+//! | [`sign`] | ECDSA, RSA (approved), Ed25519 (not approved), SM2 under `sm` | mixed |
+//! | `sm3` / `sm4` | SM3 (GB/T 32905), SM4 (GB/T 32907) (`sm` feature, default off) | not approved |
 //! | [`drbg`] / [`entropy`] | SP 800-90A CTR-DRBG, OS entropy | approved |
 //! | [`selftest`] | Power-on self-tests (KATs) | required |
 //! | [`der`] | Minimal DER/PKCS#8/SEC1 parsing | — |
@@ -140,9 +140,9 @@ pub mod selftest;
 pub mod sha2;
 pub mod sha3;
 pub mod sign;
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 pub mod sm3;
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 pub mod sm4;
 
 pub use policy::Approval;

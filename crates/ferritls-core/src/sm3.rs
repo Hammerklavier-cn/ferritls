@@ -1,6 +1,6 @@
 //! SM3 密码杂凑算法（GB/T 32905-2016 / ISO/IEC 10118-3:2018）。
 //!
-//! `gm` feature（默认关闭，见 docs/GM.md）；**非 FIPS 批准**——
+//! `sm` feature（默认关闭，见 docs/SM.md）；**非 FIPS 批准**——
 //! 上电自检不覆盖，批准模式套件清单不含（同 ChaCha20/Ed25519 口径）。
 //! RFC 8998（TLS 1.3 商密套件）的转录哈希与 HMAC/HKDF-SM3 建立在
 //! 它之上（M9.4 适配层消费）。
@@ -18,7 +18,7 @@
 //!
 //! 向量：GB/T 32905-2016 官方示例（"abc"、"abcd"×16）+ 独立 Python
 //! 参照生成并经自编译 OpenSSL 3.5.5 交叉核对的派生向量
-//! （`tests/sm3.rs` + `tests/vectors/gm/sm3_vectors.json`，溯源见
+//! （`tests/sm3.rs` + `tests/vectors/sm/sm3_vectors.json`，溯源见
 //! docs/VECTOR-PROVENANCE.md）。
 
 use zeroize::Zeroize;

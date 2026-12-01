@@ -1,16 +1,16 @@
-//! SM4 / SM4-GCM / SM4-CCM 向量测试（M9.2，`gm` feature）。
+//! SM4 / SM4-GCM / SM4-CCM 向量测试（M9.2，`sm` feature）。
 //!
 //! 来源与核对（docs/VECTOR-PROVENANCE.md）：
 //! - 官方 KAT：GB/T 32907-2016 附录 A.1（单块）/A.2（10⁶ 次迭代），
 //!   2026-11-27 与 gmbz.org.cn 官方 PDF 原文逐字节核对（全部 32 轮
 //!   密钥锚在 src/sm4.rs 单元测试）；RFC 8998 附录 A.1/A.2
 //!   （SM4-GCM/SM4-CCM）与 RFC 原文逐字节核对。
-//! - 派生向量 `tests/vectors/gm/sm4_vectors.json`：SM4-ECB 64 块经
+//! - 派生向量 `tests/vectors/sm/sm4_vectors.json`：SM4-ECB 64 块经
 //!   自编译 OpenSSL 3.5.5 交叉；AEAD 40 组由独立 Python 参照生成，
 //!   参照先对 RFC 8998 官方向量锚定（tools/gen_sm4_vectors.py，
 //!   同 ccm.rs M=16 链路）。
 
-#![cfg(feature = "gm")]
+#![cfg(feature = "sm")]
 
 mod common;
 
@@ -20,7 +20,7 @@ use ferritls_core::gcm::Sm4Gcm;
 use ferritls_core::sm4::Sm4;
 
 fn load() -> serde_json::Value {
-    let data = include_str!("vectors/gm/sm4_vectors.json");
+    let data = include_str!("vectors/sm/sm4_vectors.json");
     serde_json::from_str(data).unwrap_or_else(|e| panic!("parse sm4_vectors.json: {e}"))
 }
 

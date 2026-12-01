@@ -31,7 +31,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-ferritls-core = { path = "../crates/ferritls-core", features = ["gm"] }
+ferritls-core = { path = "../crates/ferritls-core", features = ["sm"] }
 
 # bin 名一律 kebab-case（cargo 对 snake_case bin 名默认告警）；
 # fuzz_targets/ 下的源文件名保持 snake_case 不动。

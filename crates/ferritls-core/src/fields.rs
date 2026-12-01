@@ -543,11 +543,11 @@ fp_field!(
     "Ed25519 标量域 GF(L)。"
 );
 
-// SM2（curveSM2）基域与标量域（M9.3，gm feature，非批准）。
+// SM2（curveSM2）基域与标量域（M9.3，sm feature，非批准）。
 // 参数来源：RFC 8998 §3.2.1 与 GB/T 32918.5-2017 双重逐字节核对
 // （docs/VECTOR-PROVENANCE.md）；a = p − 3（即 −3 mod p，sw_curve!
 // 的 a=−3 公式适用）。R/R²/N0 由宏编译期推导，不手抄。
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 fp_field!(
     FpSm2,
     4,
@@ -560,7 +560,7 @@ fp_field!(
     "SM2（curveSM2）基域 GF(p)，p = FFFFFFFE FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFF 00000000 FFFFFFFF FFFFFFFF。"
 );
 
-#[cfg(feature = "gm")]
+#[cfg(feature = "sm")]
 fp_field!(
     FpSm2Scalar,
     4,
@@ -905,9 +905,9 @@ mod tests {
         }
     }
 
-    // SM2 域（M9.3，gm）：常数锚值独立计算（Python），导入 oracle 与
+    // SM2 域（M9.3，sm）：常数锚值独立计算（Python），导入 oracle 与
     // 五域同款。
-    #[cfg(feature = "gm")]
+    #[cfg(feature = "sm")]
     #[test]
     fn fpsm2_constants_and_mul() {
         // R = 2^256 mod p 与 R² = 2^512 mod p（独立计算）。
@@ -956,12 +956,12 @@ mod tests {
         assert_eq!(minus3.to_raw(), p_minus_3, "a = p − 3");
     }
 
-    #[cfg(feature = "gm")]
+    #[cfg(feature = "sm")]
     from_bytes_oracle!(FpSm2, 4, from_bytes_oracle_fpsm2);
-    #[cfg(feature = "gm")]
+    #[cfg(feature = "sm")]
     from_bytes_oracle!(FpSm2Scalar, 4, from_bytes_oracle_fpsm2_scalar);
-    #[cfg(feature = "gm")]
+    #[cfg(feature = "sm")]
     from_bytes_oracle_overlength!(FpSm2, 4, from_bytes_oracle_overlength_fpsm2);
-    #[cfg(feature = "gm")]
+    #[cfg(feature = "sm")]
     from_bytes_oracle_overlength!(FpSm2Scalar, 4, from_bytes_oracle_overlength_fpsm2_scalar);
 }

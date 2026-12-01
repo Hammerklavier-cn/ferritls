@@ -1,15 +1,15 @@
-#![cfg(all(feature = "gm", not(feature = "fips")))]
+#![cfg(all(feature = "sm", not(feature = "fips")))]
 
-//! RFC 8998 商密套件互操作矩阵（M9.4，`gm` feature）。
+//! RFC 8998 商密套件互操作矩阵（M9.4，`sm` feature）。
 //!
 //! fips 构建下 SM 装配双门控关闭（default_provider 无 SM 面），
-//! 本文件编译为空——批准模式排除面由 api.rs 的 gm 断言覆盖。
+//! 本文件编译为空——批准模式排除面由 api.rs 的 sm 断言覆盖。
 //!
 //! 自互操作面（双方 ferritls，独立实现仲裁见 `tongsuo.rs`）：
 //! - 两 SM 套件（TLS_SM4_GCM_SM3 / TLS_SM4_CCM_SM3）× curveSM2 完整
 //!   握手 + ping/pong + 大负载多记录传输；
 //! - **SM2 真实证书链校验**（webpki 经 Sm2SigSm3，按消息形态分派
-//!   证书默认 ID / 握手 ID——见 gm.rs 文档）：leaf+int → sm2_root
+//!   证书默认 ID / 握手 ID——见 sm.rs 文档）：leaf+int → sm2_root
 //!   信任锚；不可信根负例；
 //! - mTLS：SM2 客户端证书链（client_root 锚）+ 客户端 CertificateVerify
 //!   （握手 ID）；
@@ -20,8 +20,8 @@
 //!   而安全退回 Full，专门测试锁定该事实；
 //! - 门禁：fips provider 无 SM 面（双向协商失败）；SM 套件仅 TLS 1.3
 //!   （TLS 1.2-only 配置构建即拒绝）；
-//! - `gm_provider()` 严格 profile：仅 SM 套件 + curveSM2 + SM2 认证，
-//!   RSA/ECDSA 证书/密钥被拒绝；见 `gm_strict_provider_*`；
+//! - `sm_provider()` 严格 profile：仅 SM 套件 + curveSM2 + SM2 认证，
+//!   RSA/ECDSA 证书/密钥被拒绝；见 `sm_strict_provider_*`；
 //! - dangerous_extract_secrets 对 SM 套件恒 Err（端到端）。
 //!
 //! 证书：tests/certs/sm2_*（自编译 OpenSSL 3.5.5 生成，SM2-with-SM3
@@ -38,7 +38,7 @@ use rustls::{
     ServerConnection, SupportedCipherSuite,
 };
 
-use ferritls_rustls::gm::{CURVESM2_GROUP, SM2SIG_SM3, tls13_sm4_ccm_sm3, tls13_sm4_gcm_sm3};
+use ferritls_rustls::sm::{CURVESM2_GROUP, SM2SIG_SM3, tls13_sm4_ccm_sm3, tls13_sm4_gcm_sm3};
 
 fn sm_suite_cases() -> [SupportedCipherSuite; 2] {
     [tls13_sm4_gcm_sm3(), tls13_sm4_ccm_sm3()]
@@ -55,7 +55,7 @@ fn sm2_roots() -> RootCertStore {
 }
 
 /// SM 服务端：leaf+int 链 + PKCS#8 DER 私钥，钉扎 (套件, curveSM2)。
-fn gm_server_config(suite: SupportedCipherSuite) -> ServerConfig {
+fn sm_server_config(suite: SupportedCipherSuite) -> ServerConfig {
     let provider = common::ferritls_pinned(suite, CURVESM2_GROUP);
     ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
@@ -69,7 +69,7 @@ fn gm_server_config(suite: SupportedCipherSuite) -> ServerConfig {
 }
 
 /// SM 客户端：真实 webpki 链校验（sm2_root 信任锚）。
-fn gm_client_config(suite: SupportedCipherSuite) -> ClientConfig {
+fn sm_client_config(suite: SupportedCipherSuite) -> ClientConfig {
     let provider = common::ferritls_pinned(suite, CURVESM2_GROUP);
     ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
@@ -78,9 +78,9 @@ fn gm_client_config(suite: SupportedCipherSuite) -> ClientConfig {
         .with_no_client_auth()
 }
 
-/// 严格 RFC 8998 server：gm_provider（仅 SM 套件/curveSM2/SM2 密钥）。
-fn gm_strict_server_config() -> ServerConfig {
-    ServerConfig::builder_with_provider(Arc::new(ferritls_rustls::gm_provider()))
+/// 严格 RFC 8998 server：sm_provider（仅 SM 套件/curveSM2/SM2 密钥）。
+fn sm_strict_server_config() -> ServerConfig {
+    ServerConfig::builder_with_provider(Arc::new(ferritls_rustls::sm_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -88,12 +88,12 @@ fn gm_strict_server_config() -> ServerConfig {
             vec![cert("sm2_leaf.pem"), cert("sm2_int.pem")],
             common::key_from_certs_dir("sm2_leaf.key.der"),
         )
-        .expect("strict gm server config")
+        .expect("strict sm server config")
 }
 
-/// 严格 RFC 8998 client：gm_provider + SM2 信任锚。
-fn gm_strict_client_config() -> ClientConfig {
-    ClientConfig::builder_with_provider(Arc::new(ferritls_rustls::gm_provider()))
+/// 严格 RFC 8998 client：sm_provider + SM2 信任锚。
+fn sm_strict_client_config() -> ClientConfig {
+    ClientConfig::builder_with_provider(Arc::new(ferritls_rustls::sm_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(sm2_roots())
@@ -102,11 +102,11 @@ fn gm_strict_client_config() -> ClientConfig {
 
 /// 两套件完整握手 + ping/pong（SM2 链校验全程）。
 #[test]
-fn gm_self_interop_both_suites() {
+fn sm_self_interop_both_suites() {
     for suite in sm_suite_cases() {
         let pong = common::handshake_ping_pong(
-            gm_server_config(suite),
-            gm_client_config(suite),
+            sm_server_config(suite),
+            sm_client_config(suite),
             suite.suite(),
         )
         .unwrap_or_else(|e| panic!("{:?}: handshake: {e}", suite.suite()));
@@ -116,8 +116,8 @@ fn gm_self_interop_both_suites() {
 
 /// 严格 RFC 8998 profile：仅两 SM 套件、仅 curveSM2、仅 SM2 证书/密钥。
 #[test]
-fn gm_strict_provider_profile() {
-    let p = ferritls_rustls::gm_provider();
+fn sm_strict_provider_profile() {
+    let p = ferritls_rustls::sm_provider();
     assert_eq!(p.cipher_suites.len(), 2);
     assert_eq!(p.kx_groups.len(), 1);
     assert_eq!(p.kx_groups[0].name(), CURVESM2_GROUP.name());
@@ -127,8 +127,8 @@ fn gm_strict_provider_profile() {
     assert!(!p.fips());
 
     let pong = common::handshake_ping_pong_with(
-        gm_strict_server_config(),
-        gm_strict_client_config(),
+        sm_strict_server_config(),
+        sm_strict_client_config(),
         tls13_sm4_gcm_sm3().suite(),
         |s: &mut ServerConnection| {
             assert_eq!(
@@ -143,16 +143,16 @@ fn gm_strict_provider_profile() {
             );
         },
     )
-    .expect("strict gm handshake");
+    .expect("strict sm handshake");
     assert_eq!(pong, "pong");
 }
 
 /// 严格 profile 的认证面：RSA 服务器证书、RSA 私钥、ECDSA 客户端证书
 /// 都必须被拒绝（RFC 8998 §3.3.2/§3.3.3/§3.3.4）。
 #[test]
-fn gm_strict_provider_rejects_non_sm2_auth() {
+fn sm_strict_provider_rejects_non_sm2_auth() {
     // 严格 key provider 在配置期拒绝 RSA 私钥。
-    let rsa_cfg = ServerConfig::builder_with_provider(Arc::new(ferritls_rustls::gm_provider()))
+    let rsa_cfg = ServerConfig::builder_with_provider(Arc::new(ferritls_rustls::sm_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -160,10 +160,10 @@ fn gm_strict_provider_rejects_non_sm2_auth() {
             vec![cert("rsa_leaf.pem"), cert("rsa_int.pem")],
             common::key_from_certs_dir("rsa_leaf.key.der"),
         );
-    let rsa_err = rsa_cfg.expect_err("strict gm_provider must reject RSA private keys");
+    let rsa_err = rsa_cfg.expect_err("strict sm_provider must reject RSA private keys");
     assert!(
         matches!(rsa_err, rustls::Error::General(_)),
-        "strict gm_provider must reject RSA keys at load time: {rsa_err:?}"
+        "strict sm_provider must reject RSA keys at load time: {rsa_err:?}"
     );
 
     // 非严格 server（混合 provider + RSA 证书）对严格 client：链/证书
@@ -181,7 +181,7 @@ fn gm_strict_provider_rejects_non_sm2_auth() {
     let mut rsa_roots = RootCertStore::empty();
     rsa_roots.add(cert("rsa_root.pem")).expect("rsa root");
     let strict_client =
-        ClientConfig::builder_with_provider(Arc::new(ferritls_rustls::gm_provider()))
+        ClientConfig::builder_with_provider(Arc::new(ferritls_rustls::sm_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(rsa_roots)
@@ -206,12 +206,12 @@ fn gm_strict_provider_rejects_non_sm2_auth() {
         .expect("client root");
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(client_roots),
-        Arc::new(ferritls_rustls::gm_provider()),
+        Arc::new(ferritls_rustls::sm_provider()),
     )
     .build()
     .expect("strict client verifier");
     let strict_server =
-        ServerConfig::builder_with_provider(Arc::new(ferritls_rustls::gm_provider()))
+        ServerConfig::builder_with_provider(Arc::new(ferritls_rustls::sm_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_client_cert_verifier(verifier)
@@ -246,17 +246,17 @@ fn gm_strict_provider_rejects_non_sm2_auth() {
 /// 大负载多记录传输（48 KiB = 3 满记录；rustls 明文缓冲上限 64 KiB，
 /// 单次 write_all 不得超限）。
 #[test]
-fn gm_large_payload_multi_record() {
+fn sm_large_payload_multi_record() {
     let payload: Vec<u8> = (0..48 * 1024).map(|i| (i % 251) as u8).collect();
     for suite in sm_suite_cases() {
-        common::transfer_roundtrip(gm_server_config(suite), gm_client_config(suite), &payload)
+        common::transfer_roundtrip(sm_server_config(suite), sm_client_config(suite), &payload)
             .unwrap_or_else(|e| panic!("{:?}: transfer: {e}", suite.suite()));
     }
 }
 
 /// 不可信根负例：root2.pem 不在 SM2 链的信任锚内 → 握手必须失败。
 #[test]
-fn gm_webpki_untrusted_root_rejected() {
+fn sm_webpki_untrusted_root_rejected() {
     let mut roots = RootCertStore::empty();
     roots.add(cert("root2.pem")).expect("root2");
     for suite in sm_suite_cases() {
@@ -266,7 +266,7 @@ fn gm_webpki_untrusted_root_rejected() {
             .unwrap()
             .with_root_certificates(roots.clone())
             .with_no_client_auth();
-        let err = common::expect_handshake_failure(gm_server_config(suite), client_cfg);
+        let err = common::expect_handshake_failure(sm_server_config(suite), client_cfg);
         assert!(
             matches!(err, rustls::Error::InvalidCertificate(_)),
             "{:?}: expected InvalidCertificate, got {err:?}",
@@ -278,7 +278,7 @@ fn gm_webpki_untrusted_root_rejected() {
 /// mTLS：SM2 客户端证书（sm2_client_leaf，client_root 锚）+ 客户端
 /// CertificateVerify（sm2sig_sm3，握手 ID）。
 #[test]
-fn gm_mtls_sm2_client_auth() {
+fn sm_mtls_sm2_client_auth() {
     for suite in sm_suite_cases() {
         let provider = common::ferritls_pinned(suite, CURVESM2_GROUP);
         let mut client_roots = RootCertStore::empty();
@@ -344,12 +344,12 @@ impl KeyLog for CaptureLog {
 /// KeyLog：SM 套件 extract_keys 恒 Err，但 key log 由 rustls 直供原始
 /// traffic secret——两套件均产生全部 5 个 label（CCM 同款事实守护）。
 #[test]
-fn gm_keylog_works_despite_extract_keys_err() {
+fn sm_keylog_works_despite_extract_keys_err() {
     for suite in sm_suite_cases() {
         let log = Arc::new(CaptureLog::default());
-        let mut client_cfg = gm_client_config(suite);
+        let mut client_cfg = sm_client_config(suite);
         client_cfg.key_log = log.clone();
-        common::handshake_ping_pong(gm_server_config(suite), client_cfg, suite.suite())
+        common::handshake_ping_pong(sm_server_config(suite), client_cfg, suite.suite())
             .unwrap_or_else(|e| panic!("{:?}: handshake: {e}", suite.suite()));
         let labels: HashSet<String> = log
             .0
@@ -377,11 +377,11 @@ fn gm_keylog_works_despite_extract_keys_err() {
 /// 会话恢复：两 SM 套件各自 Full → Resumed（PSK binder/恢复密钥调度
 /// 走 HMAC-SM3 HKDF）。
 #[test]
-fn gm_session_resumption_both_suites() {
+fn sm_session_resumption_both_suites() {
     for suite in sm_suite_cases() {
-        let mut server_cfg = gm_server_config(suite);
+        let mut server_cfg = sm_server_config(suite);
         server_cfg.ticketer = rustls::crypto::ring::Ticketer::new().expect("ticketer");
-        let mut client_cfg = gm_client_config(suite);
+        let mut client_cfg = sm_client_config(suite);
         client_cfg.resumption = rustls::client::Resumption::in_memory_sessions(16);
 
         common::handshake_ping_pong_with(
@@ -417,19 +417,19 @@ fn gm_session_resumption_both_suites() {
 /// `can_resume_from` 只比较哈希。GCM ticket → CCM 服务器会安全地退回
 /// Full，而不是 Resumed；本测试锁定这一事实，避免文档再次写成“可互恢复”。
 #[test]
-fn gm_cross_suite_resumption_falls_back_to_full() {
+fn sm_cross_suite_resumption_falls_back_to_full() {
     let gcm = tls13_sm4_gcm_sm3();
     let ccm = tls13_sm4_ccm_sm3();
     let ticketer = rustls::crypto::ring::Ticketer::new().expect("ticketer");
 
-    let mut gcm_server = gm_server_config(gcm);
+    let mut gcm_server = sm_server_config(gcm);
     gcm_server.ticketer = ticketer.clone();
-    let mut gcm_server_control = gm_server_config(gcm);
+    let mut gcm_server_control = sm_server_config(gcm);
     gcm_server_control.ticketer = ticketer.clone();
-    let mut ccm_server = gm_server_config(ccm);
+    let mut ccm_server = sm_server_config(ccm);
     ccm_server.ticketer = ticketer;
 
-    let mut client = gm_client_config(gcm);
+    let mut client = sm_client_config(gcm);
     client.resumption = rustls::client::Resumption::in_memory_sessions(16);
     common::handshake_ping_pong_with(
         gcm_server,
@@ -469,7 +469,7 @@ fn gm_cross_suite_resumption_falls_back_to_full() {
 
     // 第二个 client 使用 CCM provider，但共享第一个 client 的 ticket
     // store（Resumption::clone 共享 Arc<ClientSessionStore>）。
-    let mut client2 = gm_client_config(ccm);
+    let mut client2 = sm_client_config(ccm);
     client2.resumption = client.resumption.clone();
     common::handshake_ping_pong_with(
         ccm_server,
@@ -495,11 +495,11 @@ fn gm_cross_suite_resumption_falls_back_to_full() {
 
 /// 门禁：fips provider 与 SM 钉扎对端无公共套件（双向）。
 #[test]
-fn gm_fips_provider_has_no_sm_surface() {
+fn sm_fips_provider_has_no_sm_surface() {
     for suite in sm_suite_cases() {
         // fips 客户端 ↔ SM 服务端。
         let fips_client = common::client_config(ferritls_rustls::fips_mode_provider());
-        let err = common::expect_handshake_failure(gm_server_config(suite), fips_client);
+        let err = common::expect_handshake_failure(sm_server_config(suite), fips_client);
         assert!(
             matches!(err, rustls::Error::PeerIncompatible(_)),
             "{:?}: fips client expected PeerIncompatible, got {err:?}",
@@ -508,7 +508,7 @@ fn gm_fips_provider_has_no_sm_surface() {
         // SM 客户端 ↔ fips 服务端（P-256 证书）。
         let fips_server = common::server_config(ferritls_rustls::fips_mode_provider())
             .expect("fips server config");
-        let err = common::expect_handshake_failure(fips_server, gm_client_config(suite));
+        let err = common::expect_handshake_failure(fips_server, sm_client_config(suite));
         assert!(
             matches!(err, rustls::Error::PeerIncompatible(_)),
             "{:?}: fips server expected PeerIncompatible, got {err:?}",
@@ -520,7 +520,7 @@ fn gm_fips_provider_has_no_sm_surface() {
 /// SM 套件仅 TLS 1.3：TLS 1.2-only 客户端配置构建即拒绝（无可用
 /// 套件）；curveSM2 不进入 TLS 1.2 supported_groups。
 #[test]
-fn gm_suites_tls13_only() {
+fn sm_suites_tls13_only() {
     for suite in sm_suite_cases() {
         let provider = common::ferritls_pinned(suite, CURVESM2_GROUP);
         assert!(
@@ -535,11 +535,11 @@ fn gm_suites_tls13_only() {
 /// dangerous_extract_secrets 对 SM 套件恒 Err（extract_keys 无 SM4
 /// 变体；端到端，同 session.rs CCM 契约）。
 #[test]
-fn gm_extract_secrets_unsupported() {
+fn sm_extract_secrets_unsupported() {
     for suite in sm_suite_cases() {
-        let mut client_cfg = gm_client_config(suite);
+        let mut client_cfg = sm_client_config(suite);
         client_cfg.enable_secret_extraction = true;
-        let mut server_cfg = gm_server_config(suite);
+        let mut server_cfg = sm_server_config(suite);
         server_cfg.enable_secret_extraction = true;
 
         let (mut server_io, mut client_io) = common::raw_tcp_pair();
@@ -573,7 +573,7 @@ fn gm_extract_secrets_unsupported() {
 /// 命名 TLS 1.2 签名方案）。
 #[cfg(feature = "tls12")]
 #[test]
-fn gm_sm2_key_rejected_for_tls12_server_auth() {
+fn sm_sm2_key_rejected_for_tls12_server_auth() {
     let suite = ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256();
     let provider = common::ferritls_pinned(suite, ferritls_rustls::kx::SECP256R1_GROUP);
     let server_cfg =

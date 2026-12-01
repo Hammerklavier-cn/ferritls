@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", feature = "gm", not(feature = "fips")))]
+#![cfg(all(target_os = "linux", feature = "sm", not(feature = "fips")))]
 
 //! RFC 8998 SM 套件的 Tongsuo 握手仲裁（M9.4）。
 //!
@@ -16,10 +16,10 @@
 //! 锚）；Tongsuo 客户端走 -CAfile 校验。
 //!
 //! **门控**：`FERRITLS_TONGSUO` 环境变量指向 Tongsuo 的 openssl
-//! 二进制（源码构建：`./config no-shared && make`，见 docs/GM.md
+//! 二进制（源码构建：`./config no-shared && make`，见 docs/SM.md
 //! §5.2）；未设置或不存在时**显式跳过**（eprintln notice，不是静默
 //! 降级）。CI 不含 Tongsuo 腿（构建预算超 medium 档，ROADMAP M9.4
-//! 记录覆盖缺口）；本地仲裁命令见 docs/GM.md。
+//! 记录覆盖缺口）；本地仲裁命令见 docs/SM.md。
 //!
 //! CLI 形态（OpenSSL 兼容）：TLS 1.3 套件经 `-ciphersuites` 指定
 //! （`-cipher` 是 TLS 1.2 面）；`-groups curveSM2` 钉扎密钥交换组。
@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, ServerConnection, SupportedCipherSuite};
 
-use ferritls_rustls::gm::{CURVESM2_GROUP, tls13_sm4_ccm_sm3, tls13_sm4_gcm_sm3};
+use ferritls_rustls::sm::{CURVESM2_GROUP, tls13_sm4_ccm_sm3, tls13_sm4_gcm_sm3};
 
 const CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/certs");
 
@@ -57,7 +57,7 @@ macro_rules! require_tongsuo {
             None => {
                 eprintln!(
                     "[tongsuo] FERRITLS_TONGSUO unset or binary missing — \
-                     skipping Tongsuo arbitration (see docs/GM.md §5.2)"
+                     skipping Tongsuo arbitration (see docs/SM.md §5.2)"
                 );
                 return;
             }
