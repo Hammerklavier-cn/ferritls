@@ -385,7 +385,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "ferritls-backend-x86_64"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "criterion",
  "ferritls-core",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "ferritls-core"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "criterion",
  "elliptic-curve",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "ferritls-interop"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "criterion",
  "ctor",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "ferritls-rustls"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "ctor",
  "ferritls-backend-x86_64",
