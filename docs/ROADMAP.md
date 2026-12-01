@@ -26,6 +26,7 @@
 | CI 迁移 | GitHub Actions → Codeberg/Forgejo Actions（`.forgejo/workflows/ci.yml`）；只保留 Linux x86_64，Windows/macOS 退出 CI；按 `codeberg-tiny`/`small`/`medium` 硬限制分配 job | 完成（2026-11-06） |
 | CI 迁移首轮修正 | 托管 runner 无 SHA-NI → Ni 腿按 `/proc/cpuinfo` 显式跳过；`test-avx`/`test-variants` 固定 medium；artifact 改用 Forgejo 补丁版 upload-artifact（上游 v4 报 GHES 错误）；`cargo-semver-checks` 改预编译安装（源码编译超时） | 完成（2026-11-06） |
 | CI 测试拆分 | `test-variants` 拆为 `test-scalar` / `test-ni` / `bench-build`，各自独占 runner，避免同一 runner 连续编译标量、默认/Ni、bench 三套配置超过 10 分钟 | 完成（2026-11-08） |
+| CI 迁回 GitHub | Codeberg/Forgejo Actions → GitHub Actions（`.github/workflows/ci.yml`）；恢复 Dependabot 与 GitHub Environments 发布批准；只保留 Linux x86_64 | 完成（2026-12-02） |
 | M8 余项 | TLS 1.2 / aarch64 后端；候选 X448 / P-521 / Ed448 | **未排期** |
 | rustls 0.24 双线（0.10 线） | 0.24.0-dev.3 预适配：0.9/0.10 双发布线、core RSA 公钥 accessor、真 ticketer、全量 interop/CI/基准 | **进行中**：P0–P3 完成（适配层+全量 interop/69 用例+基准/`rustls-024` 基线），P4 见 `docs/RUSTLS-024.md` |
 

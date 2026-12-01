@@ -18,7 +18,7 @@ edition = "2024"
 # CI 的 msrv job 按此版本钉定门禁；调低前先实测。
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
-repository = "https://codeberg.org/Hammerklavier/ferritls"
+repository = "https://github.com/Hammerklavier-cn/ferritls"
 keywords = ["tls", "rustls", "cryptography", "crypto", "fips"]
 categories = ["cryptography", "network-programming"]
 authors = [
@@ -48,9 +48,9 @@ zeroize = { version = "1", default-features = false }
 # 安装钩子（纯测试基础设施，不进入 FIPS 边界，见 AGENTS.md §6.1）。
 ctor = "1"
 
-# 测试以运行时间优先：CI 的 10 分钟预算里测试执行占大头，opt-level=1 +
-# 单 codegen unit 明显缩短密码学测试的实际运行时间；编译略慢，由
-# codeberg-medium 档吸收（见 AGENTS.md §6.4）。
+# 测试以运行时间优先：CI 里测试执行占大头，opt-level=1 + 单 codegen
+# unit 明显缩短密码学测试的实际运行时间；编译略慢，由 GitHub 托管
+# runner 的并行 job 吸收（见 AGENTS.md §6.4）。
 [profile.test]
 opt-level = 1
 codegen-units = 1
