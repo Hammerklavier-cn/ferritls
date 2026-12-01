@@ -2,8 +2,8 @@
 
 > 状态：M9.1（SM3 + HMAC/HKDF-SM3）、M9.2（SM4 + SM4-GCM/CCM）
 > 完成（2026-11-27）、M9.3（SM2 曲线/ECDH/签名/装载）完成
-> （2026-11-30）；M9.4 已规划未实施。里程碑出口条件与完成记录在
-> `docs/ROADMAP.md`。
+> （2026-11-30）、M9.4（RFC 8998 适配层 + Tongsuo 握手仲裁）完成
+> （2026-12-01）。里程碑出口条件与完成记录在 `docs/ROADMAP.md`。
 > 本文件是国密方向的权威事实记录——修订实现前先读本文件与
 > AGENTS.md §5（AGENTS.md 规则 9：文档先行）。
 
@@ -71,9 +71,14 @@ README/文档措辞不得暗示任何合规背书。
   - 握手 CertificateVerify：`"TLSv1.3+GM+Cipher+Suite"`（21 字节）
   - 证书链验证（Certificate 消息内证书签名）：`"1234567812345678"`
     （16 字节，GM/T 0009-2012 默认 ID）
-  - core 签名 API 显式接收 ID 参数；适配层 Signer 用前者、webpki
-    验证算法用后者。CA 可能用其他 ID 签证书（RFC 提示 SHOULD 自行
-    确认）——本实现证书验证固定默认 ID，与 OpenSSL/Tongsuo 一致。
+  - core 签名 API 显式接收 ID 参数；适配层 Signer 固定前者。
+    **验证侧（M9.4 实施决策）**：rustls 的 webpki 链校验与
+    `verify_tls13_signature` **共用同一 SignatureVerificationAlgorithm**
+    （trait 无上下文参数），双 ID 无法按上下文区分——`Sm2SigSm3`
+    验证器依次尝试两个 ID（先握手 ID 后证书 ID）。两类消息结构不同
+    （转录 vs TBS DER），双 ID 接受不构成跨上下文伪造面。
+  - CA 可能用其他 ID 签证书（RFC 提示 SHOULD 自行确认）——本实现
+    只接受上述两个 ID。
 - **密钥交换 = SM2 曲线上的普通 ECDHE**（§3.4）：共享秘密取 x
   坐标，同 P-256 形态；**不是** GB/T 32918.3 的 SM2 密钥交换协议。
 - SM2 签名：ZA = SM3(ENTL‖ID‖a‖b‖Gx‖Gy‖Px‖Py)，e = SM3(ZA‖M)；
@@ -130,6 +135,15 @@ README/文档措辞不得暗示任何合规背书。
     "command not supported"）。双 ID 交叉验证失败语义已实测。
 - **坑**：系统 openssl.cnf 的 `keyid:nonss` 选项被该构建拒绝——
   证书生成需 `-config /dev/null` 或专用最小配置。
+- **坑（2026-12-01 实测，M9.4）**：该构建 SM2 **默认签名 ID 为空**
+  （不是标准 `1234567812345678`）——`pkeyutl -sign` 不带 distid、
+  `req`/`x509` 不带 `-sigopt distid:` 的产物都按空 ID 计算 ZA。
+  证书生成必须显式 `-sigopt distid:1234567812345678`（再生成命令
+  见 interop tests/certs/README.md）；`openssl verify` 亦按空 ID
+  验证，对标准 ID 链报 certificate signature failure——证书签名
+  自检用 `pkeyutl -verify -rawin -digest sm3 -pkeyopt distid:...`
+  对提取的 TBS/签名/签发者公钥。M9.3 的签名交叉不受影响（当时
+  双侧均显式 distid）。
 - **不能做**：TLS 层 SM 套件握手（3.5.5 无 RFC 8998 套件；上游
   4.0 才合入，2026-03）；**SM2 普通 ECDH derive**（2026-11-30 实测：
   SM2 密钥类型无 exchange 操作，`pkeyutl -derive` 报 "operation not
@@ -137,11 +151,34 @@ README/文档措辞不得暗示任何合规背书。
   curveSM2 ECDH/点运算的独立仲裁改用第三方 `ecdsa` Python 库
   （任意曲线支持，`pip install ecdsa`；tools/gen_sm2_vectors.py）。
 
-### 5.2 Tongsuo（握手级仲裁，M9.4 前编译）
+### 5.2 Tongsuo（握手级仲裁，M9.4 已落地）
 
 RFC 8998 握手互操作的独立对手盘（自编译 OpenSSL 只能仲裁原语/
-证书层）。构建前置与 OpenSSL 同源（perl/make/cc）。M9.4 前落地，
-interop 测试 linux-gated（`openssl_tls12.rs` 模式）。
+证书层）。**构建记录（2026-12-01）**：
+
+- 版本 **8.4.0**；GitHub 直连本机不通，经镜像
+  `https://gh-proxy.com/https://github.com/Tongsuo-Project/Tongsuo/archive/refs/tags/8.4.0.tar.gz`
+  下载（codeload 断点续传亦不稳定）；Gitee 无匿名镜像。
+- 构建：`./config --prefix=/tmp/opencode/tongsuo-install no-shared
+  no-tests && make -j && make install_sw`（约 3 分钟，perl/make/cc
+  与 OpenSSL 同源）；产物 `/tmp/opencode/tongsuo-install/bin/openssl`
+  （`version` 显示 Tongsuo 8.4.0 / OpenSSL 3.0.3 兼容层）。
+- 能力实测：`-ciphersuites TLS_SM4_GCM_SM3:TLS_SM4_CCM_SM3` 可用；
+  SM2 曲线在 `ecparam -list_curves`；`s_server`/`s_client` 支持
+  `-groups curveSM2`。
+- **CLI 形态**：TLS 1.3 套件经 `-ciphersuites`（`-cipher` 是
+  TLS 1.2 面）；`s_server -www` 对任何请求回 HTTP 状态页（含
+  `Cipher is <套件名>`，仲裁断言锚）；`s_client -CAfile` 走真实链
+  校验。**不要加 `-naccept 1`**——就绪探测的 TCP 连接会消耗 accept
+  计数导致服务端提前退出。
+- 仲裁测试：`crates/ferritls-interop/tests/tongsuo.rs`（linux + gm +
+  非 fips 门控），`FERRITLS_TONGSUO=<二进制路径>` 启用，未设置显式
+  跳过。本地命令：
+  `FERRITLS_TONGSUO=/tmp/opencode/tongsuo-install/bin/openssl cargo test -p ferritls-interop --features gm --test tongsuo`。
+  两套件 × 双向 8/8 稳定（测试串行锁防 free_port 竞态）。
+- **CI 不含 Tongsuo 腿**：源码构建 + Rust 编译超 medium 档预算
+  （AGENTS §6.4）——CI 的 gm 互操作腿只跑自互操作矩阵，Tongsuo
+  仲裁为本地/发布前验证项，覆盖缺口在此显式记录。
 
 ## 6. 里程碑拆分（出口条件详见 ROADMAP）
 
@@ -150,7 +187,7 @@ interop 测试 linux-gated（`openssl_tls12.rs` 模式）。
 | M9.1 | SM3 + HMAC-SM3 + HKDF-SM3（core，`gm` feature） | 完成 2026-11-27 |
 | M9.2 | SM4 + SM4-GCM/CCM（GCM 引擎按 `CcmAes` 先例泛化；不预写 ops trait） | 完成 2026-11-27 |
 | M9.3 | SM2 曲线/ECDH/签名/密钥装载（随机 k + 盲化设计说明） | 完成 2026-11-30 |
-| M9.4 | 适配层 RFC 8998 集成 + Tongsuo 握手仲裁 + SM2 证书链 + CI 扩腿 | 未实施 |
+| M9.4 | 适配层 RFC 8998 集成 + Tongsuo 握手仲裁 + SM2 证书链 + CI 扩腿 | 完成 2026-12-01 |
 
 **M9.3 门控例外（2026-11-30 决策）**：`der.rs` 的 SM2 曲线 OID
 常量、`ParsedPrivateKey::Sm2` 变体与解析分派**不**随 gm 门控——

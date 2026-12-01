@@ -201,6 +201,28 @@ jobs:
       - run: cargo test --locked -p ferritls-core --features gm
       - run: cargo test --locked -p ferritls-core --no-default-features --features gm
 
+  test-gm-interop:
+    # 国密适配层 + 互操作腿（M9.4）：ferritls-rustls/ferritls-interop 的
+    # gm feature（RFC 8998 套件装配 + 自互操作矩阵 + SM2 证书链）。
+    # Tongsuo 仲裁不在 CI（源码构建预算超 medium 档）——tongsuo.rs 在
+    # FERRITLS_TONGSUO 未设置时显式跳过；本地仲裁见 docs/GM.md §5.2。
+    # 与 test-gm（core-only）分 job：interop 拉 ring/reqwest/openssl
+    # dev-deps，编译量叠加会超 10 分钟（AGENTS §6.4）。
+    runs-on: codeberg-medium
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          ref: ${{ forgejo.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || forgejo.ref }}
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal \
+                --default-toolchain stable --component clippy
+          echo "$HOME/.cargo/bin" >> "$FORGEJO_PATH"
+      - run: cargo clippy --locked -p ferritls-rustls -p ferritls-interop --all-targets --features ferritls-interop/gm -- -D warnings
+      - run: cargo test --locked -p ferritls-rustls --features gm
+      - run: cargo test --locked -p ferritls-interop --features gm
+
   bench-build:
     # bench 编译冒烟（防止基准腐化；实际测量在本地/按需进行）。
     # bench profile 与 test profile 是两次独立编译，必须单独占一个 runner。
@@ -434,7 +456,7 @@ jobs:
   # v* tag。单次 `cargo publish` 按依赖拓扑发布 workspace（core →
   # backend → rustls；interop 为 publish=false，自动跳过）。
   publish:
-    needs: [fmt, clippy, test, test-scalar, test-ni, bench-build, test-avx, msrv, fuzz, deny, audit, docs]
+    needs: [fmt, clippy, test, test-scalar, test-ni, bench-build, test-avx, msrv, fuzz, deny, audit, docs, test-gm, test-gm-interop]
     if: startsWith(forgejo.ref, 'refs/tags/v') || (forgejo.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: codeberg-medium
     steps:

@@ -19,11 +19,25 @@ pub fn default_provider() -> CryptoProvider {
     let mut cipher_suites = crate::cipher::all_tls13_suites();
     #[cfg(feature = "tls12")]
     cipher_suites.extend(crate::tls12::all_tls12_suites());
+    // RFC 8998 SM 套件（M9.4）：双门控——gm 开且 fips 关；追加在
+    // 偏好序末尾（RFC 8998 非 IETF 背书）。批准模式清单永不 SM。
+    #[cfg(all(feature = "gm", not(feature = "fips")))]
+    cipher_suites.extend(crate::gm::gm_tls13_suites());
+
+    #[cfg_attr(not(all(feature = "gm", not(feature = "fips"))), allow(unused_mut))]
+    let mut kx_groups = crate::kx::ALL_KX_GROUPS.to_vec();
+    #[cfg(all(feature = "gm", not(feature = "fips")))]
+    kx_groups.push(crate::gm::CURVESM2_GROUP);
+
+    #[cfg(all(feature = "gm", not(feature = "fips")))]
+    let signature_verification_algorithms = crate::gm::GM_SUPPORTED_ALGORITHMS;
+    #[cfg(not(all(feature = "gm", not(feature = "fips"))))]
+    let signature_verification_algorithms = crate::verify::SUPPORTED_ALGORITHMS;
 
     CryptoProvider {
         cipher_suites,
-        kx_groups: crate::kx::ALL_KX_GROUPS.to_vec(),
-        signature_verification_algorithms: crate::verify::SUPPORTED_ALGORITHMS,
+        kx_groups,
+        signature_verification_algorithms,
         secure_random: crate::random::SYSTEM_RANDOM,
         key_provider: crate::sign::KEY_LOADER,
     }

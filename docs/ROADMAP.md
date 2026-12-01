@@ -31,7 +31,7 @@
 | M9.1 | 国密 SM3 + HMAC/HKDF-SM3（`gm` feature，见 docs/GM.md） | 完成（2026-11-27） |
 | M9.2 | 国密 SM4 + SM4-GCM/CCM（GCM 引擎泛化） | 完成（2026-11-27） |
 | M9.3 | 国密 SM2 曲线/ECDH/签名/密钥装载（core，`gm` feature） | 完成（2026-11-30） |
-| M9.4 | RFC 8998 适配层集成 + Tongsuo 握手仲裁 | 已规划未实施 |
+| M9.4 | RFC 8998 适配层集成 + Tongsuo 握手仲裁 | 完成（2026-12-01） |
 
 ## 测试完备性轮（完成 2026-11-05）
 
@@ -568,10 +568,91 @@ workspace 默认/all-features、core/rustls fips 全绿（既有测试一行
 （gm 标量）绿；criterion ecdh/sign `pre-sm2fix` 基线对比 16 项全部
 −1.44%…+0.18%（噪声带，等点修复无性能回归）。
 
-### M9.4（未实施；动手前按 GM.md §6 细化出口条件）
+### M9.4 — RFC 8998 适配层集成 + Tongsuo 握手仲裁（出口条件，动手前钉死）
 
-M9.4 适配层集成（双 ID、extract_keys 恒 Err、quic None）+ Tongsuo
-握手仲裁 + SM2 证书链 + CI 扩腿。
+**已核实的 rustls 0.23.46 补充事实（本地源码逐行，修订 GM.md §2）**：
+
+- `SignatureScheme::algorithm()` 对 `Unknown(0x0708)` 返回 **None**
+  （match 只认命名变体，`_ => None`）——GM.md 旧记"签名字节 8 →
+  ED448"有误。影响面：客户端 `schemes.retain(algorithm().is_some())`
+  仅在 provider 无 TLS 1.3 套件时触发（我们提供，无影响）；
+  `verify_tls12_signature` 拒绝 algorithm()=None 的 scheme，但 SM2
+  仅 TLS 1.3——`verify_tls13_signature` 只查 `supported_in_tls13`
+  （0x0708 通过）✓。
+- `NamedGroup::Unknown(0x0029).key_exchange_algorithm()` = ECDHE
+  （0x29 不在 0x100..0x200 DHE 区间）✓。
+- TLS 1.3 `usable_for_signature_algorithm` 恒 true；
+  `SigningKey::algorithm()` 返回 `SignatureAlgorithm::Unknown(8)`
+  使 TLS 1.2 套件过滤（`scheme.algorithm() == Some(sig_alg)`）自然
+  拒绝 SM2 密钥 ✓。
+- `Tls13CipherSuite::can_resume_from` 比较 `hash.algorithm()`：
+  SM3 = `HashAlgorithm::Unknown(7)` 两套件一致 → SM4-GCM_SM3 ↔
+  SM4-CCM_SM3 可互相恢复；HRR 转录哈希一致性同式 ✓。
+- 客户端 signature_algorithms 来自 `mapping` 键表——SCHEME_MAP 加
+  `Unknown(0x0708)` 项即自动 offer ✓。
+
+**出口条件**：
+
+1. 适配层（ferritls-rustls，全部 `#[cfg(feature = "gm")]`；装配双门控
+   `cfg(all(gm, not(fips)))` + FIPS 独立清单）：
+   - cipher.rs：`Sm3Hash`（Unknown(7)）+ `HmacSm3Impl` +
+     `HkdfUsingHmac`；`Sm4GcmAead`/`Sm4CcmAead`（key_len 16、
+     **extract_keys 恒 Err**——ConnectionTrafficSecrets 无 SM4 变体、
+     **quic: None**——RFC 8998 DTLS-OK=No）；套件静态
+     `Unknown(0x00C6)`/`Unknown(0x00C7)`；confidentiality_limit 取
+     AES-GCM/CCM 同值（1<<24 / 1<<23；SM4 同 128-bit 块形态，
+     draft-irtf-aead-limits 无 SM4 条目，保守同界并记录）；
+   - kx.rs：`CurveSm2`（Unknown(0x0029)，`usable_for_version` 仅
+     TLS 1.3——RFC 8998 §3.1 MUST NOT 旧版本）；
+   - verify.rs：`Sm2SigSm3` 验证算法（**ID_DEFAULT**，alg id 字节按
+     GM.md §4 实测）+ gm 扩展清单；
+   - sign.rs：`Sm2Key`/`Sm2Signer`（**ID_TLS13**，scheme
+     Unknown(0x0708)）；KeyLoader Sm2 臂：cfg(all(gm,not(fips)))
+     真实装配，其余组合显式错误；
+   - provider.rs：default_provider 追加 SM 套件（偏好序末尾）+
+     curveSM2 + gm 验证集；fips_mode_provider 永不 SM。
+2. **Tongsuo 握手仲裁**：8.4.0 源码静态构建（no-shared）；CLI
+   `s_server`/`s_client` 子进程仲裁（openssl crate 链接系统库无法
+   指向 Tongsuo）；linux + gm + `FERRITLS_TONGSUO` 门控（缺二进制
+   显式跳过）；**两套件 × 双向**（ferritls 客户端 ↔ Tongsuo 服务端、
+   Tongsuo 客户端 ↔ ferritls 服务端），SM2 证书链 + curveSM2。
+   CI 不含 Tongsuo 腿（构建预算超 medium 档）——覆盖缺口显式记录
+   （GM.md 风险登记退路）。
+3. SM2 证书链：自编译 OpenSSL 生成 root→leaf（SM2-with-SM3，默认
+   ID 签发），落 interop tests/certs/ + README 再生成命令；webpki
+   真实链校验经 ferritls 验证算法。
+4. 测试：rustls api.rs gm 清单断言 + 单元测试（SM3/HMAC-SM3 KAT、
+   extract_keys Err、SM 记录往返）；interop `tests/gm.rs` 自互操作
+   矩阵（两套件 × 双向 + SM2 链校验 + keylog + fips 拒绝 + TLS 1.2
+   拒绝）+ `tests/tongsuo.rs` 仲裁；interop 增加 `gm` 转发 feature。
+5. 门：gm simd/标量双腿绿；**默认/fips 构建零影响（既有测试一行
+   不改）**；clippy 三配置/fmt/rustdoc 双配置/MSRV 1.88 绿；纯新增
+   无热路径重构，免基准门。
+6. CI：test-gm 保持 core-only；新增 `test-gm-interop` job（medium，
+   rustls + interop 的 gm 腿）。
+7. 文档同步：GM.md（状态+事实修订+Tongsuo 构建记录）、ROADMAP、
+   AGENTS（§4 事实/§6 布局/§9 注记）、ARCHITECTURE、lib.rs 模块表、
+   README 中英、VECTOR-PROVENANCE（证书来源）。
+
+**完成记录（2026-12-01）**：`ferritls-rustls/src/gm.rs`（Sm3Hash/
+HmacSm3Impl/HkdfUsingHmac、Sm4GcmAead/Sm4CcmAead、两套件静态
+Unknown(0x00C6/0x00C7)、CurveSm2 组、Sm2SigSm3 双 ID 验证器、
+Sm2Key/Sm2Signer 握手 ID、GM 扩展清单）；provider 双门控装配
+（`cfg(all(gm, not(fips)))`）；KeyLoader Sm2 臂真实装配；interop
+`gm`/`fips` 转发 feature。**实施中发现并记录**：rustls 链校验与
+CertificateVerify 共用验证算法 → 双 ID 验证器依次尝试（GM.md §3
+决策）；自编译 OpenSSL SM2 默认空 ID → 证书链显式 `-sigopt distid`
+重生成（certs/README.md）；`SignatureScheme::algorithm()` 对
+Unknown 返回 None（GM.md §2 旧记修订）。Tongsuo 8.4.0 源码构建
+（gh-proxy 镜像）+ tongsuo.rs 双向仲裁 **8/8 稳定**（两套件 ×
+双向；stderr 先 kill 再读、-naccept 坑、SERIAL 锁三处实测修复）。
+测试：rustls gm lib 32 + api 24 绿；interop gm 9 测试 + tongsuo 2
+测试绿；gm simd/标量（core/rustls/interop）、workspace 默认/
+all-features（gm+fips 门控空编译）、core/rustls fips 全绿（既有
+测试除 gm 感知计数断言外零改动）；clippy 三配置/fmt/rustdoc 双配置
+（-D warnings）/MSRV 1.88 绿。CI：新增 test-gm-interop job（medium），
+publish needs 补 test-gm/test-gm-interop；Tongsuo 腿不在 CI（预算，
+覆盖缺口显式记录）。
 
 ## 已知问题
 

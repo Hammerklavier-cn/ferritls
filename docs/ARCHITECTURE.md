@@ -64,6 +64,7 @@
 | `secure_random` | `random::SystemRandom` → core `entropy`/`drbg` | 批准模式走 DRBG |
 | `key_provider` | `sign::KeyLoader` → core `der` + `sign::*Key` | 5 字段中容易漏的一个 |
 | `rustls::sign::{SigningKey,Signer}` | `sign::{EcdsaP256Key,…}` | `sign()` 输入未哈希消息 |
+| RFC 8998 SM 面（`gm` feature，M9.4） | `gm::{tls13_sm4_gcm_sm3,tls13_sm4_ccm_sm3,CurveSm2,Sm2Key,Sm2SigSm3}` | 码点经 `Unknown(u16)`（0x00C6/0x00C7/0x0708/0x0029）；SM3 = `HashAlgorithm::Unknown(7)`；extract_keys 恒 Err、quic None；双 ID 验证器（链校验与 CertificateVerify 共用算法，依次试 ID_TLS13/ID_DEFAULT）；装配双门控 `cfg(all(gm, not(fips)))`，详见 docs/GM.md |
 
 ## 3. TLS 1.3 数据流
 

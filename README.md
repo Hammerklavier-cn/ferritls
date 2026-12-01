@@ -22,12 +22,13 @@ cmake, slow builds) and the unmaintained `rustls-rustcrypto`.
 - **QUIC** packet protection (RFC 9001) for the GCM and ChaCha suites
 - **Approved mode** (`fips` feature): NIST-approved algorithms only,
   SP 800-90A CTR-DRBG, power-on self-tests
-- **ShangMi primitives** (`gm` feature in `ferritls-core`, default off):
-  SM3 / HMAC-SM3 / HKDF-SM3 (GB/T 32905), SM4 / SM4-GCM / SM4-CCM
-  (GB/T 32907, RFC 8998 AEAD) and SM2 curve / ECDH / signatures /
-  PKCS#8 loading (GB/T 32918, RFC 8998); RFC 8998 TLS 1.3 suite
-  assembly is planned — see `docs/GM.md`. Not FIPS-approved; RFC 8998
-  is an informational, non-IETF-endorsed profile
+- **ShangMi (RFC 8998)** (`gm` feature, default off): SM3 / HMAC-SM3 /
+  HKDF-SM3 (GB/T 32905), SM4 / SM4-GCM / SM4-CCM (GB/T 32907), SM2
+  curve / ECDH / signatures / PKCS#8 loading (GB/T 32918), and the
+  `TLS_SM4_GCM_SM3` / `TLS_SM4_CCM_SM3` TLS 1.3 suites with curveSM2
+  and sm2sig_sm3 in the default provider — see `docs/GM.md`. Not
+  FIPS-approved (never in approved mode); RFC 8998 is an
+  informational, non-IETF-endorsed profile
 - Optional **x86_64 hardware backend** (AES-NI / SHA-NI):
   [`ferritls-backend-x86_64`](https://crates.io/crates/ferritls-backend-x86_64),
   a separate crate registered at runtime (outside the FIPS boundary)

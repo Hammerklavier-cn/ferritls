@@ -90,6 +90,15 @@
 //! RSA-PSS and RSA PKCS#1 v1.5 (SHA-256/384/512), Ed25519 (default
 //! mode only — EdDSA is not a FIPS-approved signature algorithm).
 //!
+//! **ShangMi / RFC 8998 (`gm` feature, default off)** — the `gm`
+//! module adds `TLS_SM4_GCM_SM3` (0x00C6) and `TLS_SM4_CCM_SM3`
+//! (0x00C7) to the default provider, with the curveSM2 group
+//! (0x0029) and the sm2sig_sm3 scheme (0x0708). TLS 1.3 only; never
+//! in approved mode (double-gated `cfg(all(gm, not(fips)))`);
+//! `extract_keys` always errors (no SM4 traffic-secrets variant) and
+//! `quic: None`. See `docs/GM.md` for the dual-ID semantics and
+//! arbitration setup.
+//!
 //! **TLS 1.2 suites (`tls12` feature, default)** — [`tls12`] provides
 //! ten ECDHE AEAD suites (AES-GCM×4, ChaCha20-Poly1305×2, AES-CCM×4;
 //! approved subset = GCM×4 + CCM M=16×2) together with the TLS 1.2
@@ -207,6 +216,7 @@
 //! |---|---|
 //! | [`provider`] | [`default_provider`] / [`fips_mode_provider`] assembly |
 //! | [`cipher`] | TLS 1.3 suite adapters (AEAD, hash, HKDF, QUIC wiring) |
+//! | `gm` | RFC 8998 ShangMi suites (`gm` feature, default off) |
 //! | [`kx`] | `SupportedKxGroup` adapters (ECDH, ML-KEM, hybrid) |
 //! | [`verify`] | webpki signature-verification algorithms |
 //! | [`sign`] | `SigningKey`/`Signer` adapters and the rustls key provider |
@@ -217,6 +227,8 @@
 #![forbid(unsafe_code)]
 
 pub mod cipher;
+#[cfg(feature = "gm")]
+pub mod gm;
 pub mod kx;
 pub mod provider;
 pub mod quic;

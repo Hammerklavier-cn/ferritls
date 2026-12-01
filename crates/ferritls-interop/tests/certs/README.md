@@ -21,6 +21,8 @@ CSR、.srl 序号文件不留存（丢弃后无法延签，重新生成整链即
 | Ed25519 | `ed25519_root`/`ed25519_int`/`ed25519_leaf` | Ed25519（`webpki_ed25519_*`） |
 | P-384 | `p384_root`/`p384_int`/`p384_leaf` | ECDSA P-384/SHA-384（`webpki_p384_*`） |
 | 客户端链 | `client_root`/`client_leaf` | mTLS 客户端认证（mtls.rs；EKU clientAuth） |
+| SM2（M9.4） | `sm2_root`/`sm2_int`/`sm2_leaf` | RFC 8998 SM 套件（gm.rs/tongsuo.rs；SM2-with-SM3） |
+| SM2 客户端链 | `sm2_client_root`/`sm2_client_leaf` | SM2 mTLS（gm.rs；EKU clientAuth） |
 | 无关根 | `root2.pem` | 「不可信根」负例 |
 
 客户端链 profile：`client_root` 自签（`CA:TRUE, pathlen:0` +
@@ -102,4 +104,57 @@ rm -f *.srl
 
 ```bash
 openssl verify -CAfile ed25519_root.pem -untrusted ed25519_int.pem ed25519_leaf.pem
+```
+
+## SM2 链再生成（M9.4，自编译 OpenSSL 3.5.5）
+
+**关键坑（2026-12-01 实测）**：本仓自编译 OpenSSL 3.5.5 的 SM2
+**默认签名 ID 为空**（不是标准的 `1234567812345678`）——不显式指定
+distid 生成的证书不符合 RFC 8998 §3.2.1，ferritls/Tongsuo 的标准 ID
+验证会拒绝。**每次签发必须显式 `-sigopt distid:1234567812345678`**
+（`req -x509` 与 `x509 -req` 均适用）。同理该构建的 `openssl verify`
+默认按空 ID 验证，对标准 ID 链会报 certificate signature failure——
+自检改用 `pkeyutl -verify -rawin -digest sm3 -pkeyopt
+distid:1234567812345678`（TBS/签名提取见 docs/GM.md §5.1）。
+环境：`LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64/`、
+`-config /dev/null`（系统 openssl.cnf 的 keyid 选项被拒）。
+
+```bash
+O=/usr/local/bin/openssl
+export LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64/
+D="distid:1234567812345678"
+# root（自签）
+$O ecparam -name SM2 -genkey -noout -out /tmp/sm2_root.key.pem
+$O req -x509 -new -key /tmp/sm2_root.key.pem -out sm2_root.pem \
+  -days 7300 -subj "/CN=ferritls test sm2 root" -config /dev/null -sigopt "$D" \
+  -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"
+# intermediate（root 签发）
+$O ecparam -name SM2 -genkey -noout -out /tmp/sm2_int.key.pem
+$O req -new -key /tmp/sm2_int.key.pem -config /dev/null \
+  -subj "/CN=ferritls test sm2 intermediate" -out /tmp/sm2_int.csr
+printf "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign\n" > /tmp/sm2_int.ext
+$O x509 -req -in /tmp/sm2_int.csr -CA sm2_root.pem -CAkey /tmp/sm2_root.key.pem \
+  -CAcreateserial -days 7300 -extfile /tmp/sm2_int.ext -sigopt "$D" -out sm2_int.pem
+# leaf（int 签发）+ PKCS#8 DER 私钥
+$O ecparam -name SM2 -genkey -noout -out /tmp/sm2_leaf.key.pem
+$O req -new -key /tmp/sm2_leaf.key.pem -subj "/CN=localhost" -config /dev/null -out /tmp/sm2_leaf.csr
+printf "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n" > /tmp/sm2_leaf.ext
+$O x509 -req -in /tmp/sm2_leaf.csr -CA sm2_int.pem -CAkey /tmp/sm2_int.key.pem \
+  -CAcreateserial -days 7300 -extfile /tmp/sm2_leaf.ext -sigopt "$D" -out sm2_leaf.pem
+$O pkcs8 -topk8 -nocrypt -in /tmp/sm2_leaf.key.pem -outform DER -out sm2_leaf.key.der
+# SM2 客户端链（mTLS；client_root 直签 leaf，EKU clientAuth，无 SAN）
+$O ecparam -name SM2 -genkey -noout -out /tmp/sm2_cl_root.key.pem
+$O req -x509 -new -key /tmp/sm2_cl_root.key.pem -out sm2_client_root.pem \
+  -days 7300 -subj "/CN=ferritls test sm2 client root" -config /dev/null -sigopt "$D" \
+  -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+  -addext "keyUsage=critical,keyCertSign"
+$O ecparam -name SM2 -genkey -noout -out /tmp/sm2_cl_leaf.key.pem
+$O req -new -key /tmp/sm2_cl_leaf.key.pem -config /dev/null \
+  -subj "/CN=ferritls test sm2 client" -out /tmp/sm2_cl_leaf.csr
+printf "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n" > /tmp/sm2_cl_leaf.ext
+$O x509 -req -in /tmp/sm2_cl_leaf.csr -CA sm2_client_root.pem -CAkey /tmp/sm2_cl_root.key.pem \
+  -CAcreateserial -days 7300 -extfile /tmp/sm2_cl_leaf.ext -sigopt "$D" -out sm2_client_leaf.pem
+$O pkcs8 -topk8 -nocrypt -in /tmp/sm2_cl_leaf.key.pem -outform DER -out sm2_client_leaf.key.der
+rm -f *.srl
 ```

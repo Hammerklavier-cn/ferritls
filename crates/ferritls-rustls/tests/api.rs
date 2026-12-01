@@ -131,9 +131,11 @@ fn kx_group_names_are_stable() {
 fn default_provider_smoke() {
     let p = ferritls_rustls::default_provider();
     assert!(!p.fips(), "认证前 fips() 必须为 false");
-    let expected = if cfg!(feature = "tls12") { 15 } else { 5 };
+    // gm（非 fips）追加 2 个 SM 套件与 curveSM2 组（M9.4）。
+    let gm_extra = usize::from(cfg!(all(feature = "gm", not(feature = "fips"))));
+    let expected = if cfg!(feature = "tls12") { 15 } else { 5 } + 2 * gm_extra;
     assert_eq!(p.cipher_suites.len(), expected);
-    assert_eq!(p.kx_groups.len(), 7);
+    assert_eq!(p.kx_groups.len(), 7 + gm_extra);
 }
 
 #[test]
@@ -204,7 +206,8 @@ fn tls12_suite_inventory_and_provider_assembly() {
     }
 
     let def = ferritls_rustls::default_provider();
-    assert_eq!(def.cipher_suites.len(), 15);
+    let gm_extra = usize::from(cfg!(all(feature = "gm", not(feature = "fips"))));
+    assert_eq!(def.cipher_suites.len(), 15 + 2 * gm_extra);
     let fips_p = ferritls_rustls::fips_mode_provider();
     assert_eq!(fips_p.cipher_suites.len(), 9);
     assert!(
@@ -322,13 +325,19 @@ fn providers_consume_their_verification_tables() {
     let def = ferritls_rustls::default_provider();
     let fips = ferritls_rustls::fips_mode_provider();
 
+    // gm（非 fips）下默认 provider 消费 gm 扩展表（M9.4）。
+    #[cfg(all(feature = "gm", not(feature = "fips")))]
+    let def_table = ferritls_rustls::gm::GM_SUPPORTED_ALGORITHMS;
+    #[cfg(not(all(feature = "gm", not(feature = "fips"))))]
+    let def_table = ferritls_rustls::verify::SUPPORTED_ALGORITHMS;
+
     assert!(ptr::eq(
         def.signature_verification_algorithms.all,
-        ferritls_rustls::verify::SUPPORTED_ALGORITHMS.all
+        def_table.all
     ));
     assert!(ptr::eq(
         def.signature_verification_algorithms.mapping,
-        ferritls_rustls::verify::SUPPORTED_ALGORITHMS.mapping
+        def_table.mapping
     ));
     assert!(ptr::eq(
         fips.signature_verification_algorithms.all,
@@ -937,4 +946,99 @@ fn key_provider_fips_and_exact_suite_ordering() {
         ],
         "批准模式清单顺序与构成"
     );
+}
+
+/// RFC 8998 SM 清单防漂移（M9.4，gm 门控）：码点、套件/组/方案装配、
+/// 批准模式排除、双门控（fips 构建下 gm 不装配）。
+#[cfg(feature = "gm")]
+#[test]
+fn gm_inventory_and_gating() {
+    use rustls::{CipherSuite, NamedGroup, SignatureScheme};
+
+    assert_eq!(ferritls_rustls::gm::GM_SUITE_NAMES.len(), 2);
+    let suites = ferritls_rustls::gm::gm_tls13_suites();
+    assert_eq!(suites.len(), 2);
+    assert_eq!(u16::from(suites[0].suite()), 0x00C6);
+    assert_eq!(u16::from(suites[1].suite()), 0x00C7);
+    assert_eq!(
+        ferritls_rustls::gm::CURVESM2_GROUP.name(),
+        NamedGroup::Unknown(0x0029)
+    );
+    assert_eq!(u16::from(ferritls_rustls::gm::SM2SIG_SM3), 0x0708);
+
+    let def = ferritls_rustls::default_provider();
+    let fips = ferritls_rustls::fips_mode_provider();
+    if cfg!(not(feature = "fips")) {
+        // 默认 provider：SM 套件在末尾、curveSM2 在组清单、0x0708 在
+        // scheme 映射。
+        assert!(
+            def.cipher_suites
+                .iter()
+                .any(|s| s.suite() == CipherSuite::Unknown(0x00C6))
+        );
+        assert!(
+            def.cipher_suites
+                .iter()
+                .any(|s| s.suite() == CipherSuite::Unknown(0x00C7))
+        );
+        assert_eq!(
+            u16::from(def.cipher_suites.last().unwrap().suite()),
+            0x00C7,
+            "SM 套件在偏好序末尾"
+        );
+        assert!(
+            def.kx_groups
+                .iter()
+                .any(|g| g.name() == NamedGroup::Unknown(0x0029))
+        );
+        assert!(
+            def.signature_verification_algorithms
+                .mapping
+                .iter()
+                .any(|(s, _)| *s == SignatureScheme::Unknown(0x0708))
+        );
+    } else {
+        // fips 构建：双门控生效，默认 provider 亦不含 SM。
+        assert!(
+            def.cipher_suites
+                .iter()
+                .all(|s| u16::from(s.suite()) != 0x00C6)
+        );
+        assert!(
+            def.cipher_suites
+                .iter()
+                .all(|s| u16::from(s.suite()) != 0x00C7)
+        );
+        assert!(
+            def.kx_groups
+                .iter()
+                .all(|g| g.name() != NamedGroup::Unknown(0x0029))
+        );
+    }
+    // 批准模式 provider 永不 SM（独立 FIPS 清单 = 策略过滤）。
+    assert!(
+        fips.cipher_suites
+            .iter()
+            .all(|s| u16::from(s.suite()) != 0x00C6)
+    );
+    assert!(
+        fips.cipher_suites
+            .iter()
+            .all(|s| u16::from(s.suite()) != 0x00C7)
+    );
+    assert!(
+        fips.kx_groups
+            .iter()
+            .all(|g| g.name() != NamedGroup::Unknown(0x0029))
+    );
+    assert!(
+        fips.signature_verification_algorithms
+            .mapping
+            .iter()
+            .all(|(s, _)| *s != SignatureScheme::Unknown(0x0708))
+    );
+    // SM 套件 fips() 恒 false。
+    for s in &suites {
+        assert!(!s.fips());
+    }
 }
