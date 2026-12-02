@@ -12,10 +12,10 @@ dev-dependency 挂在 `ferritls-core` / `ferritls-interop` /
 
 | bench target | crate | 测量内容 | 吞吐单位 |
 |---|---|---|---|
-| `aead` | ferritls-core | AES-128/256-GCM、AES-128-CCM（TLS 参数集）、ChaCha20-Poly1305 的 seal/open，输入 1350 B（典型 TLS 记录）与 16 KiB，AAD 5 B | Bytes |
-| `hash` | ferritls-core | SHA-256/384 流式、HMAC-SHA256、HKDF-SHA256 extract/expand | Bytes |
-| `ecdh` | ferritls-core | X25519 / P-256 / P-384：`public_key`（纯标量乘）与 `diffie_hellman`（含公钥解析、在曲线检查、盲化） | — |
-| `sign` | ferritls-core | ECDSA P-256/384（RFC 6979）、Ed25519、RSA-2048（PKCS#1 v1.5 与 PSS）sign/verify | — |
+| `aead` | ferritls-core | AES-128/256-GCM、AES-128-CCM（TLS 参数集）、ChaCha20-Poly1305 的 seal/open，输入 1350 B（典型 TLS 记录）与 16 KiB，AAD 5 B；`sm` feature 下另含 SM4-GCM/SM4-CCM（RFC 8998 参数集）同形态案例 | Bytes |
+| `hash` | ferritls-core | SHA-256/384 流式、HMAC-SHA256、HKDF-SHA256 extract/expand；`sm` feature 下另含 SM3/HMAC-SM3/HKDF-SM3 | Bytes |
+| `ecdh` | ferritls-core | X25519 / P-256 / P-384：`public_key`（纯标量乘）与 `diffie_hellman`（含公钥解析、在曲线检查、盲化）；`sm` feature 下另含 curveSM2 | — |
+| `sign` | ferritls-core | ECDSA P-256/384（RFC 6979）、Ed25519、RSA-2048（PKCS#1 v1.5 与 PSS）sign/verify；`sm` feature 下另含 SM2（随机 k，签名消耗 OS 熵） | — |
 | `drbg` | ferritls-core | CTR-DRBG 生成 32 B——**含每次 generate 的 128 位 OS 熵重播种**（AGENTS.md §5.3 策略），即真实部署成本 | — |
 | `kem` | ferritls-core | ML-KEM-512/768/1024 三参数集的 keygen / encaps / decaps（确定性入口） | — |
 | `handshake` | ferritls-interop | TLS 1.3 内存全握手（进程内管道驱动）：ferritls × X25519 / P-256 + **ring 同套件基线**，AES-128-GCM。**软件路径**（不安装后端） | Elements |
@@ -24,7 +24,7 @@ dev-dependency 挂在 `ferritls-core` / `ferritls-interop` /
 | `aead_ni` | ferritls-backend-x86_64 | 软/Ni 逐记录对照：AES-128/256-GCM 与 AES-128/256-CCM（M=16）seal/open（Ni 侧经 token 直构，两路径同进程独立测） | Bytes |
 | `hash_ni` | ferritls-backend-x86_64 | SHA-256 软/Ni 对照（同 core `hash` 案例，分安装前后） | Bytes |
 | `handshake_ni` | ferritls-interop | 与 `handshake` 同法，**启动时安装 AES-NI 后端**（仅 x86_64；分属二进制，互不污染） | Elements |
-| `openssl_matrix` | ferritls-interop | 跨后端 × OpenSSL 原语对照（§8）：AEAD/哈希/ECDH/签名 33 案例 × {标量, simd, simd+Ni, openssl 锚点}；simd 与 simd+Ni 经组间安装桥同进程测，标量腿由 `tools/bench_matrix.py` 以 `--no-default-features --features tls12` 驱动；启动时跨实现交叉自检 | Bytes / Elements |
+| `openssl_matrix` | ferritls-interop | 跨后端 × OpenSSL 原语对照（§8）：AEAD/哈希/ECDH/签名/SM 35 案例 × {标量, simd, simd+Ni, openssl 锚点}；simd 与 simd+Ni 经组间安装桥同进程测，标量腿由 `tools/bench_matrix.py` 以 `--no-default-features --features tls12,sm` 驱动；启动时跨实现交叉自检 | Bytes / Elements |
 
 要点：密钥/输入固定种子确定性构造，bench 循环内不调 OS 熵（唯一例外
 `drbg/generate-32b` 的重播种——那是被测语义的一部分）；`handshake`
@@ -41,6 +41,8 @@ cargo bench -p ferritls-core --bench ecdh -- ecdh/p256-dh --exact  # 精确单�
 cargo bench -p ferritls-core --bench sign -- --sample-size 10 \
     --warm-up-time 0.3 --measurement-time 0.5                 # 快速冒烟
 cargo bench -p ferritls-core --bench ecdh -- --list           # 列出案例名
+cargo bench -p ferritls-core --features sm --bench aead -- sm4  # SM 案例（sm feature）
+cargo run -p ferritls-interop --features sm --release --example perf  # 吞吐工具含 SM 腿
 ```
 
 输出解读：`time: [min mean max]` 为 bootstrap 置信区间；带
@@ -288,6 +290,93 @@ CCM-128 **65–69×**（Ni ~880–940 MiB/s）、CCM-256 **74–78×**
   470 µs、ECDSA sign/verify 487/572 µs；ring 全握手快 ~8.5×）。
   硬件加速属独立大轮（P-256 intrinsics/汇编与边界决策），不在本轮。
 
+### 5.9 SM 性能轮（2026-12-02，同机同会话 A/B；Ryzen 9 7900X）
+
+三项优化（正确性前提：全部 SM 向量/差分/双 oracle 一行不改且绿，
+标量与 simd 双配置；常数时间声明见 ROADMAP 同日条目）：
+
+1. **SM2 公钥点懒缓存**（`sign::sm2::SigningKey` 内 `OnceLock`）：
+   ZA 每次签名都要公钥，缓存后签名稳态只剩 k·G 一次盲化标量乘。
+   公钥是公开数据，缓存无 ct/零化顾虑；首次计算仍走盲化路径。
+2. **SM3 消息扩展融合进主循环**（sha2.rs 软流水同款）：第 j 轮头部
+   算 W\[j+16\]（j<52），省独立扩展趟。双 oracle
+   （`fused_compress_matches_two_phase_reference`）守护。SM3 无 SIMD
+   收益面（压缩轮串行链，同 SHA-2 §5.7 结论）。
+3. **SM4 SIMD 字节并行 CTR 批**（`sm4.rs::ctr_simd`，`simd` feature）：
+   每块 4 状态字拆 4 字节平面 `Simd<u8, L>`（L=32/16 按编译期
+   AVX2/AVX-512 与基线两档；L=64 的 32 KiB 向量表占满 L1 反而回归，
+   Zen4 实测），τ 保持 256 项掩码全扫描（ct 同标量），
+   索引/S-box 预 splat 成公开常量向量表（内存操作数，免每项广播），
+   4 独立累加器断 OR 依赖链；余块走标量。**配套修复**：
+   `encrypt_block` 加 `#[inline(always)]`——独立符号的 τ 被 LLVM 降为
+   cmp/cmov 形态（慢 5×），函数体增大后不再内联进 CTR 标量尾块，
+   1350 B 记录曾因此回归 +68%（AVX2），强制内联后消除。
+
+默认配置（SSE2 基线档，criterion，seal 侧；open 同幅）：
+
+| 案例 | 前 | 后 | Δ |
+|---|---|---|---|
+| sm2-sign | 1.213 ms | 612 µs | **−49.5%** |
+| sm2-verify | 722 µs | 719 µs | ~0（未动） |
+| sm3-stream 16384 | 40.78 µs | 36.92 µs | −9.5% |
+| hmac-sm3-1350 | 4.03 µs | 3.73 µs | −7.4% |
+| hkdf-sm3-extract | 700 ns | 643 ns | −8.1% |
+| sm4gcm-seal 1350 | 60.77 µs | 46.19 µs | −24.0% |
+| sm4gcm-seal 16384 | 668.7 µs | 482.2 µs | −27.8% |
+| sm4ccm-seal 1350 | 104.7 µs | 89.7 µs | −14.4% |
+| sm4ccm-seal 16384 | 1.241 ms | 1.046 ms | −15.7% |
+
+AVX2 档（`RUSTFLAGS="-C target-feature=+avx2"`，**同 ISA 对照**——
+标量路径本身也吃 +avx2 收益，跨 ISA 比值的旧数字无效）：
+
+| 案例 | 前（标量+avx2） | 后（SIMD 批+avx2） | Δ |
+|---|---|---|---|
+| sm4gcm-seal 1350 | 41.74 µs | 31.36 µs | −24.9% |
+| sm4gcm-seal 16384 | 443.5 µs | 276.7 µs | **−37.6%** |
+| sm4ccm-seal 1350 | 68.5 µs | 55.6 µs | −19.2% |
+| sm4ccm-seal 16384 | 819.5 µs | 616.0 µs | −24.9% |
+
+perf 工具（默认档）：SM3 373.7→435.9 MB/s；SM4-GCM 16 KiB
+23.4→32.3 MB/s。AVX-512 档（+avx512f,+avx512vl，L=32）GCM 16 KiB
+286.6 µs（对 avx2 标量基线 −35.4%）；L=64 曾实测 332.7 µs 反而更慢
+（32 KiB 向量表占满 L1），故 AVX-512 亦取 32 通道。perf 的 SM4
+单块案例已移除——inline(always) 使独立测量上下文形态漂移大，稳定
+锚点为矩阵 sm4-ecb-16384（simd 603 µs vs openssl 77 µs，~7.8×）。
+SM4 与 AES 软件位切片仍有量级差距（掩码全扫描的
+固有成本）；位切片 SM4 S-box（GF(2^8) 塔域，多项式与 AES 不同）
+是后续候选，属独立大轮（AGENTS §9 GF 折叠陷阱注记适用）。
+
+**与 OpenSSL 单块差距（~7.8×）的根因已定位**（docs/SM.md §5.4，
+`tools/derive_sm4_sbox.py` 可复现）：OpenSSL `crypto/sm4/sm4.c` 的轮
+函数是**秘密字节下标的 T-table 查表**（非常数时间，源码自承仅
+「some protection」）；本实现的 256 项掩码全扫描是 ct 纪律的固有
+代价，**不得照搬查表**。差分谱判据证明 SM4 S-box 仿射等价于域逆元，
+分解已用 CryptoMiniSat 求出（p=0x1F5，`tools/sm4_sbox_decomp.json`）。
+
+#### 5.9.1 位切片代数 S-box 批路径（2026-12-02 第二轮，已采纳）
+
+由分解生成 `bs_sbox_sm4`（输入仿射→x^254 逆元加法链→输出仿射，
+p=0x1F5 折叠），落地 `sm4.rs::ctr_bitslice`（u64 标量档 + Simd<u64,L>
+宽档，复用 aes.rs Plane 形态），替代 §5.9 第 3 项的字节并行掩码扫描
+批路径。全 256 输入穷举 + 批量边界 oracle 守护，simd/标量双配置绿。
+
+| 案例 | §5.9 扫描批 | 位切片批 | 对 pre-sm-opt 标量基线 |
+|---|---|---|---|
+| sm4gcm-seal 1350（默认） | 46.2 µs | 22.4 µs | **−63.2%** |
+| sm4gcm-seal 16384（默认） | 482 µs | 222.5 µs | **−66.7%** |
+| sm4ccm-seal 1350（默认） | 89.7 µs | 65.7 µs | −37.4% |
+| sm4ccm-seal 16384（默认） | 1046 µs | 787 µs | −36.6% |
+| sm4gcm-seal 16384（AVX2） | 276.7 µs | 151.6 µs | **−65.8%**（对 avx2 基线） |
+| sm4gcm-seal 16384（AVX-512） | — | 127.7 µs | **−71.2%**（对 avx2 基线） |
+
+GCM 16 KiB 默认档 ~73 MB/s、AVX2 ~108 MB/s、AVX-512 ~128 MB/s——
+**批量 CTR 吞吐反超 OpenSSL 逐块 T-table**（位切片批处理摊销优于
+每块查表）。CCM 余留差距在 CBC-MAC 串行单块链（仍 ct 扫描，位切片
+单块浪费 lane）；孤立单块完全追平需塔域标量逆元或 GFNI/SM4-NI
+硬件后端（后续候选）。求解器关键教训：域乘法器**电路编码**（小
+clause）41 s 解出，单项式 relinearization（大 XOR clause）24 min
+未结——见 docs/SM.md §5.4。
+
 ## 6. Windows（msys2/windows-gnu）本地注意
 
 带 C 构建依赖的 dev-deps（criterion 0.8 → `alloca`）要求 ucrt64 在
@@ -321,8 +410,8 @@ openssl 对照是整栈对比而非 provider 对比，故不放进 `handshake`�
 
 | 列 | 构建/形态 | 对应下游场景 |
 |---|---|---|
-| ferritls-标量 | `--no-default-features --features tls12` | MSRV 可复现构建 / 不设 `RUSTC_BOOTSTRAP`；TLS 1.2 代码参与编译 |
-| ferritls-simd | 默认构建 | 可移植默认路径（无边界外依赖） |
+| ferritls-标量 | `--no-default-features --features tls12,sm` | MSRV 可复现构建 / 不设 `RUSTC_BOOTSTRAP`；TLS 1.2 代码参与编译 |
+| ferritls-simd | 默认构建 + `--features sm` | 可移植默认路径（无边界外依赖） |
 | ferritls-simd+Ni | 默认构建 + `install()`/`install_hash()` | x86_64 应用侧装硬件后端；未加速原语仍走 simd 软件路径（内含 SHA-256 的签名消息哈希亦走 Ni，故本列全量重测、不做「复制 simd」省略） |
 | openssl | 系统 libcrypto（linux 门控 dev-dep） | 锚点 |
 
@@ -339,8 +428,8 @@ python3 tools/bench_matrix.py              # 一键两腿 + Markdown 报告（�
 python3 tools/bench_matrix.py --quick      # 冒烟档（采样缩短，统计强度降低）
 python3 tools/bench_matrix.py --skip-run   # 只解析既有 criterion 数据再渲染
 # 手动单腿（脚本内部即此两条）：
-cargo bench -p ferritls-interop --bench openssl_matrix --no-default-features --features tls12  # 腿 A
-cargo bench -p ferritls-interop --bench openssl_matrix                        # 腿 B
+cargo bench -p ferritls-interop --bench openssl_matrix --no-default-features --features tls12,sm  # 腿 A
+cargo bench -p ferritls-interop --bench openssl_matrix --features sm                             # 腿 B
 ```
 
 数据落盘 `target/criterion/matrix-*`（脚本启动时清空该组，防陈旧数据
@@ -371,7 +460,8 @@ cargo bench -p ferritls-interop --bench openssl_matrix                        # 
 每次启动（linux）先于测量执行：相同密钥材料下 ferritls ↔ openssl 的
 确定性输出**逐字节核对**（GCM-128/256 复用形态含连续两记录重置性、
 CCM、ChaCha、SHA-256/512、HMAC、HKDF、RSA-PKCS1v15、Ed25519、
-X25519 同对共享秘密），随机 nonce 原语（ECDSA、RSA-PSS）双向互验。
+X25519 同对共享秘密；`sm` feature 下另含 SM3 与 SM4-ECB 16 KiB），
+随机 nonce 原语（ECDSA、RSA-PSS）双向互验。
 任何失败即 panic——基准失效不得静默（与 perf.rs 同一纪律），报告头
 亦标注自检结果。
 
@@ -380,6 +470,21 @@ X25519 同对共享秘密），随机 nonce 原语（ECDSA、RSA-PSS）双向互
 - **ML-KEM 不在矩阵**：openssl crate（0.10.82）未暴露 encapsulate/
   decapsulate 绑定（上游 rust-openssl 尚未封装 EVP_PKEY_encapsulate），
   无法对称测量；绑定落地后再补。
+- **SM 家族（`matrix-sm`，sm feature）**：sm3-stream 与 sm4-ecb-16384
+  （SM4 裸块吞吐锚点，openssl 侧 sm4_ecb 无填充 one-shot）。
+  **SM4-GCM/CCM 不在矩阵**（openssl crate 无绑定）；**SM2 签名/验证
+  不在矩阵**（需 distid，rust-openssl 未暴露 EVP_PKEY_CTX_set1_id）；
+  **SM2 ECDH 不在矩阵**（OpenSSL 3.x 的 SM2 keytype 不支持 EVP
+  derive，实测 "operation not supported for this keytype"，
+  GB/T 32918.3 交换未实现）。ferritls 侧 SM AEAD/签名/ECDH 数字见
+  core aead/sign/ecdh 基准与 perf example（标量/simd 直接可比）。
+- **SM 矩阵案例要求 libcrypto 含 SM4**：部分发行版构建裁剪了 SM4
+  （实测本机系统 OpenSSL 3.5.9 无 `EVP_sm4_ecb` 符号，加载即失败）。
+  此时以 `OPENSSL_DIR` 指向含 SM4 的构建（如仲裁用自编译 OpenSSL，
+  docs/SM.md §5.1）重建 openssl-sys，并以 `LD_LIBRARY_PATH` 指向其
+  库目录运行：`OPENSSL_DIR=/usr/local LD_LIBRARY_PATH=/usr/local/lib64
+  python3 tools/bench_matrix.py`。CI 的 Ubuntu runner 系统 OpenSSL
+  含 SM4，无需覆盖。
 - openssl 数字按**被测机的 OpenSSL 运行库版本**解读——报告头打印
   链接库版本（注意 `openssl` CLI 与链接库版本可能不同）；跨机器/
   跨发行版绝对值无可比性，同机两配置的**锚点比值**才是有效结论。

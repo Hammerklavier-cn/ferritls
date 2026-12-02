@@ -20,6 +20,13 @@ pub mod oid {
     pub const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
     /// Ed25519（1.3.101.112）
     pub const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+    /// SM2 曲线（curveSM2，1.2.156.10197.1.301；GB/T 32918.5，
+    /// RFC 8998 §3.2.1）。M9.3：PKCS#8 与 P-256 同构（id-ecPublicKey
+    /// + 本曲线 OID 参数，内层 RFC 5915 ECPrivateKey）。
+    pub const SM2: &[u8] = &[0x2a, 0x81, 0x1c, 0xcf, 0x55, 0x01, 0x82, 0x2d];
+    /// SM2-with-SM3 签名算法（1.2.156.10197.1.501；参数 absent，
+    /// docs/SM.md §4 实测 DER）。M9.4 适配层验证算法用。
+    pub const SM2_WITH_SM3: &[u8] = &[0x2a, 0x81, 0x1c, 0xcf, 0x55, 0x01, 0x83, 0x75];
 }
 
 /// 读取一个 TLV 元素：返回 (tag, 内容切片, 剩余字节)。
@@ -140,6 +147,19 @@ pub enum ParsedPrivateKey {
     RsaPkcs1(Vec<u8>),
     /// Ed25519：32 字节种子。
     Ed25519(Vec<u8>),
+    /// SM2（curveSM2，M9.3）：32 字节标量与（可选携带的）未压缩
+    /// SEC1 公钥点。装载范围校验（d ∈ [1, n−2]）在
+    /// `sign::sm2::SigningKey::from_scalar`（sm feature）。
+    ///
+    /// 门控例外（docs/ROADMAP.md M9.3）：本变体与 SM2 OID 解析分派
+    /// **不**随 sm 门控——纯 DER 分派无密码学，保证适配层穷举 match
+    /// 在任意 feature 组合下编译；SM2 密码学实现全部 sm 门控。
+    Sm2 {
+        /// SEC1 privateKey OCTET STRING 内的标量。
+        scalar: [u8; 32],
+        /// 未压缩 SEC1 公钥点。
+        public_sec1: Option<Vec<u8>>,
+    },
 }
 
 /// 解析 PKCS#8 PrivateKeyInfo（RFC 5958/5208）。
@@ -154,7 +174,9 @@ pub enum ParsedPrivateKey {
 ///
 /// - **Ed25519：必须省略**（RFC 8410 §7）——openssl
 ///   `genpkey -algorithm ed25519` 产物即无参数形态；
-/// - **id-ecPublicKey：必须为 namedCurve OID**（RFC 5480 §2.1）；
+/// - **id-ecPublicKey：必须为 namedCurve OID**（RFC 5480 §2.1）——
+///   支持 prime256v1 / secp384r1 / curveSM2（SM2 与 P-256 同构，
+///   M9.3）；
 /// - **rsaEncryption：必须为 NULL**（RFC 8017 §A.1）。
 pub fn parse_pkcs8_private_key(der: &[u8]) -> Result<ParsedPrivateKey, Error> {
     let (seq, rest) = sequence(der)?;
@@ -213,7 +235,8 @@ pub fn parse_pkcs8_private_key(der: &[u8]) -> Result<ParsedPrivateKey, Error> {
             return Err(Error::InvalidInput);
         }
         let curve_oid = params;
-        let curve = if curve_oid == oid::PRIME256V1 {
+        let is_sm2 = curve_oid == oid::SM2;
+        let curve = if curve_oid == oid::PRIME256V1 || is_sm2 {
             32usize
         } else if curve_oid == oid::SECP384R1 {
             48usize
@@ -264,10 +287,17 @@ pub fn parse_pkcs8_private_key(der: &[u8]) -> Result<ParsedPrivateKey, Error> {
         return if curve == 32 {
             let mut s256 = [0u8; 32];
             s256.copy_from_slice(&scalar[..32]);
-            Ok(ParsedPrivateKey::P256 {
-                scalar: s256,
-                public_sec1,
-            })
+            if is_sm2 {
+                Ok(ParsedPrivateKey::Sm2 {
+                    scalar: s256,
+                    public_sec1,
+                })
+            } else {
+                Ok(ParsedPrivateKey::P256 {
+                    scalar: s256,
+                    public_sec1,
+                })
+            }
         } else {
             Ok(ParsedPrivateKey::P384 {
                 scalar,

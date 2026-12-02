@@ -33,6 +33,11 @@ reqwest = { version = "0.12", default-features = false, features = [
 default = ["simd", "tls12"]
 simd = ["ferritls-core/simd", "ferritls-rustls/simd"]
 tls12 = ["ferritls-rustls/tls12"]
+# 国密 RFC 8998 互操作（M9.4，tests/sm.rs + tests/tongsuo.rs）。
+sm = ["ferritls-core/sm", "ferritls-rustls/sm"]
+# 批准模式转发（M9.4）：sm 互操作测试在 fips 构建下编译为空
+# （SM 装配双门控），与其余 crate 的 fips 腿口径一致。
+fips = ["ferritls-core/fips", "ferritls-rustls/fips"]
 
 # AES-NI 后端（仅 x86_64）：三方互操作与握手基准的 A/B 对照；ctor 供
 # tests/common 的 FERRITLS_TEST_NI 预 main 安装钩子（AGENTS §6.1）。

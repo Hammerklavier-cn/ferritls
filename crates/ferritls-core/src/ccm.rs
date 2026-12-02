@@ -17,7 +17,9 @@
 //!
 //! AES-256-CCM 供 TLS 1.2 的 RFC 6655 套件面（[`Aes256CcmAny`]），
 //! 与 AES-128 共用同一引擎、仅密钥调度不同；AES-192-CCM 无 TLS
-//! 消费者，属显式省略。
+//! 消费者，属显式省略。`sm` feature 下另有 `Sm4Ccm`（SM4-CCM，
+//! RFC 8998 §3.5.2 固定参数集，非批准，M9.2）——同一引擎、块密码
+//! 为 SM4，软件直通（无 ops 分发）。
 //!
 //! 外部锚定：RFC 3610 §8 全部 24 个官方分组向量（M=8/L=2 与
 //! M=10/L=2，含 AAD 路径）经程序化提取（tools 流程同 RFC 8448：
@@ -69,6 +71,17 @@ impl CcmAes for Aes256 {
     }
 }
 
+#[cfg(feature = "sm")]
+impl CcmAes for crate::sm4::Sm4 {
+    fn ccm_encrypt_block(&self, block: &mut [u8; 16]) {
+        crate::sm4::Sm4::encrypt_block(self, block);
+    }
+
+    fn ccm_encrypt_ctr_batch(&self, base: [u8; 16], n: usize, out: &mut [u8]) {
+        crate::sm4::Sm4::encrypt_ctr_batch(self, base, n, out);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 运行时引擎：标签长/nonce 长均为协议协商的**公开量**，分支与长度域
 // 计算不引入任何常数时间顾虑；秘密仅经 [`CcmAes`] 实例（Aes128/Aes256，
@@ -96,7 +109,10 @@ fn b0_flags(tag_len: usize, has_aad: bool, l: usize) -> u8 {
 /// usize 无法越过，免检）；AAD < 2^16 − 2^8——两字节短形编码上限
 /// （RFC 3610 §2.2 的长形 0xfffe 转义无 TLS 消费者，不支持）。
 fn check_length_domain(l: usize, pt_len: usize, aad_len: usize) -> Result<(), crate::Error> {
-    if l < 8 && pt_len >= 1usize << (8 * l) {
+    // l < usize::BITS/8 时 2^(8l) 才落进 usize 可表示范围；更长的 l
+    // 对应上限 ≥ 2^32/2^64，usize 长度不可能达到，无需检查（也避免
+    // 32 位目标上 `1usize << 32` 的移位溢出）。
+    if l < usize::BITS as usize / 8 && pt_len >= 1usize << (8 * l) {
         return Err(crate::Error::InvalidInput);
     }
     if aad_len >= 0xff00 {
@@ -385,9 +401,9 @@ impl Aes128CcmAny {
         if tag.len() != self.tag_len {
             return Err(crate::Error::VerificationFailed);
         }
-        // 密文长度受同一长度域约束（超出必非本模块产物）；校验先于
-        // 任何 AES 运算。
-        if l < 8 && buf.len() >= 1usize << (8 * l) {
+        // 密文长度受同一长度域约束（超出必非本模块产物）；AAD 长度
+        // 同样校验，先于任何 AES 运算。
+        if check_length_domain(l, buf.len(), aad.len()).is_err() {
             return Err(crate::Error::VerificationFailed);
         }
         match &self.inner {
@@ -538,7 +554,8 @@ impl Aes256CcmAny {
         if tag.len() != self.tag_len {
             return Err(crate::Error::VerificationFailed);
         }
-        if l < 8 && buf.len() >= 1usize << (8 * l) {
+        // 与 AES-128 同一长度域校验（密文与 AAD）。
+        if check_length_domain(l, buf.len(), aad.len()).is_err() {
             return Err(crate::Error::VerificationFailed);
         }
         match &self.inner {
@@ -676,6 +693,123 @@ ccm_impl!(
     "AES-128-CCM 实例（M=8，12 字节 nonce，L=3）——RFC 8446 §B.5 的 \
      AEAD_AES_128_CCM_8；8 字节标签不在 SP 800-52r2 TLS 批准套件面。"
 );
+
+/// SM4-CCM 实例（M=16，12 字节 nonce，L=3）——RFC 8998 §3.5.2 的
+/// AEAD_SM4_CCM 参数集（`sm` feature，M9.2）。
+///
+/// **非 FIPS 批准**；与 AES-CCM 共用同一运行时引擎（`CcmAes`），
+/// 仅块密码为 SM4。软件直通——无 SM4 硬件后端排期，不经 ops 分发。
+/// 参数为编译期常量（RFC 8998 固定 nonce=12/tag=16/q=3），构造必不
+/// 失败；先验后出、失败零化纪律同 AES-CCM。
+#[cfg(feature = "sm")]
+#[derive(Clone)]
+pub struct Sm4Ccm {
+    cipher: crate::sm4::Sm4,
+}
+
+#[cfg(feature = "sm")]
+impl Sm4Ccm {
+    /// 密钥字节数。
+    pub const KEY_LEN: usize = 16;
+    /// nonce 长度（L = 15 − 12 = 3，RFC 8998 §3.5.2 的 q=3）。
+    pub const NONCE_LEN: usize = 12;
+    /// 标签字节数。
+    pub const TAG_LEN: usize = 16;
+
+    /// 本算法在 FIPS 140-3 下的批准状态。
+    pub const APPROVAL: crate::Approval = crate::Approval::NonApproved;
+
+    /// 展开密钥。
+    pub fn new(key: &[u8; 16]) -> Self {
+        Self {
+            cipher: crate::sm4::Sm4::new(key),
+        }
+    }
+
+    /// 加密：返回 `密文 || 标签`（16 字节标签）。
+    ///
+    /// 长度域限制（RFC 3610 §2.2，L=3）：明文长度必须 < 2^24、AAD
+    /// 长度必须 < 2^16 − 2^8，超限返回
+    /// [`Error::InvalidInput`](crate::Error)。
+    /// [`Self::seal_in_place`] 的便利包装。
+    pub fn seal(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, crate::Error> {
+        let mut out = plaintext.to_vec();
+        let mut tag = [0u8; 16];
+        self.seal_in_place(nonce, aad, &mut out, &mut tag)?;
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    /// 就地加密：`buf` 明文输入、密文输出（长度不变），16 字节标签
+    /// 写入 `tag_out`（长度必须恰为 16，否则
+    /// [`Error::InvalidInput`](crate::Error)）。
+    pub fn seal_in_place(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag_out: &mut [u8],
+    ) -> Result<(), crate::Error> {
+        // 固定参数集：l=3、tag_len=16 编译期合法，免 validate_params。
+        check_length_domain(3, buf.len(), aad.len())?;
+        if tag_out.len() != 16 {
+            return Err(crate::Error::InvalidInput);
+        }
+        seal_in_place_core(&self.cipher, nonce, 3, 16, aad, buf, tag_out);
+        Ok(())
+    }
+
+    /// 解密并验证；失败统一返回
+    /// [`Error::VerificationFailed`](crate::Error::VerificationFailed)。
+    /// [`Self::open_in_place`] 的便利包装。
+    pub fn open(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        ct_and_tag: &[u8],
+    ) -> Result<Vec<u8>, crate::Error> {
+        if ct_and_tag.len() < 16 {
+            return Err(crate::Error::VerificationFailed);
+        }
+        let (ct, tag) = ct_and_tag.split_at(ct_and_tag.len() - 16);
+        let mut pt = ct.to_vec();
+        self.open_in_place(nonce, aad, &mut pt, tag)?;
+        Ok(pt)
+    }
+
+    /// 就地解密并验证：`buf` 密文输入、明文输出（长度不变），`tag`
+    /// 为收到的 16 字节标签（长度非 16 统一验证失败）。先验后出：
+    /// 验证失败时 `buf` 被零化。
+    pub fn open_in_place(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), crate::Error> {
+        if tag.len() != 16 {
+            return Err(crate::Error::VerificationFailed);
+        }
+        // 密文长度与 AAD 长度受同一长度域约束（超出必非本模块产物）；
+        // 校验先于任何 SM4 运算。
+        if check_length_domain(3, buf.len(), aad.len()).is_err() {
+            return Err(crate::Error::VerificationFailed);
+        }
+        open_in_place_core(&self.cipher, nonce, 3, 16, aad, buf, tag)
+    }
+}
+
+#[cfg(feature = "sm")]
+impl std::fmt::Debug for Sm4Ccm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sm4Ccm")
+    }
+}
 
 #[cfg(test)]
 mod tests {

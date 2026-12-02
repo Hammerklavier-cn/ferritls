@@ -543,6 +543,36 @@ fp_field!(
     "Ed25519 标量域 GF(L)。"
 );
 
+// SM2（curveSM2）基域与标量域（M9.3，sm feature，非批准）。
+// 参数来源：RFC 8998 §3.2.1 与 GB/T 32918.5-2017 双重逐字节核对
+// （docs/VECTOR-PROVENANCE.md）；a = p − 3（即 −3 mod p，sw_curve!
+// 的 a=−3 公式适用）。R/R²/N0 由宏编译期推导，不手抄。
+#[cfg(feature = "sm")]
+fp_field!(
+    FpSm2,
+    4,
+    [
+        0xffffffffffffffff,
+        0xffffffff00000000,
+        0xffffffffffffffff,
+        0xfffffffeffffffff,
+    ],
+    "SM2（curveSM2）基域 GF(p)，p = FFFFFFFE FFFFFFFF FFFFFFFF FFFFFFFF FFFFFFFF 00000000 FFFFFFFF FFFFFFFF。"
+);
+
+#[cfg(feature = "sm")]
+fp_field!(
+    FpSm2Scalar,
+    4,
+    [
+        0x53bbf40939d54123,
+        0x7203df6b21c6052b,
+        0xffffffffffffffff,
+        0xfffffffeffffffff,
+    ],
+    "SM2 标量域 GF(n)，n = FFFFFFFE FFFFFFFF FFFFFFFF FFFFFFFF 7203DF6B 21C6052B 53BBF409 39D54123。"
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,4 +904,64 @@ mod tests {
             assert_eq!(binv.invert().to_raw(), b.to_raw(), "(b⁻¹)⁻¹ = b");
         }
     }
+
+    // SM2 域（M9.3，sm）：常数锚值独立计算（Python），导入 oracle 与
+    // 五域同款。
+    #[cfg(feature = "sm")]
+    #[test]
+    fn fpsm2_constants_and_mul() {
+        // R = 2^256 mod p 与 R² = 2^512 mod p（独立计算）。
+        assert_eq!(
+            FpSm2::one().0,
+            [1, 0xffffffff, 0, 0x100000000],
+            "FpSm2 one = R"
+        );
+        assert_eq!(
+            FpSm2::R2,
+            [0x200000003, 0x2ffffffff, 0x100000001, 0x400000002],
+            "FpSm2 R2"
+        );
+        assert_eq!(
+            FpSm2Scalar::one().0,
+            [0xac440bf6c62abedd, 0x8dfc2094de39fad4, 0, 0x100000000],
+            "FpSm2Scalar one = R"
+        );
+        // 满宽操作数（a·b 触发完整 REDC 约减；a+b 触发 limb 进位链）。
+        let a = FpSm2::from_raw([0x1234567890abcdef, 0xdeadbeefcafebabe, 0x12345678, 1]);
+        let b = FpSm2::from_raw([0x9876543210fedcba, 0x9876543210fedcba, 0, 0]);
+        assert_eq!(
+            a.mul(&b).to_raw(),
+            [
+                0x96c1b022b93bb207,
+                0xcc8225c40bfbd4d4,
+                0x0e1c2ecec5a31cfe,
+                0xa87ec1bb8da9a36c,
+            ],
+            "a·b mod p_sm2"
+        );
+        assert_eq!(
+            a.add(&b).to_raw(),
+            [0xaaaaaaaaa1aaaaa9, 0x77241321dbfd9778, 0x12345679, 1],
+            "a+b mod p_sm2"
+        );
+        assert_eq!(
+            a.sub(&b).to_raw(),
+            [0x79be02467facf135, 0x46376abdb9ffde03, 0x12345678, 1],
+            "a−b mod p_sm2"
+        );
+        // a = −3 mod p（sw_curve! 的 a=−3 前提）。
+        let minus3 = FpSm2::zero().sub(&FpSm2::three());
+        let mut p_minus_3 = FpSm2::P;
+        p_minus_3[0] -= 3;
+        assert_eq!(minus3.to_raw(), p_minus_3, "a = p − 3");
+    }
+
+    #[cfg(feature = "sm")]
+    from_bytes_oracle!(FpSm2, 4, from_bytes_oracle_fpsm2);
+    #[cfg(feature = "sm")]
+    from_bytes_oracle!(FpSm2Scalar, 4, from_bytes_oracle_fpsm2_scalar);
+    #[cfg(feature = "sm")]
+    from_bytes_oracle_overlength!(FpSm2, 4, from_bytes_oracle_overlength_fpsm2);
+    #[cfg(feature = "sm")]
+    from_bytes_oracle_overlength!(FpSm2Scalar, 4, from_bytes_oracle_overlength_fpsm2_scalar);
 }

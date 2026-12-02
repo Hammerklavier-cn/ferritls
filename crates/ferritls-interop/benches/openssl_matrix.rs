@@ -15,8 +15,8 @@
 //! 依次驱动两条腿并聚合出 Markdown 报告；单腿手动运行：
 //!
 //! ```bash
-//! cargo bench -p ferritls-interop --bench openssl_matrix --no-default-features --features tls12  # 标量 + openssl 锚点
-//! cargo bench -p ferritls-interop --bench openssl_matrix                        # simd + simd+Ni + openssl 锚点
+//! cargo bench -p ferritls-interop --bench openssl_matrix --no-default-features --features tls12,sm  # 标量 + openssl 锚点
+//! cargo bench -p ferritls-interop --bench openssl_matrix --features sm                             # simd + simd+Ni + openssl 锚点
 //! ```
 //!
 //! openssl 侧公平性（详见 BENCHMARKS §8）：AES-GCM/ChaCha 走「密钥编排
@@ -24,9 +24,18 @@
 //! 密钥的 seal/open 路径同构）；CCM 与 HMAC/签名走 one-shot EVP 形态
 //! （每次完整构造上下文，对 openssl 偏保守）。每次启动先做跨实现交叉
 //! 自检：相同密钥材料下 ferritls 与 openssl 的确定性输出逐字节核对
-//! （GCM/CCM/ChaCha/SHA/HMAC/HKDF/RSA-PKCS1v15/Ed25519/X25519），随机
-//! nonce 的 ECDSA 与 PSS 做双向互验——自检失败即 panic（基准失效不得
-//! 静默，与 perf.rs 同一纪律）。
+//! （GCM/CCM/ChaCha/SHA/HMAC/HKDF/RSA-PKCS1v15/Ed25519/X25519；`sm`
+//! feature 下另含 SM3/SM4-ECB），随机 nonce 的 ECDSA 与 PSS
+//! 做双向互验——自检失败即 panic（基准失效不得静默，与 perf.rs 同一
+//! 纪律）。
+//!
+//! SM（`sm` feature）：`matrix-sm` 家族含 sm3-stream 与 sm4-ecb-16384
+//! （SM4 裸块吞吐锚点）。SM4-GCM/CCM、SM2 签名/验证与 SM2 ECDH 不在
+//! 本矩阵：openssl crate 无 SM4-GCM/CCM 绑定；SM2 签名需 distid
+//! （rust-openssl 未暴露 EVP_PKEY_CTX_set1_id）；OpenSSL 3.x 的 SM2
+//! keytype 不支持 EVP derive（GB/T 32918.3 交换未实现，实测
+//! "operation not supported for this keytype"）——ferritls 侧数字见
+//! core aead/sign/ecdh 基准与 perf example。
 //!
 //! ML-KEM 不在本矩阵：openssl crate（0.10.82）未暴露 encapsulate/
 //! decapsulate 绑定（上游 rust-openssl 尚未封装 EVP_PKEY_encapsulate），
@@ -271,6 +280,48 @@ fn ferritls_matrix(c: &mut Criterion, backend: &str) {
         })
     });
     sg.finish();
+
+    // --- SM（sm feature）---
+    // SM4-GCM/CCM、SM2 签名/验证与 SM2 ECDH 不进本矩阵（openssl 绑定
+    // 缺席，见模块文档）——ferritls 侧数字见 core aead/sign/ecdh 基准
+    // 与 perf example（BENCHMARKS §8 记录缺席原因，同 ML-KEM 先例）。
+    #[cfg(feature = "sm")]
+    {
+        use ferritls_core::sm3::Sm3;
+        use ferritls_core::sm4::Sm4;
+
+        let mut sm = c.benchmark_group("matrix-sm");
+        let data = pattern(0x6b, *SIZES.iter().max().unwrap());
+        for size in SIZES {
+            sm.throughput(Throughput::Bytes(size as u64));
+            let data: &[u8] = &data[..size];
+            sm.bench_with_input(
+                BenchmarkId::new(format!("{backend}/sm3-stream"), size),
+                data,
+                |b, d| {
+                    b.iter(|| {
+                        let mut h = Sm3::new();
+                        h.update(d);
+                        h.finalize()
+                    })
+                },
+            );
+        }
+
+        // SM4 裸块吞吐（ECB 形态，16 KiB = 1024 块；与 openssl
+        // sm4_ecb 无填充 one-shot 锚点同构）。
+        let sm4 = Sm4::new(&[0x07; 16]);
+        let mut blocks = pattern(0x5a, 16384);
+        sm.throughput(Throughput::Bytes(16384));
+        sm.bench_function(format!("{backend}/sm4-ecb-16384"), |b| {
+            b.iter(|| {
+                for block in blocks.as_chunks_mut::<16>().0 {
+                    sm4.encrypt_block(block);
+                }
+            })
+        });
+        sm.finish();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +789,41 @@ mod openssl_side {
             })
         });
         sg.finish();
+
+        // --- SM（sm feature；案例与 ferritls 侧 matrix-sm 同名）---
+        #[cfg(feature = "sm")]
+        {
+            let mut sm = c.benchmark_group("matrix-sm");
+            let data = pattern(0x6b, *SIZES.iter().max().unwrap());
+            for size in SIZES {
+                sm.throughput(Throughput::Bytes(size as u64));
+                let data: &[u8] = &data[..size];
+                sm.bench_with_input(
+                    BenchmarkId::new(format!("{backend}/sm3-stream"), size),
+                    data,
+                    |b, d| b.iter(|| ossl_hash(MessageDigest::sm3(), d).expect("sm3").to_vec()),
+                );
+            }
+
+            // SM4-ECB one-shot（无填充；每次完整构造上下文，对 openssl
+            // 偏保守——同 CCM/HMAC 先例）。
+            let key = [0x07u8; 16];
+            let pt = pattern(0x5a, 16384);
+            sm.throughput(Throughput::Bytes(16384));
+            sm.bench_function(format!("{backend}/sm4-ecb-16384"), |b| {
+                b.iter(|| {
+                    let mut ctx = CipherCtx::new().expect("ctx");
+                    ctx.encrypt_init(Some(EvpCipher::sm4_ecb()), Some(&key), None)
+                        .expect("sm4 init");
+                    ctx.set_padding(false);
+                    let mut out = Vec::new();
+                    ctx.cipher_update_vec(&pt, &mut out).expect("update");
+                    ctx.cipher_final_vec(&mut out).expect("final");
+                    out
+                })
+            });
+            sm.finish();
+        }
     }
 
     /// 跨实现交叉自检：相同密钥材料下确定性原语逐字节核对，随机 nonce
@@ -983,6 +1069,31 @@ mod openssl_side {
         f_rsa_pk
             .verify_pss(256, &msg, &o_sig_pss)
             .expect("ferritls 拒绝 openssl 的 rsa pss 签名");
+
+        // SM3 / SM4-ECB（sm feature）：确定性原语逐字节核对。
+        #[cfg(feature = "sm")]
+        {
+            let data = pattern(0x6b, 1350);
+            let f_sm3 = ferritls_core::sm3::Sm3::one_shot(&data);
+            let o_sm3 = ossl_hash(MessageDigest::sm3(), &data).expect("sm3");
+            assert_eq!(o_sm3.as_ref(), &f_sm3[..], "openssl sm3 ≠ ferritls");
+
+            let key = [0x07u8; 16];
+            let pt = pattern(0x5a, 16384);
+            let mut f_ct = pt.clone();
+            let sm4 = ferritls_core::sm4::Sm4::new(&key);
+            for block in f_ct.as_chunks_mut::<16>().0 {
+                sm4.encrypt_block(block);
+            }
+            let mut ctx = CipherCtx::new().expect("ctx");
+            ctx.encrypt_init(Some(EvpCipher::sm4_ecb()), Some(&key), None)
+                .expect("sm4 init");
+            ctx.set_padding(false);
+            let mut o_ct = Vec::new();
+            ctx.cipher_update_vec(&pt, &mut o_ct).expect("update");
+            ctx.cipher_final_vec(&mut o_ct).expect("final");
+            assert_eq!(o_ct, f_ct, "openssl sm4-ecb ≠ ferritls");
+        }
 
         eprintln!("openssl crosscheck: all green");
     }
