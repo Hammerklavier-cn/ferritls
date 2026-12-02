@@ -16,10 +16,10 @@
 //!
 //! 无 ops 分发：SM4 暂无硬件后端排期，软件直连（ARCHITECTURE §4
 //! 规则 5——不预写无用 trait）。`encrypt_ctr_batch` 语义与 AES 同构
-//! （低 32 位大端递增），供 GCM/CCM 引擎消费；`simd` feature 下满
-//! L 块组走字节并行掩码全扫描批路径（`ctr_simd`，L 按编译期目标
-//! 特性两档），余块走标量——单块热点（CCM CBC-MAC、GCM J0/tag）
-//! 保持标量（AES 单块先例，AGENTS §9）。
+//! （低 32 位大端递增），供 GCM/CCM 引擎消费；≥64 块走位切片代数
+//! S-box 批路径（`ctr_bitslice`，GF(2^8) 逆元电路，零查表），余块
+//! 走标量——单块热点（CCM CBC-MAC、GCM J0/tag）保持标量（AES 单块
+//! 先例，AGENTS §9）。
 //!
 //! 向量：GB/T 32907-2016 附录 A.1（单块 + 全部 32 轮密钥）/A.2
 //! （10⁶ 次迭代）与 gmbz.org.cn 官方 PDF 原文逐字节核对；RFC 8998
@@ -174,28 +174,25 @@ impl Sm4 {
     /// 批量加密计数器块：以 `base` 为第 0 块，加密「base 低 32 位 + i」
     /// （i = 0..n）共 n（≤ [`crate::aes::CTR_BATCH_BLOCKS`]）个块，
     /// 每块 16 字节密钥流写入 `out`。语义与 AES 同构（GCM/CCM 引擎
-    /// 共用）；仅加密方向。`simd` feature 下满 L 块组走字节并行
-    /// 掩码全扫描批路径（`ctr_simd`），余块与小组走逐块标量——
-    /// 分发只依赖公开 n；标量路径是永久回退与 oracle 基线。
+    /// 共用）；仅加密方向。≥64 块走位切片代数 S-box 批路径
+    /// （`ctr_bitslice`，零查表），余块（<64）走逐块标量——分发只
+    /// 依赖公开 n；标量路径是永久回退与 oracle 基线。
     pub(crate) fn encrypt_ctr_batch(&self, base: [u8; 16], n: usize, out: &mut [u8]) {
         debug_assert!(n > 0 && n <= crate::aes::CTR_BATCH_BLOCKS && out.len() >= n * 16);
         let mut ctr = u32::from_be_bytes([base[12], base[13], base[14], base[15]]);
         #[cfg(feature = "simd")]
-        let done = {
-            let groups = n / ctr_simd::L;
-            for g in 0..groups {
-                ctr_simd::encrypt_group(
-                    self,
-                    base,
-                    ctr,
-                    &mut out[g * ctr_simd::L * 16..(g + 1) * ctr_simd::L * 16],
-                );
-                ctr = ctr.wrapping_add(ctr_simd::L as u32);
-            }
-            groups * ctr_simd::L
-        };
+        let cap = 512usize;
         #[cfg(not(feature = "simd"))]
-        let done = 0;
+        let cap = 64usize;
+        let mut done = 0;
+        while n - done >= 64 {
+            let take = (n - done).min(cap);
+            let mut b = base;
+            b[12..16].copy_from_slice(&ctr.to_be_bytes());
+            ctr_bitslice::encrypt_batch(&self.rk, b, take, &mut out[done * 16..(done + take) * 16]);
+            ctr = ctr.wrapping_add(take as u32);
+            done += take;
+        }
         for i in done..n {
             let mut b = base;
             b[12..16].copy_from_slice(&ctr.to_be_bytes());
@@ -239,114 +236,313 @@ fn put_words(block: &mut [u8; 16], w: [u32; 4]) {
     }
 }
 
-/// SIMD 批量 CTR（字节并行掩码全扫描，`simd` feature）。
+/// 位切片批量 CTR（代数 S-box，零查表；标量 u64 档 + `simd` 宽档）。
 ///
-/// 布局：每块 4 个状态字各拆 4 个字节平面，每平面 `Simd<u8, L>`
-/// （L 块并行）。τ 保持标量路径的 ct 形态——256 项全扫描 + 相等掩码
-/// 选择，访问模式与输入无关（无秘密索引查表，AGENTS §5.1）；L 按
-/// 编译期目标特性两档（AVX2/AVX-512 32 / 基线 16——L=64 的 32 KiB
-/// 向量表占满 L1 反而回归，Zen4 实测），无运行时分发。线性变换 L
-/// 按字节平面展开（下标 mod 4，j=0 为最高字节）：
-/// out_j = b_j ⊕ b_{j+3} ⊕ ((b_j⊕b_{j+1}⊕b_{j+2})≪2) ⊕
-/// ((b_{j+1}⊕b_{j+2}⊕b_{j+3})≫6)，与 B ⊕ (B≪2) ⊕ (B≪10) ⊕
-/// (B≪18) ⊕ (B≪24) 逐位等价。正确性由
-/// `encrypt_ctr_batch_matches_scalar` oracle 守护（含 L 边界组）。
-#[cfg(feature = "simd")]
-mod ctr_simd {
-    use super::{SBOX, Sm4};
-    use std::simd::{Simd, cmp::SimdPartialEq, num::SimdInt};
+/// SM4 S-box 仿射等价于 GF(2^8) 逆元（差分谱判据，docs/SM.md §5.4）：
+/// `S(x) = N·inv_p(M·(x ⊕ x0)) ⊕ cA`，p=0x1F5，分解由 SAT 求解
+/// （tools/derive_sm4_sbox.py + CryptoMiniSat），电路由
+/// tools/gen_sm4_bitslice.py 生成并经全 256 输入穷举对照。逆元用
+/// x^254 加法链（4 乘 + 9 平方，同 aes.rs），乘法/平方为多项式基
+/// 卷积 + 折叠约减（p=0x1F5）——**全程零秘密下标查表、零秘密相关
+/// 控制流**（AGENTS §5.1），替代 256 项掩码扫描。
+///
+/// 布局：`Plane` 承载一批块在同一字节位置同一比特上的并行值；
+/// u64 = 64 块/批（标量档，simd 关亦可用），`Simd<u64, L>` = 64·L
+/// 块/批（simd 档）。状态 st\[4w+j\] = 字 w 的字节 j（j=0 为 MSB）。
+/// 轮函数 Feistel：t = x1⊕x2⊕x3⊕rk → 4 字节 S-box → L 变换 →
+/// x0⊕= → 字轮转。L 变换按字比特平面（wp\[p\] = 字 bit p，LSB=0）：
+/// lp\[p\] = wp\[p\]⊕wp\[p−2\]⊕wp\[p−10\]⊕wp\[p−18\]⊕wp\[p−24\]（mod 32）。
+/// 正确性由 `encrypt_ctr_batch_matches_scalar` oracle 守护（含边界）。
+mod ctr_bitslice {
+    use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
+    #[cfg(feature = "simd")]
+    use std::simd::Simd;
 
-    // AVX-512 亦取 32 通道：L=64 的 32 KiB 向量表占满 L1，Zen4 实测
-    // 反而回归（GCM 16 KiB 332 vs 277 µs，2026-12-02）；Intel 真
-    // 512-bit 硬件上再评估。
-    #[cfg(any(target_feature = "avx2", target_feature = "avx512f"))]
-    pub(super) const L: usize = 32;
-    #[cfg(not(any(target_feature = "avx2", target_feature = "avx512f")))]
-    pub(super) const L: usize = 16;
+    /// 位平面元素（同 aes.rs 形态）：u64 = 64 块；Simd<u64,L> = 64·L 块。
+    trait Plane:
+        Copy
+        + BitAnd<Output = Self>
+        + BitOr<Output = Self>
+        + BitXor<Output = Self>
+        + Not<Output = Self>
+        + BitAndAssign
+        + BitOrAssign
+        + BitXorAssign
+    {
+        const LANES: usize;
+        fn broadcast(x: u64) -> Self;
+        fn from_lane_groups(f: impl FnMut(usize) -> u64) -> Self;
+        fn to_lane_group(self, e: usize) -> u64;
+    }
 
-    type B = Simd<u8, L>;
-
-    /// τ 单字节平面：256 项掩码全扫描（ct 形态同标量 `tau`）。
-    /// 索引与 S-box 条目预先 splat 成向量表（公开常量表、公开循环
-    /// 下标——AGENTS §5.1 允许类），比较/与/或全部走内存操作数，
-    /// 避免每项广播序列（SSE2 无 vpbroadcastb，广播是 4 指令）。
-    /// 4 个独立累加器打断 OR 依赖链（定槽展开，无动态下标 spill）。
-    #[inline]
-    fn tau_plane(p: B, idx: &[B; 256], sbox: &[B; 256]) -> B {
-        let mut acc0 = B::splat(0);
-        let mut acc1 = B::splat(0);
-        let mut acc2 = B::splat(0);
-        let mut acc3 = B::splat(0);
-        let mut i = 0;
-        while i < 256 {
-            let eq0 = p.simd_eq(idx[i]);
-            let eq1 = p.simd_eq(idx[i + 1]);
-            let eq2 = p.simd_eq(idx[i + 2]);
-            let eq3 = p.simd_eq(idx[i + 3]);
-            acc0 |= sbox[i] & eq0.to_simd().cast();
-            acc1 |= sbox[i + 1] & eq1.to_simd().cast();
-            acc2 |= sbox[i + 2] & eq2.to_simd().cast();
-            acc3 |= sbox[i + 3] & eq3.to_simd().cast();
-            i += 4;
+    impl Plane for u64 {
+        const LANES: usize = 64;
+        #[inline]
+        fn broadcast(x: u64) -> Self {
+            x
         }
-        acc0 | acc1 | acc2 | acc3
+        #[inline]
+        fn from_lane_groups(mut f: impl FnMut(usize) -> u64) -> Self {
+            f(0)
+        }
+        #[inline]
+        fn to_lane_group(self, e: usize) -> u64 {
+            debug_assert_eq!(e, 0);
+            self
+        }
     }
 
-    /// 线性变换 L（字节平面形态，见模块注释）。
+    #[cfg(feature = "simd")]
+    impl<const L: usize> Plane for Simd<u64, L> {
+        const LANES: usize = 64 * L;
+        #[inline]
+        fn broadcast(x: u64) -> Self {
+            Simd::splat(x)
+        }
+        #[inline]
+        fn from_lane_groups(f: impl FnMut(usize) -> u64) -> Self {
+            Simd::from_array(core::array::from_fn(f))
+        }
+        #[inline]
+        fn to_lane_group(self, e: usize) -> u64 {
+            self.to_array()[e]
+        }
+    }
+
+    // --- 以下 bs_mul/bs_sq/bs_sbox_sm4 由 tools/gen_sm4_bitslice.py
+    // --- 生成（p=0x1F5, x0=117, cA=0xD3），全 256 输入穷举对照通过。
+
+    /// GF(2^8) 位切片乘法（p=0x1F5）：卷积 + 折叠约减。
     #[inline]
-    fn l_planes(x: [B; 4]) -> [B; 4] {
-        std::array::from_fn(|j| {
-            let b0 = x[j];
-            let b1 = x[(j + 1) % 4];
-            let b2 = x[(j + 2) % 4];
-            let b3 = x[(j + 3) % 4];
-            b0 ^ b3 ^ ((b0 ^ b1 ^ b2) << 2u8) ^ ((b1 ^ b2 ^ b3) >> 6u8)
-        })
+    fn bs_mul<P: Plane>(a: &[P; 8], b: &[P; 8]) -> [P; 8] {
+        let mut t = [P::broadcast(0); 15];
+        for i in 0..8 {
+            for j in 0..8 {
+                t[i + j] ^= a[i] & b[j];
+            }
+        }
+        [
+            t[0] ^ t[8] ^ t[9] ^ t[13],
+            t[1] ^ t[9] ^ t[10] ^ t[14],
+            t[2] ^ t[8] ^ t[9] ^ t[10] ^ t[11] ^ t[13],
+            t[3] ^ t[9] ^ t[10] ^ t[11] ^ t[12] ^ t[14],
+            t[4] ^ t[8] ^ t[9] ^ t[10] ^ t[11] ^ t[12],
+            t[5] ^ t[8] ^ t[10] ^ t[11] ^ t[12],
+            t[6] ^ t[8] ^ t[11] ^ t[12],
+            t[7] ^ t[8] ^ t[12],
+        ]
     }
 
-    /// 加密 L 个连续计数器块（低 32 位大端 ctr0..ctr0+L−1，回绕
-    /// 语义同标量），输出 L×16 字节密钥流。
-    pub(super) fn encrypt_group(sm4: &Sm4, base: [u8; 16], ctr0: u32, out: &mut [u8]) {
-        debug_assert!(out.len() >= L * 16);
-        // 公开常量向量表：索引 0..255 与 S-box 条目各 splat 一份，
-        // 组内 128 次平面扫描共用（构造成本摊销）。
-        let idx: [B; 256] = std::array::from_fn(|i| B::splat(i as u8));
-        let sbox: [B; 256] = std::array::from_fn(|i| B::splat(SBOX[i]));
-        // 初态 = 计数器块：高 12 字节各块相同（splat），低 4 字节按
-        // lane 装载 ctr0+i 的大端字节。
-        let mut x = [[B::splat(0); 4]; 4];
-        for w in 0..3 {
+    /// GF(2^8) 位切片平方（p=0x1F5）。
+    #[inline]
+    fn bs_sq<P: Plane>(a: &[P; 8]) -> [P; 8] {
+        [
+            a[0] ^ a[4],
+            a[5] ^ a[7],
+            a[1] ^ a[4] ^ a[5],
+            a[5] ^ a[6] ^ a[7],
+            a[2] ^ a[4] ^ a[5] ^ a[6],
+            a[4] ^ a[5] ^ a[6],
+            a[3] ^ a[4] ^ a[6],
+            a[4] ^ a[6],
+        ]
+    }
+
+    /// 位切片 SM4 S-box：输入仿射 → x^254 逆元 → 输出仿射。
+    #[inline]
+    fn bs_sbox_sm4<P: Plane>(x: &mut [P; 8]) {
+        // 输入仿射 y = M·(x ⊕ x0)
+        let y = [
+            (x[3] ^ x[4]) ^ P::broadcast(!0),
+            (x[1] ^ x[3] ^ x[4] ^ x[5] ^ x[6] ^ x[7]) ^ P::broadcast(!0),
+            x[2] ^ x[4] ^ x[5] ^ x[6] ^ x[7],
+            (x[0] ^ x[2] ^ x[3] ^ x[6] ^ x[7]) ^ P::broadcast(!0),
+            x[0] ^ x[2] ^ x[7],
+            (x[1] ^ x[2] ^ x[3] ^ x[5] ^ x[6] ^ x[7]) ^ P::broadcast(!0),
+            (x[5] ^ x[7]) ^ P::broadcast(!0),
+            x[2] ^ x[3] ^ x[4] ^ x[7],
+        ];
+        // 逆元 x^254（4 乘 + 9 平方加法链，同 aes.rs）
+        let x2 = bs_sq(&y);
+        let x3 = bs_mul(&y, &x2);
+        let x6 = bs_sq(&x3);
+        let x12 = bs_sq(&x6);
+        let x24 = bs_sq(&x12);
+        let x48 = bs_sq(&x24);
+        let x96 = bs_sq(&x48);
+        let x192 = bs_sq(&x96);
+        let x4 = bs_sq(&x2);
+        let x7 = bs_mul(&x3, &x4);
+        let x14 = bs_sq(&x7);
+        let t = bs_mul(&x192, &x48);
+        let inv = bs_mul(&t, &x14);
+        // 输出仿射 s = N·inv ⊕ cA
+        *x = [
+            (inv[0] ^ inv[1] ^ inv[2] ^ inv[6]) ^ P::broadcast(!0),
+            (inv[3] ^ inv[6]) ^ P::broadcast(!0),
+            inv[0] ^ inv[2] ^ inv[3] ^ inv[5] ^ inv[6],
+            inv[0] ^ inv[3] ^ inv[4] ^ inv[7],
+            (inv[0] ^ inv[1] ^ inv[2] ^ inv[3] ^ inv[4] ^ inv[5] ^ inv[7]) ^ P::broadcast(!0),
+            inv[2] ^ inv[4] ^ inv[7],
+            (inv[0] ^ inv[2] ^ inv[4] ^ inv[6]) ^ P::broadcast(!0),
+            (inv[0] ^ inv[2] ^ inv[3] ^ inv[6]) ^ P::broadcast(!0),
+        ];
+    }
+
+    /// L 变换（字比特平面形态，见模块注释）。tw = 4 字节组（j=0 MSB）。
+    #[inline]
+    fn l_transform<P: Plane>(tw: &mut [[P; 8]; 4]) {
+        let mut wp = [P::broadcast(0); 32];
+        for p in 0..32 {
+            wp[p] = tw[3 - p / 8][p % 8];
+        }
+        let mut lp = [P::broadcast(0); 32];
+        for p in 0..32 {
+            lp[p] = wp[p]
+                ^ wp[(p + 30) % 32]
+                ^ wp[(p + 22) % 32]
+                ^ wp[(p + 14) % 32]
+                ^ wp[(p + 8) % 32];
+        }
+        for j in 0..4 {
+            for b in 0..8 {
+                tw[j][b] = lp[8 * (3 - j) + b];
+            }
+        }
+    }
+
+    /// 32 轮 Feistel（st\[4w+j\] = 字 w 字节 j；rk 轮密钥 splat-on-use）。
+    fn rounds<P: Plane>(st: &mut [[P; 8]; 16], rk: &[u32; 32]) {
+        for &rk_r in rk.iter() {
+            let rkb = rk_r.to_be_bytes();
+            let mut tw = [[P::broadcast(0); 8]; 4];
             for j in 0..4 {
-                x[w][j] = B::splat(base[w * 4 + j]);
+                for b in 0..8 {
+                    tw[j][b] = st[4 + j][b]
+                        ^ st[8 + j][b]
+                        ^ st[12 + j][b]
+                        ^ P::broadcast(u64::from((rkb[j] >> b) & 1).wrapping_neg());
+                }
+            }
+            for group in tw.iter_mut() {
+                bs_sbox_sm4(group);
+            }
+            l_transform(&mut tw);
+            let mut nx = [[P::broadcast(0); 8]; 4];
+            for j in 0..4 {
+                for b in 0..8 {
+                    nx[j][b] = st[j][b] ^ tw[j][b];
+                }
+            }
+            // 字轮转 (x0,x1,x2,x3) ← (x1,x2,x3,nx)
+            for k in 0..12 {
+                st[k] = st[k + 4];
+            }
+            st[12..16].copy_from_slice(&nx);
+        }
+    }
+
+    /// 加密 n（≤ P::LANES）个连续计数器块，输出 n×16 字节密钥流。
+    fn encrypt_group<P: Plane>(rk: &[u32; 32], base: [u8; 16], n: usize, out: &mut [u8]) {
+        debug_assert!(n > 0 && n <= P::LANES && out.len() >= n * 16);
+        // 装载：前 12 字节跨块常量 → 全 0/全 1 平面。
+        let mut st = [[P::broadcast(0); 8]; 16];
+        for g in 0..12 {
+            for (b, plane) in st[g].iter_mut().enumerate() {
+                *plane = P::broadcast(u64::from((base[g] >> b) & 1).wrapping_neg());
             }
         }
-        for (j, plane) in x[3].iter_mut().enumerate() {
-            let shift = 24 - 8 * j;
-            *plane = B::from_array(std::array::from_fn(|i| {
-                (ctr0.wrapping_add(i as u32) >> shift) as u8
-            }));
-        }
-        for r in 0..32 {
-            let rk = sm4.rk[r].to_be_bytes();
-            let t_in: [B; 4] =
-                std::array::from_fn(|j| x[1][j] ^ x[2][j] ^ x[3][j] ^ B::splat(rk[j]));
-            let tau_out: [B; 4] = std::array::from_fn(|j| tau_plane(t_in[j], &idx, &sbox));
-            let l_out = l_planes(tau_out);
-            let next: [B; 4] = std::array::from_fn(|j| x[0][j] ^ l_out[j]);
-            x[0] = x[1];
-            x[1] = x[2];
-            x[2] = x[3];
-            x[3] = next;
-        }
-        // 反序输出：Y = X35‖X34‖X33‖X32（字序 x3,x2,x1,x0）。
-        let words = [x[3], x[2], x[1], x[0]];
-        let planes: [[u8; L]; 16] = std::array::from_fn(|k| words[k / 4][k % 4].to_array());
-        for i in 0..L {
-            let mut blk = [0u8; 16];
-            for k in 0..16 {
-                blk[k] = planes[k][i];
+        // 计数器低 32 位（大端）按 lane 展开（逐 64-lane 组装配）。
+        let ctr0 = u32::from_be_bytes(base[12..16].try_into().unwrap());
+        let ng = P::LANES / 64;
+        let mut groups = [[[0u64; 8]; 16]; 8];
+        for (e, slot) in groups.iter_mut().enumerate().take(ng) {
+            for i in 0..64usize {
+                let lane = e * 64 + i;
+                if lane < n {
+                    let ctr = ctr0.wrapping_add(lane as u32).to_be_bytes();
+                    for k in 0..4 {
+                        for (b, plane) in slot[12 + k].iter_mut().enumerate() {
+                            *plane |= u64::from((ctr[k] >> b) & 1) << i;
+                        }
+                    }
+                }
             }
-            out[i * 16..(i + 1) * 16].copy_from_slice(&blk);
+        }
+        for g in 12..16 {
+            for (b, slot) in st[g].iter_mut().enumerate() {
+                *slot = P::from_lane_groups(|e| groups[e][g][b]);
+            }
+        }
+
+        rounds(&mut st, rk);
+
+        // 提取：反序字输出 Y = X35‖X34‖X33‖X32 → 输出字节 g 取自
+        // st\[4*(3−g/4) + g%4\]。
+        for e in 0..ng {
+            let grp = st.map(|g8| {
+                let mut a = [0u64; 8];
+                for (s, p) in a.iter_mut().zip(g8.iter()) {
+                    *s = p.to_lane_group(e);
+                }
+                a
+            });
+            for i in 0..64usize {
+                let lane = e * 64 + i;
+                if lane >= n {
+                    continue;
+                }
+                for g in 0..16 {
+                    let src = 4 * (3 - g / 4) + g % 4;
+                    let mut byte = 0u8;
+                    for (b, plane) in grp[src].iter().enumerate() {
+                        byte |= (((plane >> i) & 1) as u8) << b;
+                    }
+                    out[lane * 16 + g] = byte;
+                }
+            }
+        }
+    }
+
+    /// 档位分发（公开 n）：64/128/256/512 块取最小浪费平面档。
+    pub(super) fn encrypt_batch(rk: &[u32; 32], base: [u8; 16], n: usize, out: &mut [u8]) {
+        #[cfg(feature = "simd")]
+        {
+            if n <= 64 {
+                encrypt_group::<u64>(rk, base, n, out);
+            } else if n <= 128 {
+                encrypt_group::<Simd<u64, 2>>(rk, base, n, out);
+            } else if n <= 256 {
+                encrypt_group::<Simd<u64, 4>>(rk, base, n, out);
+            } else {
+                encrypt_group::<Simd<u64, 8>>(rk, base, n, out);
+            }
+        }
+        #[cfg(not(feature = "simd"))]
+        encrypt_group::<u64>(rk, base, n, out);
+    }
+
+    /// 全 256 输入穷举：bs_sbox_sm4 == 官方 SBOX（电路代数守护，
+    /// 改折叠常数/仿射必跑）。单 lane 承载一个字节值。
+    #[cfg(test)]
+    mod tests {
+        use super::super::SBOX;
+        use super::*;
+
+        #[test]
+        fn bs_sbox_sm4_exhaustive() {
+            for x in 0..256u32 {
+                let mut planes = [0u64; 8];
+                for (b, p) in planes.iter_mut().enumerate() {
+                    *p = u64::from((x >> b) & 1);
+                }
+                bs_sbox_sm4(&mut planes);
+                let mut out = 0u32;
+                for (b, p) in planes.iter().enumerate() {
+                    out |= ((p & 1) as u32) << b;
+                }
+                assert_eq!(out as u8, SBOX[x as usize], "sbox({x})");
+            }
         }
     }
 }
@@ -372,18 +568,7 @@ mod ctr_batch_tests {
         #[cfg_attr(not(feature = "simd"), allow(unused_mut))]
         let mut sizes = vec![1usize, 2, 17, 63, 64];
         #[cfg(feature = "simd")]
-        sizes.extend([
-            ctr_simd::L - 1,
-            ctr_simd::L,
-            ctr_simd::L + 1,
-            2 * ctr_simd::L - 1,
-            2 * ctr_simd::L,
-            2 * ctr_simd::L + 1,
-            65,
-            128,
-            256,
-            512,
-        ]);
+        sizes.extend([65, 127, 128, 129, 255, 256, 257, 511, 512]);
 
         for n in sizes {
             let mut batch = vec![0u8; n * 16];

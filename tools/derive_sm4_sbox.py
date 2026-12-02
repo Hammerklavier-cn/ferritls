@@ -170,8 +170,9 @@ print("\n差分谱判据（仿射不变量）:")
 print("  SM4 谱 == 逆元谱:", sm4_spec == inv_spec)
 if sm4_spec == inv_spec:
     print("  → SM4 S-box 仿射等价于 GF(2^8) 逆元；位切片代数 S-box 可行。")
-    print("  → 显式 A∘inv∘B 分解需一般仿射等价求解（relinearization），")
-    print("    本工具的 structured-input 搜索未覆盖一般输入仿射，留待专轮。")
+    print("  → 显式分解已由 tools/derive_sm4_affine_sat.py（CryptoMiniSat")
+    print("    电路编码）求出：p=0x1F5, x0=117, cA=0xD3，见")
+    print("    tools/sm4_sbox_decomp.json；电路生成 tools/gen_sm4_bitslice.py。")
 for k, v in sm4_spec.items():
     print(f"  SM4 差分谱: {k[:3]}...{k[-3:]} × {v} 行")
 

@@ -687,15 +687,18 @@ X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
   (4i+j)×7 mod 256 编译期生成。守护：官方全部 32 轮密钥逐字锚
   （key_expansion_matches_official_round_keys）+ A.1/A.2（10⁶ 迭代）
   + ctr_batch 标量 oracle。`encrypt_ctr_batch` 低 32 位 BE 递增，
-  与 AES 同构（GCM/CCM 引擎共用前提）。simd feature 下满 L 块组走
-  `ctr_simd` 字节并行掩码全扫描批路径（`Simd<u8, L>` 字节平面，
-  L=32/16 编译期两档（AVX-512 亦 32——L=64 的 32 KiB 向量表占满
-  L1 反而回归，Zen4 实测）；公开常量预 splat 向量表 + 4 独立累加器，
-  2026-12-02），余块标量；改批路径必跑
-  `encrypt_ctr_batch_matches_scalar` 的 L 边界组。
-  **`encrypt_block` 必须保持 `#[inline(always)]`**：独立符号的 τ
-  被 LLVM 降为 cmp/cmov 形态（慢 5×），函数体增大后不内联进 CTR
+  与 AES 同构（GCM/CCM 引擎共用前提）。≥64 块走 `ctr_bitslice`
+  位切片代数 S-box 批路径（2026-12-02 第二轮）：SM4 S-box 仿射等价
+  于 GF(2^8) 逆元（p=0x1F5，分解 `tools/sm4_sbox_decomp.json`，
+  CryptoMiniSat 电路编码求出），`bs_sbox_sm4` = 输入仿射→x^254
+  加法链→输出仿射（`tools/gen_sm4_bitslice.py` 生成，全 256 穷举
+  对照）；u64 标量档 + `Simd<u64,L>` 宽档复用 aes.rs Plane 形态。
+  改电路必跑 `encrypt_ctr_batch_matches_scalar` 边界组 + 全 256
+  S-box 对照。**`encrypt_block` 必须保持 `#[inline(always)]`**：
+  独立符号的 τ 被 LLVM 降为 cmp/cmov 形态（慢 5×），不内联进 CTR
   标量尾块会让 1350 B 记录回归（AVX2 实测 +68%，强制内联消除）。
+  孤立单块（CCM CBC-MAC）仍 ct 掩码扫描——位切片单块浪费 lane，
+  标量 x^254 不优于已向量化扫描；完全追平需塔域逆元或硬件后端。
   差分：RustCrypto 单块
   加解密 + gmcrypto-core 的 SM4-GCM/CCM 随机参数矩阵
   （tests/sm_differential.rs，含 gmssl/OpenSSL 固定 KAT）。

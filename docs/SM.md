@@ -252,24 +252,35 @@ asm 仅 armv8/riscv64）定位根因**：
   与 AES 禁 T-table 同纪律），每轮 ~60–90 周期。**差距的本质是常数
   时间纪律的代价，不是实现缺陷**——不能照搬 OpenSSL 的查表形态。
 
-**追平的正路 = 位切片代数 S-box（与 AES 同路线）**：把 S-box 算成
-GF(2^8) 逆元 + 仿射的固定布尔电路（零查表、零秘密相关控制流），
-批路径每字节 ~100–500 平面操作替代 256 项扫描。可行性已数值证明：
+**追平的正路 = 位切片代数 S-box（与 AES 同路线，已落地）**：把 S-box
+算成 GF(2^8) 逆元 + 仿射的固定布尔电路（零查表、零秘密相关控制流），
+批路径每字节 ~100–500 平面操作替代 256 项扫描。
 
-- `tools/derive_sm4_sbox.py` 验证 **SM4 S-box 的差分谱 == 域逆元谱**
-  （差分均匀度 4，255 行各 (2×127, 4×1)）——差分谱是仿射不变量，
-  故 SM4 **仿射等价于 inv**，即存在 `S = A∘inv_p∘B`（一般仿射 A,B），
-  位切片代数 S-box 理论可行。
-- **显式分解是卡点**：structured-input 搜索（XOR 常数/位反序/域乘/
-  Frobenius）与 relinearization 求解均未 isolate 出一般输入仿射 B
-  （零空间维数过大）。AES 的分解是「B=恒等 + FIPS-197 仿射」故简单；
-  SM4 的 B 是一般线性映射，需专门的仿射等价求解（独立大轮）。
+- **可行性判据**：`tools/derive_sm4_sbox.py` 验证 SM4 S-box 的差分谱
+  == 域逆元谱（均匀度 4，仿射不变量）→ SM4 仿射等价于 inv。
+- **分解已求出（2026-12-02，CryptoMiniSat）**：
+  `S(x) = N·inv_p(M·(x ⊕ x0)) ⊕ cA`，**p=0x1F5、x0=117、cA=0xD3**，
+  M/N 为一般 8×8 线性映射（矩阵见 `tools/sm4_sbox_decomp.json`）。
+  求解器 `tools/derive_sm4_affine_sat.py`：未知量 R=N⁻¹、M（128 bit），
+  约束 `(R·W(t))·(M·t)=1`（W(t)=S(t⊕x0)⊕S(x0)）编码为**域乘法器电路**
+  （每 t 的 a=R·W、b=M·t 中间信号 + 64 AND 门 + 乘积位 XOR clause，
+  全小 clause）——关键教训：单项式 relinearization 展开会产生数百
+  文字的大 XOR clause，CryptoMiniSat 传播极慢（24 min 未结）；电路
+  编码 41 s 求解。x0 由「一致性扫描」定位（仅 x0=117 使方程组相容）。
+  分解经全 256 输入穷举对照 SBOX 通过。
+- **电路生成与落地**：`tools/gen_sm4_bitslice.py` 由分解生成
+  `bs_mul/bs_sq`（p=0x1F5 折叠）+ `bs_sbox_sm4`（输入仿射→x^254
+  加法链→输出仿射），已在 `sm4.rs::ctr_bitslice` 落地为批量 CTR 路径
+  （u64 标量档 + `Simd<u64,L>` 宽档，复用 aes.rs Plane 形态），全 256
+  输入 + 批量边界 oracle 守护。**GCM 16 KiB：默认档 −66.7%、AVX2
+  −65.8%、AVX-512 −71.2%**（BENCHMARKS §5.9）——批量 CTR 吞吐已
+  **反超** OpenSSL 的逐块 T-table（位切片批处理摊销优于每块查表）。
 
-**结论与排期**：单块 ~7.8× 差距的完全追平依赖位切片 S-box 分解推导
-（候选大轮，AGENTS §9 GF 折叠陷阱注记适用）；或边界外 GFNI/SM4-NI
-硬件后端（ops 分发，独立 crate）。批路径（GCM CTR）已经 SIMD 字节
-并行批优化收窄（AVX2 −37.6%，§5.9 / BENCHMARKS）。在分解落地前，
-单块差距是 ct 纪律的固有代价，**不得以秘密下标查表「优化」掉**。
+**仍存差距**：孤立单块（CCM CBC-MAC 串行链、矩阵 sm4-ecb 锚点经
+`encrypt_block` 逐块 API）仍走 ct 掩码扫描——位切片单块浪费 63 lane
+（AES 单块先例），标量 x^254 代数逆元运算量并不优于 LLVM 已向量化
+的扫描。完全追平孤立单块需塔域标量逆元（更少运算）或边界外
+GFNI/SM4-NI 硬件后端，属后续候选。**不得以秘密下标查表「优化」掉。**
 
 ## 6. 里程碑拆分（出口条件详见 ROADMAP）
 

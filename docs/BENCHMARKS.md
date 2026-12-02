@@ -350,9 +350,32 @@ SM4 与 AES 软件位切片仍有量级差距（掩码全扫描的
 `tools/derive_sm4_sbox.py` 可复现）：OpenSSL `crypto/sm4/sm4.c` 的轮
 函数是**秘密字节下标的 T-table 查表**（非常数时间，源码自承仅
 「some protection」）；本实现的 256 项掩码全扫描是 ct 纪律的固有
-代价，**不得照搬查表**。差分谱判据已证明 SM4 S-box 仿射等价于域
-逆元 → 位切片代数 S-box 是追平正路，但显式 `A∘inv∘B` 分解（一般
-输入仿射）的求解是卡点，留待专轮。
+代价，**不得照搬查表**。差分谱判据证明 SM4 S-box 仿射等价于域逆元，
+分解已用 CryptoMiniSat 求出（p=0x1F5，`tools/sm4_sbox_decomp.json`）。
+
+#### 5.9.1 位切片代数 S-box 批路径（2026-12-02 第二轮，已采纳）
+
+由分解生成 `bs_sbox_sm4`（输入仿射→x^254 逆元加法链→输出仿射，
+p=0x1F5 折叠），落地 `sm4.rs::ctr_bitslice`（u64 标量档 + Simd<u64,L>
+宽档，复用 aes.rs Plane 形态），替代 §5.9 第 3 项的字节并行掩码扫描
+批路径。全 256 输入穷举 + 批量边界 oracle 守护，simd/标量双配置绿。
+
+| 案例 | §5.9 扫描批 | 位切片批 | 对 pre-sm-opt 标量基线 |
+|---|---|---|---|
+| sm4gcm-seal 1350（默认） | 46.2 µs | 22.4 µs | **−63.2%** |
+| sm4gcm-seal 16384（默认） | 482 µs | 222.5 µs | **−66.7%** |
+| sm4ccm-seal 1350（默认） | 89.7 µs | 65.7 µs | −37.4% |
+| sm4ccm-seal 16384（默认） | 1046 µs | 787 µs | −36.6% |
+| sm4gcm-seal 16384（AVX2） | 276.7 µs | 151.6 µs | **−65.8%**（对 avx2 基线） |
+| sm4gcm-seal 16384（AVX-512） | — | 127.7 µs | **−71.2%**（对 avx2 基线） |
+
+GCM 16 KiB 默认档 ~73 MB/s、AVX2 ~108 MB/s、AVX-512 ~128 MB/s——
+**批量 CTR 吞吐反超 OpenSSL 逐块 T-table**（位切片批处理摊销优于
+每块查表）。CCM 余留差距在 CBC-MAC 串行单块链（仍 ct 扫描，位切片
+单块浪费 lane）；孤立单块完全追平需塔域标量逆元或 GFNI/SM4-NI
+硬件后端（后续候选）。求解器关键教训：域乘法器**电路编码**（小
+clause）41 s 解出，单项式 relinearization（大 XOR clause）24 min
+未结——见 docs/SM.md §5.4。
 
 ## 6. Windows（msys2/windows-gnu）本地注意
 
