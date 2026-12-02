@@ -523,7 +523,14 @@ artifact 只用于覆盖率报告。
   `cargo publish --locked`，tag 必须与 crate 版本一致；crates.io
   成功后经 `gh release create/edit`（工作流自带 `GITHUB_TOKEN`，
   `contents: write`）创建同名 GitHub Release。破坏性 API 变更先
-  bump workspace 版本（semver）再合入。
+  bump workspace 版本（semver）再合入。0.x 线上 **minor 位充当
+  major 位**：破坏性变更必须跨入新的 0.x minor 线（0.9.x →
+  0.10.x），同线 patch bump 过不了 semver-checks 门禁。
+  semver-checks 的默认 baseline 恒为 crates.io 最新**稳定**版：
+  prerelease 永不成为 baseline、不参与门禁，yank 也不释放号位；
+  当前版本跨线后工具跳过实质检查，该版发布后 baseline 随之推进、
+  门禁恢复实质效力。并行功能分支不得共用同一 0.x minor 线
+  （crates.io 号位先占先得），进行中的分配登记于 §9。
 
 ---
 
@@ -547,7 +554,14 @@ M0–M8.6 全部完成（含 P1/P2 性能轮、P3 TLS 1.2 性能轮、参数化�
 CI/发布加固轮、测试加固轮）；M9.1（SM3）/M9.2（SM4）/M9.3（SM2
 core）/M9.4（RFC 8998 适配层 + Tongsuo 仲裁）完成（`sm` feature
 默认关闭，见 docs/SM.md）；workspace 版本
-0.9.2（**尚未发布**——crates.io 已发至 v0.6.0）。CI 已迁回 GitHub
+0.10.0（**尚未发布**——crates.io 稳定版已发至 0.9.2）。0.10.0 =
+feat/sm 线的破坏载体（相对 0.9.2 的破坏是 M9.3 新增的
+`ParsedPrivateKey::Sm2` 穷举 enum 变体，由 semver-checks
+`enum_variant_added` 拦截后 bump）。**0.10 号位分配**：feat/sm →
+0.10.0 稳定、feat/rustls-0.24 → 0.11.0；crates.io 已有的
+0.10.0-alpha.0 属 0.24 线预发布（rustls 0.24 移植，非 feat/sm
+内容）、其号位不会由 0.10.0 稳定线复用，待 yank（core/rustls/
+backend 三成员）。CI 已迁回 GitHub
 Actions（`.github/workflows/ci.yml`；2026-11 曾临时迁至
 Codeberg/Forgejo），只保留 Linux x86_64 腿；Windows/macOS 退出 CI
 门禁。逐项记录与数字见
