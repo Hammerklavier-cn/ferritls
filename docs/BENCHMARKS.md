@@ -346,6 +346,14 @@ SM4 与 AES 软件位切片仍有量级差距（掩码全扫描的
 固有成本）；位切片 SM4 S-box（GF(2^8) 塔域，多项式与 AES 不同）
 是后续候选，属独立大轮（AGENTS §9 GF 折叠陷阱注记适用）。
 
+**与 OpenSSL 单块差距（~7.8×）的根因已定位**（docs/SM.md §5.4，
+`tools/derive_sm4_sbox.py` 可复现）：OpenSSL `crypto/sm4/sm4.c` 的轮
+函数是**秘密字节下标的 T-table 查表**（非常数时间，源码自承仅
+「some protection」）；本实现的 256 项掩码全扫描是 ct 纪律的固有
+代价，**不得照搬查表**。差分谱判据已证明 SM4 S-box 仿射等价于域
+逆元 → 位切片代数 S-box 是追平正路，但显式 `A∘inv∘B` 分解（一般
+输入仿射）的求解是卡点，留待专轮。
+
 ## 6. Windows（msys2/windows-gnu）本地注意
 
 带 C 构建依赖的 dev-deps（criterion 0.8 → `alloca`）要求 ucrt64 在

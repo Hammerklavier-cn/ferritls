@@ -236,6 +236,41 @@ cargo test -p ferritls-core --no-default-features --features sm \
 必须重跑本文件并在 PR 说明差异（参照实现本身也可能有 bug，故保留
 官方 KAT 作为最终仲裁）。
 
+### 5.4 SM4 与 OpenSSL 性能差距根因（2026-12-02 调研）
+
+矩阵 `sm4-ecb-16384` 锚点：ferritls-simd ~603 µs vs OpenSSL ~77 µs
+（~7.8×）。**读 OpenSSL 3.5.5 源码（`crypto/sm4/sm4.c`，x86_64 走纯 C，
+asm 仅 armv8/riscv64）定位根因**：
+
+- OpenSSL 的轮函数 `SM4_T(X) = T0[X>>24] ^ T1[X>>16] ^ T2[X>>8] ^ T3[X]`
+  是**以秘密字节为下标的 T-table 查表**（`SM4_SBOX_T0..3`，预计算
+  `L(SBOX[·])` 的 4 个旋转副本）。每轮 4 次查表 + 4 次 XOR ≈ 10 周期，
+  32 轮 ≈ 320 周期/块 → ~75 ns/块。源码注释自承首尾 4 轮改用逐字节
+  S-box 只是「some protection from cache based side channels」——
+  **整体非常数时间**（缓存时序泄漏 secret 下标）。
+- 本实现 τ 是 **256 项掩码全扫描**（AGENTS §5.1 禁止秘密下标查表，
+  与 AES 禁 T-table 同纪律），每轮 ~60–90 周期。**差距的本质是常数
+  时间纪律的代价，不是实现缺陷**——不能照搬 OpenSSL 的查表形态。
+
+**追平的正路 = 位切片代数 S-box（与 AES 同路线）**：把 S-box 算成
+GF(2^8) 逆元 + 仿射的固定布尔电路（零查表、零秘密相关控制流），
+批路径每字节 ~100–500 平面操作替代 256 项扫描。可行性已数值证明：
+
+- `tools/derive_sm4_sbox.py` 验证 **SM4 S-box 的差分谱 == 域逆元谱**
+  （差分均匀度 4，255 行各 (2×127, 4×1)）——差分谱是仿射不变量，
+  故 SM4 **仿射等价于 inv**，即存在 `S = A∘inv_p∘B`（一般仿射 A,B），
+  位切片代数 S-box 理论可行。
+- **显式分解是卡点**：structured-input 搜索（XOR 常数/位反序/域乘/
+  Frobenius）与 relinearization 求解均未 isolate 出一般输入仿射 B
+  （零空间维数过大）。AES 的分解是「B=恒等 + FIPS-197 仿射」故简单；
+  SM4 的 B 是一般线性映射，需专门的仿射等价求解（独立大轮）。
+
+**结论与排期**：单块 ~7.8× 差距的完全追平依赖位切片 S-box 分解推导
+（候选大轮，AGENTS §9 GF 折叠陷阱注记适用）；或边界外 GFNI/SM4-NI
+硬件后端（ops 分发，独立 crate）。批路径（GCM CTR）已经 SIMD 字节
+并行批优化收窄（AVX2 −37.6%，§5.9 / BENCHMARKS）。在分解落地前，
+单块差距是 ct 纪律的固有代价，**不得以秘密下标查表「优化」掉**。
+
 ## 6. 里程碑拆分（出口条件详见 ROADMAP）
 
 | 里程碑 | 内容 | 状态 |
