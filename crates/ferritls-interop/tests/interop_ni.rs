@@ -60,6 +60,21 @@ fn setup() -> bool {
     })
 }
 
+/// TLS 1.2 版本：套件是 `Tls12CipherSuite`，provider 清空 TLS 1.3 列表。
+#[cfg(feature = "tls12")]
+fn assert_handshake_tls12(
+    suite: &'static rustls::Tls12CipherSuite,
+    group: &'static dyn rustls::crypto::kx::SupportedKxGroup,
+) {
+    let mk = || common::ferritls_pinned_tls12(suite, group);
+    common::handshake_ping_pong(
+        common::server_config(mk()).expect("server config"),
+        common::client_config(mk()),
+        suite.common.suite,
+    )
+    .expect("handshake");
+}
+
 // ---------- ferritls(Ni) ↔ ferritls(Ni) ----------
 
 #[test]
@@ -91,6 +106,32 @@ fn ni_ping_pong_aes256gcm_x25519() {
     }
     assert_handshake(
         ferritls_rustls::cipher::tls13_aes_256_gcm_sha384(),
+        ferritls_rustls::kx::X25519_GROUP,
+    );
+}
+
+/// TLS 1.2 GCM 也走 Ni 的 AES-GCM 执行核心；CCM/ChaCha 不经该路径，
+/// 仍由软件矩阵与 OpenSSL 仲裁覆盖。
+#[cfg(feature = "tls12")]
+#[test]
+fn ni_ping_pong_tls12_aes128gcm_x25519() {
+    if !setup() {
+        return;
+    }
+    assert_handshake_tls12(
+        ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
+        ferritls_rustls::kx::X25519_GROUP,
+    );
+}
+
+#[cfg(feature = "tls12")]
+#[test]
+fn ni_ping_pong_tls12_aes256gcm_x25519() {
+    if !setup() {
+        return;
+    }
+    assert_handshake_tls12(
+        ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_256_gcm_sha384(),
         ferritls_rustls::kx::X25519_GROUP,
     );
 }

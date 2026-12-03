@@ -209,22 +209,19 @@ fn p256_ecdh_peer_key_error_matrix() {
     assert!(sk.diffie_hellman(&q).is_ok(), "valid peer point must parse");
 }
 
-/// 零标量退化编码钉子：seed = 群阶 n 的 BE 字节（mod n 精确归约为
-/// 0；注意 2^256−1 mod n ≠ 0，故不能取 [0xff; 32]）→ 阶梯输出无穷
-/// 远，`public_key()` 导出 "04" + 全零坐标的**文档化退化编码**——
-/// 此处钉死该行为以防静默变更；`diffie_hellman` 对任意合法对端
-/// 公钥的结果为无穷远，必须返回 `VerificationFailed`。
+/// 零标量退化：seed = 群阶 n 的 BE 字节（mod n 精确归约为 0）→
+/// `public_key()` 必须显式返回 `InvalidInput`（不能导出 "04" + 全零
+/// 坐标的退化编码）；`diffie_hellman` 对任意合法对端公钥的结果为
+/// 无穷远，必须返回 `VerificationFailed`。
 #[test]
 fn p256_zero_scalar_degenerate_encoding_pinned() {
     let n = hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
     let sk = p256::SecretKey::from_seed(n.as_slice().try_into().unwrap());
 
-    let mut expect = vec![0x04u8];
-    expect.extend_from_slice(&[0u8; 64]);
     assert_eq!(
-        sk.public_key().expect("public_key").as_slice(),
-        expect.as_slice(),
-        "zero scalar → 04 || all-zero coords (documented degenerate encoding)"
+        sk.public_key(),
+        Err(ferritls_core::Error::InvalidInput),
+        "zero scalar must not produce a degenerate 04||0…0 public key"
     );
 
     let q = hex(

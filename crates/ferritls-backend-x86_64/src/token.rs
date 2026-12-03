@@ -7,7 +7,7 @@
 //! 因此进入类型系统而非留在注释里；kernel 内部直调 intrinsic，无需
 //! 逐调用传递 token（见 [`crate::raw`] 模块文档）。
 
-use ferritls_core::ops::AeadGcm;
+use ferritls_core::ops::{AeadCcm, AeadGcm};
 
 /// AES-NI + PCLMULQDQ 可用性证明（零大小）。
 ///
@@ -43,6 +43,18 @@ impl AesNi {
     /// 直接构造 AES-256-GCM 执行核心（语义同 [`AesNi::gcm128`]）。
     pub fn gcm256(&self, key: &[u8; 32]) -> Box<dyn AeadGcm> {
         Box::new(crate::gcm::NiGcm::<15>::new(self, key))
+    }
+
+    /// 直接构造 AES-128-CCM 执行核心（不经全局安装；M = `tag_len`）。
+    ///
+    /// 供差分测试/诊断/自定义装配使用；常规路径用 [`crate::install`]。
+    pub fn ccm128(&self, key: &[u8; 16], tag_len: usize) -> Box<dyn AeadCcm> {
+        Box::new(crate::ccm::NiCcm::<11>::new(self, key, tag_len))
+    }
+
+    /// 直接构造 AES-256-CCM 执行核心（语义同 [`AesNi::ccm128`]）。
+    pub fn ccm256(&self, key: &[u8; 32], tag_len: usize) -> Box<dyn AeadCcm> {
+        Box::new(crate::ccm::NiCcm::<15>::new(self, key, tag_len))
     }
 }
 

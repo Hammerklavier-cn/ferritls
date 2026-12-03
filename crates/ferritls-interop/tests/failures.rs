@@ -80,6 +80,47 @@ fn inject_and_expect_decrypt_error(suite: &'static rustls::Tls13CipherSuite, rec
     );
 }
 
+/// TLS 1.2 版本：套件是 `Tls12CipherSuite`，provider 需要清空 TLS 1.3
+/// 列表；解密失败同样映射为 bad_record_mac。
+#[cfg(feature = "tls12")]
+fn inject_and_expect_decrypt_error_tls12(suite: &'static rustls::Tls12CipherSuite, record: &[u8]) {
+    let provider = common::ferritls_pinned_tls12(suite, ferritls_rustls::kx::X25519_GROUP);
+    let server_cfg = common::server_config(provider.clone()).expect("server config");
+    let client_cfg = common::client_config(provider);
+
+    let (mut server, mut client) =
+        common::establish_pair(server_cfg, client_cfg).expect("baseline handshake");
+
+    client
+        .raw_stream()
+        .write_all(record)
+        .expect("inject raw record");
+    client.raw_stream().flush().expect("flush injected record");
+
+    let mut buf = [0u8; 64];
+    let server_err = match server.read(&mut buf) {
+        Ok(0) => panic!("server closed without surfacing DecryptError"),
+        Ok(_) => panic!("server accepted a malformed record"),
+        Err(e) => common::unpack_tls_error(e),
+    };
+    assert_eq!(
+        server_err,
+        Error::DecryptError,
+        "malformed TLS 1.2 record must surface DecryptError on the receiving side"
+    );
+
+    let client_err = match client.read(&mut buf) {
+        Ok(0) => panic!("client saw EOF instead of a fatal alert"),
+        Ok(_) => panic!("client accepted plaintext from a failed connection"),
+        Err(e) => common::unpack_tls_error(e),
+    };
+    assert_eq!(
+        client_err,
+        Error::AlertReceived(AlertDescription::BadRecordMac),
+        "wire alert for TLS 1.2 decrypt failure must be bad_record_mac"
+    );
+}
+
 // ---------- GCM（RecordDecrypter：短记录守卫 + 标签校验） ----------
 
 /// 5 字节 payload < tag(16)+1：命中 GCM 短记录守卫。
@@ -157,4 +198,79 @@ fn ccm8_garbage_ciphertext_fails() {
         ferritls_rustls::cipher::tls13_aes_128_ccm_8_sha256(),
         &opaque_record(&garbage(200)),
     );
+}
+
+// ---------- TLS 1.2（EivDecrypter / ChaChaDecrypter） ----------
+//
+// TLS 1.2 的 GCM/CCM 短记录下界是 explicit nonce(8) + tag(16/8)，
+// ChaCha 是 tag(16)；与 TLS 1.3 的 CcmDecrypter 守卫参数不同。rustls
+// 对两代协议的解密失败都映射为 bad_record_mac；若实测有差异，按实际
+// 变体修正断言（不要放宽）。
+#[cfg(feature = "tls12")]
+mod tls12 {
+    use super::*;
+
+    #[test]
+    fn gcm128_short_record_below_tag_bound_fails() {
+        inject_and_expect_decrypt_error_tls12(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
+            &opaque_record(&[0xa5; 5]),
+        );
+    }
+
+    #[test]
+    fn gcm128_garbage_ciphertext_fails() {
+        inject_and_expect_decrypt_error_tls12(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
+            &opaque_record(&garbage(200)),
+        );
+    }
+
+    #[test]
+    fn ccm128_m16_short_record_below_tag_bound_fails() {
+        inject_and_expect_decrypt_error_tls12(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_ccm(),
+            &opaque_record(&[0xa5; 5]),
+        );
+    }
+
+    #[test]
+    fn ccm128_m16_garbage_ciphertext_fails() {
+        inject_and_expect_decrypt_error_tls12(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_ccm(),
+            &opaque_record(&garbage(200)),
+        );
+    }
+
+    #[test]
+    fn ccm128_m8_short_record_below_tag_bound_fails() {
+        inject_and_expect_decrypt_error_tls12(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_ccm_8(),
+            &opaque_record(&[0xa5; 5]),
+        );
+    }
+
+    #[test]
+    fn ccm128_m8_garbage_ciphertext_fails() {
+        inject_and_expect_decrypt_error_tls12(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_ccm_8(),
+            &opaque_record(&garbage(200)),
+        );
+    }
+
+    #[test]
+    fn chacha_short_record_below_tag_bound_fails() {
+        inject_and_expect_decrypt_error_tls12(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_chacha20_poly1305_sha256(),
+            &opaque_record(&[0xa5; 5]),
+        );
+    }
+
+    #[test]
+    fn chacha_garbage_ciphertext_fails() {
+        inject_and_expect_decrypt_error_tls12(
+            ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_chacha20_poly1305_sha256(),
+            &opaque_record(&garbage(200)),
+        );
+    }
 }

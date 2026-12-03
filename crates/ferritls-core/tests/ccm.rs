@@ -1,6 +1,6 @@
-//! AES-128-CCM 向量测试。
+//! AES-128/AES-256-CCM 向量测试。
 //!
-//! 来源（两层）：
+//! 来源：
 //! - **RFC 3610 §8 官方分组向量全部 24 个**（2026-09-17 起，此前只有
 //!   经参照实现转引的 #1）：程序化提取（python 解析 rfc-editor.org
 //!   官方原文 → python-cryptography/OpenSSL 后端双向复算逐字节一致
@@ -10,6 +10,11 @@
 //!   向量，期望值由 python-cryptography（OpenSSL 后端，其 AESCCM 已
 //!   先对上述官方原文逐字节校验通过）生成（2026-09-17）；生成脚本的
 //!   M=16 行与既有 M=16 测试值逐字节互验一致。
+//!
+//! - **AES-256**：NIST SP800-38C CCMVS（经 OpenSSL 转载）的
+//!   `aes-256-ccm` 用例按同策略裁剪为 `ccmvs_aes256.json`（68 例，
+//!   2026-11-21，tools/extract_ccmvs.py 支持双密钥长度）；期望值经
+//!   python-cryptography 独立复算。全 M 矩阵期望值同流程生成。
 //!
 //! 既有 M=16 参数集向量（L=2/L=3，2026-09-07 生成）原样保留，作为
 //! 引擎化重构的回归 oracle。
@@ -23,7 +28,7 @@ mod common;
 
 use common::{assert_hex, hex};
 use ferritls_core::Error;
-use ferritls_core::ccm::{Aes128Ccm, Aes128Ccm8Tls, Aes128CcmAny, Aes128CcmTls};
+use ferritls_core::ccm::{Aes128Ccm, Aes128Ccm8Tls, Aes128CcmAny, Aes128CcmTls, Aes256CcmAny};
 
 const KEY: [u8; 16] = [
     0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
@@ -789,4 +794,405 @@ fn ccmvs_nist_aes128_official_vectors() {
         n_dec_fail >= 30,
         "ccmvs: decrypt-fail coverage {n_dec_fail}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// AES-256-CCM（TLS 1.2 RFC 6655 套件面；引擎与 AES-128 同构，仅密钥
+// 调度不同）——公开 API 面按密钥长度类型化，以下覆盖往返/篡改/参数
+// 校验/全 M 矩阵与 NIST CCMVS 官方转载向量。
+// ---------------------------------------------------------------------------
+
+const KEY256: [u8; 32] = [
+    0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
+];
+
+#[test]
+fn ccm_aes256_round_trip_and_tamper() {
+    let nonce = [
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+    ];
+    for m in [4usize, 6, 8, 10, 12, 14, 16] {
+        let ccm = Aes256CcmAny::new(&KEY256, m).expect("valid M");
+        for len in [0usize, 1, 15, 16, 17, 33, 64] {
+            let sealed = ccm
+                .seal(&nonce, AAD, &pt(len))
+                .expect("within length domain");
+            assert_eq!(sealed.len(), len + m, "M={m} len={len}");
+            assert_eq!(
+                ccm.open(&nonce, AAD, &sealed).expect("round trip"),
+                pt(len),
+                "M={m} len={len}"
+            );
+        }
+        let sealed = ccm.seal(&nonce, AAD, &pt(32)).unwrap();
+        let mut bad = sealed.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert_eq!(
+            ccm.open(&nonce, AAD, &bad),
+            Err(Error::VerificationFailed),
+            "M={m}: tag tamper must fail"
+        );
+        assert_eq!(
+            ccm.open(&nonce, b"", &sealed),
+            Err(Error::VerificationFailed),
+            "M={m}: AAD mismatch must fail"
+        );
+        let mut wrong_nonce = nonce;
+        wrong_nonce[0] ^= 1;
+        assert_eq!(
+            ccm.open(&wrong_nonce, AAD, &sealed),
+            Err(Error::VerificationFailed),
+            "M={m}: nonce mismatch must fail"
+        );
+    }
+
+    // 同输入下 AES-256 与 AES-128 的输出必不同（密钥调度独立）
+    let a128 = Aes128CcmAny::new(&KEY, 16).unwrap();
+    let a256 = Aes256CcmAny::new(&KEY256, 16).unwrap();
+    assert_ne!(
+        a128.seal(&nonce, AAD, &pt(16)).unwrap(),
+        a256.seal(&nonce, AAD, &pt(16)).unwrap(),
+        "AES-128/256 must not share a key schedule"
+    );
+}
+
+#[test]
+fn ccm_aes256_param_validation() {
+    for bad in [2usize, 18, 9, 5, 0] {
+        assert!(
+            matches!(Aes256CcmAny::new(&KEY256, bad), Err(Error::InvalidInput)),
+            "tag_len {bad} must be rejected"
+        );
+    }
+    for m in [4usize, 6, 8, 10, 12, 14, 16] {
+        assert!(Aes256CcmAny::new(&KEY256, m).is_ok(), "tag_len {m}");
+    }
+    let any = Aes256CcmAny::new(&KEY256, 8).unwrap();
+    for bad_nonce in [vec![0u8; 6], vec![0u8; 14]] {
+        assert_eq!(
+            any.seal(&bad_nonce, b"", b"pt"),
+            Err(Error::InvalidInput),
+            "nonce len {} must be rejected",
+            bad_nonce.len()
+        );
+        assert_eq!(
+            any.open(&bad_nonce, b"", &[0u8; 24]),
+            Err(Error::InvalidInput),
+            "nonce len {} must be rejected on open",
+            bad_nonce.len()
+        );
+    }
+    for n in 7usize..=13 {
+        let nonce = vec![0xa0u8; n];
+        let sealed = any.seal(&nonce, b"aad", b"payload").unwrap();
+        assert_eq!(sealed.len(), 7 + 8);
+        assert_eq!(any.open(&nonce, b"aad", &sealed).unwrap(), b"payload");
+    }
+}
+
+#[test]
+fn ccm_aes256_full_m_matrix_tls_shape() {
+    let nonce12: [u8; 12] = hex("101112131415161718191A1B").try_into().unwrap();
+    let aad = hex("0001020304050607");
+
+    // python-cryptography（OpenSSL 后端）生成，2026-11-21。
+    const CASES: &[(usize, usize, &str)] = &[
+        (4, 0, "739F1D4D"),
+        (4, 1, "272E4CE325"),
+        (4, 16, "27D3B09588BE0C23F99E68CDA53CE962A2D6D880"),
+        (
+            4,
+            32,
+            "27D3B09588BE0C23F99E68CDA53CE962637F575FA0ADDE76E47D3CDFD9331D3127FF6ED1",
+        ),
+        (6, 0, "C1354F312DE9"),
+        (6, 1, "27CECBBFF0BA0F"),
+        (6, 16, "27D3B09588BE0C23F99E68CDA53CE9629E0CEB6023D6"),
+        (
+            6,
+            32,
+            "27D3B09588BE0C23F99E68CDA53CE962637F575FA0ADDE76E47D3CDFD9331D31CDA86B4F77D6",
+        ),
+        (8, 0, "10CB9F68418DE976"),
+        (8, 1, "27702B15B0C9C50ED4"),
+        (8, 16, "27D3B09588BE0C23F99E68CDA53CE96228F6503E899770D4"),
+        (
+            8,
+            32,
+            "27D3B09588BE0C23F99E68CDA53CE962637F575FA0ADDE76E47D3CDFD9331D314C020A2169BADC4E",
+        ),
+        (10, 0, "6CD8C3B72FFC2E86BE3F"),
+        (10, 1, "270B412937E46A35733005"),
+        (
+            10,
+            16,
+            "27D3B09588BE0C23F99E68CDA53CE962FACF03E67E2C5BD2D8B0",
+        ),
+        (
+            10,
+            32,
+            "27D3B09588BE0C23F99E68CDA53CE962637F575FA0ADDE76E47D3CDFD9331D3156F8B0D33D55B918E27A",
+        ),
+        (12, 0, "77EABA2F3306DE24F5C755BD"),
+        (12, 1, "27F7BC03A2F02C5D769AA06075"),
+        (
+            12,
+            16,
+            "27D3B09588BE0C23F99E68CDA53CE9621ACDB29C03DDF98C40C587F6",
+        ),
+        (
+            12,
+            32,
+            "27D3B09588BE0C23F99E68CDA53CE962637F575FA0ADDE76E47D3CDFD9331D31016943A12BBA18D4AB87B5D5",
+        ),
+        (14, 0, "CB9C876602C3A4C6DC7901B9F718"),
+        (14, 1, "27523EC4FDF0D29358106AEF33C931"),
+        (
+            14,
+            16,
+            "27D3B09588BE0C23F99E68CDA53CE962BD37B170DF619FB1F851C94BE933",
+        ),
+        (
+            14,
+            32,
+            "27D3B09588BE0C23F99E68CDA53CE962637F575FA0ADDE76E47D3CDFD9331D314EE9FDAE4B6163CDA453A3602F54",
+        ),
+        (16, 0, "445785A42B4CC761F574D6B75F23EB8C"),
+        (16, 1, "27E1B3A25269785D8154D3E27F5835DF31"),
+        (
+            16,
+            16,
+            "27D3B09588BE0C23F99E68CDA53CE9623A782AE9B250FA2E620C0E306743C333",
+        ),
+        (
+            16,
+            32,
+            "27D3B09588BE0C23F99E68CDA53CE962637F575FA0ADDE76E47D3CDFD9331D314D81E8513CED7283175754E28639E1B6",
+        ),
+    ];
+
+    let engines: Vec<(usize, Aes256CcmAny)> = [4usize, 6, 8, 10, 12, 14, 16]
+        .iter()
+        .map(|&m| (m, Aes256CcmAny::new(&KEY256, m).unwrap()))
+        .collect();
+
+    for (m, len, expect) in CASES {
+        let any = engines.iter().find(|(mm, _)| mm == m).unwrap().1.clone();
+        let out = any
+            .seal(&nonce12, &aad, &pt(*len))
+            .expect("within length domain");
+        assert_hex(&out, expect, &format!("AES-256 CCM M={m} L=3 pt={len}"));
+        assert_eq!(
+            any.open(&nonce12, &aad, &out).expect("round trip"),
+            pt(*len),
+            "M={m} pt={len} round trip"
+        );
+    }
+
+    // 密文与 M 无关；M<16 标签 ≠ M=16 标签前缀（截断先于 S0 异或）
+    let base = engines[0].1.seal(&nonce12, &aad, &pt(32)).unwrap();
+    for (m, any) in &engines {
+        let out = any.seal(&nonce12, &aad, &pt(32)).unwrap();
+        assert_eq!(&out[..32], &base[..32], "ciphertext independent of M");
+        assert_eq!(out.len(), 32 + m);
+    }
+    let m16 = engines
+        .iter()
+        .find(|(m, _)| *m == 16)
+        .unwrap()
+        .1
+        .seal(&nonce12, &aad, &pt(16))
+        .unwrap();
+    let m8 = engines
+        .iter()
+        .find(|(m, _)| *m == 8)
+        .unwrap()
+        .1
+        .seal(&nonce12, &aad, &pt(16))
+        .unwrap();
+    assert_eq!(&m16[..16], &m8[..16], "ciphertext prefix equal");
+    assert_ne!(
+        &m16[16..24],
+        &m8[16..],
+        "M=8 tag must not equal first 8 bytes of M=16 tag"
+    );
+}
+
+#[test]
+fn ccmvs_nist_aes256_official_vectors() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/ccm/ccmvs_aes256.json"
+    );
+    let data = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let doc: serde_json::Value =
+        serde_json::from_str(&data).unwrap_or_else(|e| panic!("parse {path}: {e}"));
+    let cases = doc["cases"].as_array().expect("cases array");
+    assert!(cases.len() >= 60, "ccmvs: too few cases: {}", cases.len());
+    let (mut n_enc, mut n_dec_fail) = (0u32, 0u32);
+    for (i, c) in cases.iter().enumerate() {
+        let key_hex = c["key"].as_str().expect("key");
+        let iv = common::hex(c["iv"].as_str().unwrap_or(""));
+        let aad = common::hex(c["aad"].as_str().unwrap_or(""));
+        let pt = common::hex(c["pt"].as_str().unwrap_or(""));
+        let ct = common::hex(c["ct"].as_str().unwrap_or(""));
+        let tag = common::hex(c["tag"].as_str().unwrap_or(""));
+        let op = c["op"].as_str().expect("op");
+        assert!(
+            (7..=13).contains(&iv.len()),
+            "case {i}: nonce len {}",
+            iv.len()
+        );
+        assert!(
+            (4..=16).contains(&tag.len()) && tag.len().is_multiple_of(2),
+            "case {i}: tag len {}",
+            tag.len()
+        );
+        let key: [u8; 32] = common::hex(key_hex).try_into().expect("AES-256 key");
+        let aead = Aes256CcmAny::new(&key, tag.len()).unwrap_or_else(|e| panic!("case {i}: {e:?}"));
+        let mut nonce = [0u8; 13];
+        nonce[..iv.len()].copy_from_slice(&iv);
+        let nonce = &nonce[..iv.len()];
+        match op {
+            "ENCRYPT" => {
+                let mut expect = ct.clone();
+                expect.extend_from_slice(&tag);
+                let sealed = aead
+                    .seal(nonce, &aad, &pt)
+                    .unwrap_or_else(|e| panic!("case {i}: seal got {e:?}"));
+                assert_eq!(sealed, expect, "case {i} ({:?})", c["title"]);
+                let opened = aead
+                    .open(nonce, &aad, &expect)
+                    .unwrap_or_else(|e| panic!("case {i}: open got {e:?}"));
+                assert_eq!(opened, pt, "case {i}: roundtrip");
+                n_enc += 1;
+            }
+            "DECRYPT" => {
+                let mut ct_tag = ct.clone();
+                ct_tag.extend_from_slice(&tag);
+                assert!(
+                    aead.open(nonce, &aad, &ct_tag).is_err(),
+                    "case {i} ({:?}): tampered input must be rejected",
+                    c["title"]
+                );
+                n_dec_fail += 1;
+            }
+            other => panic!("case {i}: unexpected op {other}"),
+        }
+    }
+    assert!(n_enc >= 20, "ccmvs: encrypt coverage {n_enc}");
+    assert!(
+        n_dec_fail >= 30,
+        "ccmvs: decrypt-fail coverage {n_dec_fail}"
+    );
+}
+
+/// 就地 API（记录层热路径）：与 Vec API 逐字节一致 + 往返 + 失败
+/// 零化 + 参数校验面（tag_out/tag 长度、nonce 长度）。双密钥长度 ×
+/// M=8/16 × 两种 nonce 形态（L=2/L=3）× 边界长度。
+#[test]
+fn ccm_in_place_api() {
+    let nonce13 = [
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
+    ];
+    let nonce12 = [
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+    ];
+    let key256 = [0x55u8; 32];
+
+    for m in [8usize, 16] {
+        let c128 = Aes128CcmAny::new(&KEY, m).unwrap();
+        let c256 = Aes256CcmAny::new(&key256, m).unwrap();
+        for len in [0usize, 1, 15, 16, 17, 1350, 16384] {
+            let p = pt(len);
+            // AES-128，两种 nonce 形态。
+            for nonce in [nonce13.as_slice(), nonce12.as_slice()] {
+                let sealed = c128.seal(nonce, AAD, &p).unwrap();
+                let mut buf = p.clone();
+                let mut tag = vec![0u8; m];
+                c128.seal_in_place(nonce, AAD, &mut buf, &mut tag).unwrap();
+                assert_eq!(buf, sealed[..len], "ccm128 ct m={m} len={len}");
+                assert_eq!(tag, sealed[len..], "ccm128 tag m={m} len={len}");
+                c128.open_in_place(nonce, AAD, &mut buf, &tag).unwrap();
+                assert_eq!(buf, p, "ccm128 roundtrip m={m} len={len}");
+
+                // 篡改标签：统一错误 + 缓冲零化。
+                let mut bad = tag.clone();
+                bad[0] ^= 1;
+                let mut buf2 = sealed[..len].to_vec();
+                assert_eq!(
+                    c128.open_in_place(nonce, AAD, &mut buf2, &bad),
+                    Err(Error::VerificationFailed),
+                    "tampered m={m} len={len}"
+                );
+                assert!(buf2.iter().all(|&b| b == 0), "zeroize m={m} len={len}");
+                // 标签长度非 M：归一错误。
+                assert!(
+                    c128.open_in_place(nonce, AAD, &mut buf2, &tag[..m - 1])
+                        .is_err(),
+                    "short tag m={m} len={len}"
+                );
+                // tag_out 长度非 M：InvalidInput（先于任何运算）。
+                let mut short_out = vec![0u8; m - 1];
+                let mut buf3 = p.clone();
+                assert_eq!(
+                    c128.seal_in_place(nonce, AAD, &mut buf3, &mut short_out),
+                    Err(Error::InvalidInput),
+                    "short tag_out m={m} len={len}"
+                );
+                assert_eq!(buf3, p, "rejected seal leaves buf untouched");
+            }
+            // AES-256 同形态（nonce12）。
+            let sealed = c256.seal(&nonce12, AAD, &p).unwrap();
+            let mut buf = p.clone();
+            let mut tag = vec![0u8; m];
+            c256.seal_in_place(&nonce12, AAD, &mut buf, &mut tag)
+                .unwrap();
+            assert_eq!(buf, sealed[..len], "ccm256 ct m={m} len={len}");
+            assert_eq!(tag, sealed[len..], "ccm256 tag m={m} len={len}");
+            c256.open_in_place(&nonce12, AAD, &mut buf, &tag).unwrap();
+            assert_eq!(buf, p, "ccm256 roundtrip m={m} len={len}");
+        }
+        // 非法 nonce 长度：就地入口与 Vec 入口同样拒绝。
+        let mut buf = [0u8; 16];
+        let mut tag = vec![0u8; m];
+        assert_eq!(
+            c128.seal_in_place(&[0u8; 6], AAD, &mut buf, &mut tag),
+            Err(Error::InvalidInput)
+        );
+        assert_eq!(
+            c128.open_in_place(&[0u8; 14], AAD, &mut buf, &tag),
+            Err(Error::InvalidInput)
+        );
+    }
+
+    // 固定类型委托：Aes128CcmTls / Aes128Ccm8Tls 就地入口与 Any 一致。
+    let tls = Aes128CcmTls::new(&KEY);
+    let any16 = Aes128CcmAny::new(&KEY, 16).unwrap();
+    let p = pt(33);
+    let mut buf = p.clone();
+    let mut tag = [0u8; 16];
+    tls.seal_in_place(&nonce12, AAD, &mut buf, &mut tag)
+        .unwrap();
+    assert_eq!(
+        [buf.as_slice(), tag.as_slice()].concat(),
+        any16.seal(&nonce12, AAD, &p).unwrap()
+    );
+    tls.open_in_place(&nonce12, AAD, &mut buf, &tag).unwrap();
+    assert_eq!(buf, p);
+
+    let ccm8 = Aes128Ccm8Tls::new(&KEY);
+    let any8 = Aes128CcmAny::new(&KEY, 8).unwrap();
+    let mut buf = p.clone();
+    let mut tag8 = [0u8; 8];
+    ccm8.seal_in_place(&nonce12, AAD, &mut buf, &mut tag8)
+        .unwrap();
+    assert_eq!(
+        [buf.as_slice(), tag8.as_slice()].concat(),
+        any8.seal(&nonce12, AAD, &p).unwrap()
+    );
+    ccm8.open_in_place(&nonce12, AAD, &mut buf, &tag8).unwrap();
+    assert_eq!(buf, p);
 }

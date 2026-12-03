@@ -101,11 +101,44 @@ fn server_config_from(
         .expect("server config")
 }
 
+/// TLS 1.2-only 服务端配置：链与密钥语义同 [`server_config_from`]，
+/// 但版本面钉死，确保 CertificateVerify 与链签名走 TLS 1.2 路径。
+#[cfg(feature = "tls12")]
+fn server_config_tls12_from(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> rustls::ServerConfig {
+    let provider = rustls::crypto::CryptoProvider {
+        tls13_cipher_suites: std::borrow::Cow::Borrowed(&[]),
+        ..provider()
+    };
+    let identity = Arc::new(Identity::from_cert_chain(chain).expect("non-empty chain"));
+    rustls::ServerConfig::builder(Arc::new(provider))
+        .with_no_client_auth()
+        .with_single_cert(identity, key)
+        .expect("server config")
+}
+
 /// 客户端配置：webpki 验证器 + 指定信任根（ferritls provider 的验证算法）。
 fn client_config(root: &str) -> ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(pem(root)).expect("add root");
     ClientConfig::builder(Arc::new(provider()))
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+        .expect("client config")
+}
+
+/// TLS 1.2-only 客户端：信任根与验证算法同上，版本面钉死。
+#[cfg(feature = "tls12")]
+fn client_config_tls12(root: &str) -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(pem(root)).expect("add root");
+    let provider = rustls::crypto::CryptoProvider {
+        tls13_cipher_suites: std::borrow::Cow::Borrowed(&[]),
+        ..provider()
+    };
+    rustls::ClientConfig::builder(Arc::new(provider))
         .with_root_certificates(roots)
         .with_no_client_auth()
         .expect("client config")
@@ -331,6 +364,93 @@ fn webpki_p384_rejects_tampered_leaf() {
         client_config("p384_root.pem"),
         server_cfg,
         "p384 tampered leaf",
+    );
+    assert!(
+        format!("{e}").to_lowercase().contains("cert"),
+        "expected certificate error, got: {e}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TLS 1.2 真实链：同一批 root → intermediate → leaf 在 TLS 1.2 版本面下
+// 重跑，驱动 TLS 1.2 CertificateVerify 与链签名（scheme 列表由适配层的
+// TLS12_ECDSA_SCHEMES/TLS12_RSA_SCHEMES 提供）。
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "tls12")]
+#[test]
+fn webpki_chain_handshake_ok_tls12() {
+    assert_handshake_ok_with(
+        client_config_tls12("root.pem"),
+        server_config_tls12_from(vec![pem("leaf.pem"), pem("int.pem")], leaf_key()),
+    );
+}
+
+#[cfg(feature = "tls12")]
+#[test]
+fn webpki_rsa_chain_handshake_ok_tls12() {
+    assert_handshake_ok_with(
+        client_config_tls12("rsa_root.pem"),
+        server_config_tls12_from(
+            vec![pem("rsa_leaf.pem"), pem("rsa_int.pem")],
+            rsa_leaf_key(),
+        ),
+    );
+}
+
+#[cfg(feature = "tls12")]
+#[test]
+fn webpki_ed25519_chain_handshake_ok_tls12() {
+    assert_handshake_ok_with(
+        client_config_tls12("ed25519_root.pem"),
+        server_config_tls12_from(
+            vec![pem("ed25519_leaf.pem"), pem("ed25519_int.pem")],
+            ed25519_leaf_key(),
+        ),
+    );
+}
+
+#[cfg(feature = "tls12")]
+#[test]
+fn webpki_p384_chain_handshake_ok_tls12() {
+    assert_handshake_ok_with(
+        client_config_tls12("p384_root.pem"),
+        server_config_tls12_from(
+            vec![pem("p384_leaf.pem"), pem("p384_int.pem")],
+            p384_leaf_key(),
+        ),
+    );
+}
+
+/// TLS 1.2 下的不可信根拒绝（负例与 TLS 1.3 同源，仅版本面不同）。
+#[cfg(feature = "tls12")]
+#[test]
+fn webpki_rejects_untrusted_root_tls12() {
+    let e = assert_handshake_rejected_with(
+        client_config_tls12("root2.pem"),
+        server_config_tls12_from(vec![pem("leaf.pem"), pem("int.pem")], leaf_key()),
+        "tls12 untrusted root",
+    );
+    assert!(
+        format!("{e}").to_lowercase().contains("cert"),
+        "expected certificate error, got: {e}"
+    );
+}
+
+/// TLS 1.2 下的篡改 RSA 叶证书拒绝：钉住 TLS 1.2 CertificateVerify 与
+/// 链签名失败路径。
+#[cfg(feature = "tls12")]
+#[test]
+fn webpki_rsa_rejects_tampered_leaf_tls12() {
+    let mut leaf = pem("rsa_leaf.pem").to_vec();
+    let n = leaf.len();
+    leaf[n - 1] ^= 0x01;
+    let leaf = CertificateDer::from(leaf);
+
+    let e = assert_handshake_rejected_with(
+        client_config_tls12("rsa_root.pem"),
+        server_config_tls12_from(vec![leaf, pem("rsa_int.pem")], rsa_leaf_key()),
+        "tls12 rsa tampered leaf",
     );
     assert!(
         format!("{e}").to_lowercase().contains("cert"),

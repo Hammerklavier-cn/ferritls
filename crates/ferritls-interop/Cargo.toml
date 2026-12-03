@@ -25,8 +25,14 @@ criterion = "0.8.2"
 # 该回归测试保留在 0.9/0.23 线（tests/reqwest.rs 仅存在于该分支）。
 
 [features]
-default = ["simd"]
+default = ["simd", "tls12"]
 simd = ["ferritls-core/simd", "ferritls-rustls/simd"]
+tls12 = ["ferritls-rustls/tls12"]
+# 国密 RFC 8998 互操作（M9.4，tests/sm.rs + tests/tongsuo.rs）。
+sm = ["ferritls-core/sm", "ferritls-rustls/sm"]
+# 批准模式转发（M9.4）：sm 互操作测试在 fips 构建下编译为空
+# （SM 装配双门控），与其余 crate 的 fips 腿口径一致。
+fips = ["ferritls-core/fips", "ferritls-rustls/fips"]
 
 # AES-NI 后端（仅 x86_64）：三方互操作与握手基准的 A/B 对照；ctor 供
 # tests/common 的 FERRITLS_TEST_NI 预 main 安装钩子（AGENTS §6.1）。
@@ -56,6 +62,16 @@ harness = false
 # AES-NI 路径对照基准（启动时 install；仅 x86_64 有内容）。
 [[bench]]
 name = "handshake_ni"
+harness = false
+
+# TLS 1.2 记录层 + 全握手（软件路径；tls12 feature 门控）。
+[[bench]]
+name = "tls12"
+harness = false
+
+# TLS 1.2 的 AES-NI/SHA-NI 对照（启动时 install；仅 x86_64 有内容）。
+[[bench]]
+name = "tls12_ni"
 harness = false
 
 # 跨后端 × OpenSSL 对照矩阵（三配置 vs openssl 锚点；simd 与 simd+Ni 经

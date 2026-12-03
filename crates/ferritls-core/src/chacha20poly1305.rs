@@ -37,21 +37,31 @@ impl ChaCha20Poly1305 {
     }
 
     /// 加密：返回 `密文 || 标签`。
+    ///
+    /// [`Self::seal_in_place`] 的便利包装（一次分配 + 拷贝）；
+    /// 记录层等热路径直接用就地 API。
     pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-        let mut poly_key = chacha20_block(&self.key, 0, nonce);
-        let mut ct = vec![0u8; plaintext.len() + Self::TAG_LEN];
-        let (body, tail) = ct.split_at_mut(plaintext.len());
-        keystream_xor(&self.key, nonce, plaintext, body);
-        let tag = poly1305_tag(&poly_key, aad, body);
-        poly_key.fill(0); // Poly1305 一次性密钥，用后零化
-        tail.copy_from_slice(&tag);
+        let mut ct = plaintext.to_vec();
+        let tag = self.seal_in_place(nonce, aad, &mut ct);
+        ct.extend_from_slice(&tag);
         ct
+    }
+
+    /// 就地加密：`buf` 明文输入、密文输出（长度不变），返回 16 字节
+    /// 标签。nonce 唯一性由协议层保证。
+    pub fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+        let mut poly_key = chacha20_block(&self.key, 0, nonce);
+        keystream_xor_in_place(&self.key, nonce, buf);
+        let tag = poly1305_tag(&poly_key, aad, buf);
+        poly_key.fill(0); // Poly1305 一次性密钥，用后零化
+        tag
     }
 
     /// 解密并验证；失败统一返回
     /// [`Error::VerificationFailed`](crate::Error::VerificationFailed)。
     ///
-    /// 先验后出：标签验证先于任何解密，失败路径不产生明文缓冲。
+    /// [`Self::open_in_place`] 的便利包装。先验后出：标签验证先于
+    /// 任何解密，失败路径不产生明文缓冲。
     pub fn open(
         &self,
         nonce: &[u8; 12],
@@ -61,17 +71,30 @@ impl ChaCha20Poly1305 {
         if ct_and_tag.len() < Self::TAG_LEN {
             return Err(crate::Error::VerificationFailed);
         }
-        let split = ct_and_tag.len() - Self::TAG_LEN;
-        let (ct, tag) = ct_and_tag.split_at(split);
+        let (ct, tag) = ct_and_tag.split_at(ct_and_tag.len() - Self::TAG_LEN);
+        let mut pt = ct.to_vec();
+        self.open_in_place(nonce, aad, &mut pt, tag)?;
+        Ok(pt)
+    }
 
+    /// 就地解密并验证：`buf` 密文输入、明文输出（长度不变），`tag`
+    /// 为收到的标签（长度非 16 统一验证失败）。
+    ///
+    /// 先验后出：标签验证先于任何解密，失败时 `buf` 保持密文原样
+    /// （不产生明文，无需零化）。
+    pub fn open_in_place(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), crate::Error> {
         let mut poly_key = chacha20_block(&self.key, 0, nonce);
-        let computed = poly1305_tag(&poly_key, aad, ct);
+        let computed = poly1305_tag(&poly_key, aad, buf);
         poly_key.fill(0); // Poly1305 一次性密钥，用后零化
         crate::ct::verify_tag(&computed, tag)?;
-
-        let mut pt = vec![0u8; ct.len()];
-        keystream_xor(&self.key, nonce, ct, &mut pt);
-        Ok(pt)
+        keystream_xor_in_place(&self.key, nonce, buf);
+        Ok(())
     }
 }
 
@@ -90,14 +113,13 @@ impl std::fmt::Debug for ChaCha20Poly1305 {
 #[cfg(feature = "simd")]
 use std::simd::Simd;
 
-/// 密钥流异或：分发到 simd 批处理路径（默认）或标量回退路径
+/// 密钥流就地异或：分发到 simd 批处理路径（默认）或标量回退路径
 ///（no-default-features；P1 的四块自动向量化形态，原样冻结）。
-fn keystream_xor(key: &[u8; 32], nonce: &[u8; 12], input: &[u8], out: &mut [u8]) {
-    debug_assert_eq!(input.len(), out.len());
+fn keystream_xor_in_place(key: &[u8; 32], nonce: &[u8; 12], buf: &mut [u8]) {
     #[cfg(feature = "simd")]
-    keystream_xor_simd(key, nonce, input, out);
+    keystream_xor_simd(key, nonce, buf);
     #[cfg(not(feature = "simd"))]
-    keystream_xor_scalar(key, nonce, input, out);
+    keystream_xor_scalar(key, nonce, buf);
 }
 
 /// 密钥流异或（P2）：整批与"剩余 ≥ 1/4 批"的尾段都走
@@ -106,28 +128,26 @@ fn keystream_xor(key: &[u8; 32], nonce: &[u8; 12], input: &[u8], out: &mut [u8])
 /// [`chacha20_block`]。counter 按实际消耗的块数推进（公开长度决定
 /// 全部分支，无秘密条件分支/访存）。
 #[cfg(feature = "simd")]
-fn keystream_xor_simd(key: &[u8; 32], nonce: &[u8; 12], input: &[u8], out: &mut [u8]) {
+fn keystream_xor_simd(key: &[u8; 32], nonce: &[u8; 12], buf: &mut [u8]) {
     const STEP: usize = CHACHA_BLOCKS * 64;
     let mut ks = [0u8; CHACHA_BLOCKS * 64];
     let mut counter = 1u32;
     let mut pos = 0usize;
-    while pos < input.len() {
-        let rem = input.len() - pos;
+    while pos < buf.len() {
+        let rem = buf.len() - pos;
         if rem >= STEP / 4 {
             let take = rem.min(STEP);
             chacha20_blocks::<CHACHA_BLOCKS>(key, counter, nonce, &mut ks);
-            let (ic, oc) = (&input[pos..pos + take], &mut out[pos..pos + take]);
-            for (o, (i, k)) in oc.iter_mut().zip(ic.iter().zip(&ks[..take])) {
-                *o = i ^ k;
+            for (o, k) in buf[pos..pos + take].iter_mut().zip(&ks[..take]) {
+                *o ^= k;
             }
             counter = counter.wrapping_add(take.div_ceil(64) as u32);
             pos += take;
         } else {
             let take = rem.min(64);
             let ksb = chacha20_block(key, counter, nonce);
-            let (ic, oc) = (&input[pos..pos + take], &mut out[pos..pos + take]);
-            for (o, (i, k)) in oc.iter_mut().zip(ic.iter().zip(&ksb[..take])) {
-                *o = i ^ k;
+            for (o, k) in buf[pos..pos + take].iter_mut().zip(&ksb[..take]) {
+                *o ^= k;
             }
             counter = counter.wrapping_add(1);
             pos += take;
@@ -140,21 +160,21 @@ fn keystream_xor_simd(key: &[u8; 32], nonce: &[u8; 12], input: &[u8], out: &mut 
 /// （<256 字节）回退逐块标量 [`chacha20_block`]。无秘密条件分支/访存
 ///（counter 与长度均为公开值）。
 #[cfg(not(feature = "simd"))]
-fn keystream_xor_scalar(key: &[u8; 32], nonce: &[u8; 12], input: &[u8], out: &mut [u8]) {
+fn keystream_xor_scalar(key: &[u8; 32], nonce: &[u8; 12], buf: &mut [u8]) {
     let mut counter = 1u32;
     let mut ks = [0u8; 256];
-    for (in_chunk, out_chunk) in input.chunks(256).zip(out.chunks_mut(256)) {
-        if in_chunk.len() == 256 {
+    for chunk in buf.chunks_mut(256) {
+        if chunk.len() == 256 {
             chacha20_blocks4(key, counter, nonce, &mut ks);
-            for (o, (i, k)) in out_chunk.iter_mut().zip(in_chunk.iter().zip(ks)) {
-                *o = i ^ k;
+            for (o, k) in chunk.iter_mut().zip(ks) {
+                *o ^= k;
             }
             counter = counter.wrapping_add(4);
         } else {
-            for (ic, oc) in in_chunk.chunks(64).zip(out_chunk.chunks_mut(64)) {
+            for block in chunk.chunks_mut(64) {
                 let ksb = chacha20_block(key, counter, nonce);
-                for (o, (i, k)) in oc.iter_mut().zip(ic.iter().zip(ksb)) {
-                    *o = i ^ k;
+                for (o, k) in block.iter_mut().zip(ksb) {
+                    *o ^= k;
                 }
                 counter = counter.wrapping_add(1);
             }
@@ -815,9 +835,9 @@ mod tests {
             0usize, 1, 63, 64, 65, 255, 256, 257, 511, 512, 513, 1024, 1025, 1500, 1601, 2048,
         ] {
             let input = &data[..len];
-            let mut fast = vec![0u8; len];
-            keystream_xor(&key, &nonce, input, &mut fast);
-            // 参考实现：counter 从 1 起（与 keystream_xor 一致）
+            let mut fast = input.to_vec();
+            keystream_xor_in_place(&key, &nonce, &mut fast);
+            // 参考实现：counter 从 1 起（与 keystream_xor_in_place 一致）
             let mut expect = vec![0u8; len];
             let mut counter = 1u32;
             for (ic, oc) in input.chunks(64).zip(expect.chunks_mut(64)) {

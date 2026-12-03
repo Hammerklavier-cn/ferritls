@@ -1,9 +1,11 @@
 //! AEAD 基准：AES-128/256-GCM、AES-128-CCM（TLS 参数集）、
-//! ChaCha20-Poly1305 的 seal 与 open。
+//! ChaCha20-Poly1305 的 seal 与 open；`sm` feature 下另有 SM4-GCM /
+//! SM4-CCM（RFC 8998 参数集）同形态案例。
 //!
 //! 两档输入：1350 B（典型 TLS 记录载荷）与 16 KiB（大记录/吞吐参考）；
 //! AAD 固定 5 B（对应 TLS 记录头）。经 criterion 的 release profile
-//! （workspace `lto = "thin"`）运行：`cargo bench -p ferritls-core --bench aead`。
+//! （workspace `lto = "thin"`）运行：`cargo bench -p ferritls-core --bench aead`
+//! （SM 案例加 `--features sm`）。
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use ferritls_core::ccm::Aes128CcmTls;
@@ -68,6 +70,35 @@ fn bench_aead(c: &mut Criterion) {
             &ct_chacha,
             |b, ct| b.iter(|| chacha.open(&NONCE, &AAD, ct).expect("tag valid")),
         );
+
+        // SM4-GCM / SM4-CCM（sm feature；RFC 8998 记录层 AEAD）。
+        #[cfg(feature = "sm")]
+        {
+            use ferritls_core::ccm::Sm4Ccm;
+            use ferritls_core::gcm::Sm4Gcm;
+
+            let sm4gcm = Sm4Gcm::new(&[0x05; 16]);
+            let ct_sm4gcm = sm4gcm.seal(&NONCE, &AAD, pt);
+            group.bench_with_input(BenchmarkId::new("sm4gcm-seal", size), pt, |b, pt| {
+                b.iter(|| sm4gcm.seal(&NONCE, &AAD, pt))
+            });
+            group.bench_with_input(
+                BenchmarkId::new("sm4gcm-open", size),
+                &ct_sm4gcm,
+                |b, ct| b.iter(|| sm4gcm.open(&NONCE, &AAD, ct).expect("tag valid")),
+            );
+
+            let sm4ccm = Sm4Ccm::new(&[0x06; 16]);
+            let ct_sm4ccm = sm4ccm.seal(&NONCE, &AAD, pt).expect("ccm length ok");
+            group.bench_with_input(BenchmarkId::new("sm4ccm-seal", size), pt, |b, pt| {
+                b.iter(|| sm4ccm.seal(&NONCE, &AAD, pt).expect("ccm length ok"))
+            });
+            group.bench_with_input(
+                BenchmarkId::new("sm4ccm-open", size),
+                &ct_sm4ccm,
+                |b, ct| b.iter(|| sm4ccm.open(&NONCE, &AAD, ct).expect("tag valid")),
+            );
+        }
     }
     group.finish();
 }

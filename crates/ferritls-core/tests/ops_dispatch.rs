@@ -8,8 +8,10 @@
 
 mod common;
 
+#[cfg(not(feature = "fips"))]
+use ferritls_core::ccm::Aes128CcmAny;
 use ferritls_core::gcm::Aes128Gcm;
-use ferritls_core::ops::{self, AeadGcm, AeadOps, HashOps};
+use ferritls_core::ops::{self, AeadCcm, AeadCcmOps, AeadGcm, AeadOps, HashOps};
 use ferritls_core::sha2::Sha256;
 
 // —— mock 后端：行为刻意与任何真密码学不同，使分发路径可观测 ——
@@ -45,6 +47,38 @@ impl AeadOps for MockAead {
 
     fn aes256_gcm(&self, _key: &[u8; 32]) -> Box<dyn AeadGcm> {
         Box::new(MockGcm)
+    }
+}
+
+struct MockCcm;
+
+impl AeadCcm for MockCcm {
+    fn seal(&self, _nonce: &[u8], _aad: &[u8], buf: &mut [u8], tag_out: &mut [u8]) {
+        buf.fill(0xAA);
+        tag_out.fill(0xBB);
+    }
+
+    fn open_compute_tag(&self, _nonce: &[u8], _aad: &[u8], buf: &mut [u8], tag_out: &mut [u8]) {
+        buf.fill(0xCC);
+        tag_out.fill(0xDD);
+    }
+
+    fn clone_box(&self) -> Box<dyn AeadCcm> {
+        Box::new(MockCcm)
+    }
+}
+
+impl AeadCcmOps for MockAead {
+    fn name(&self) -> &'static str {
+        "mock-aead"
+    }
+
+    fn aes128_ccm(&self, _key: &[u8; 16], _tag_len: usize) -> Box<dyn AeadCcm> {
+        Box::new(MockCcm)
+    }
+
+    fn aes256_ccm(&self, _key: &[u8; 32], _tag_len: usize) -> Box<dyn AeadCcm> {
+        Box::new(MockCcm)
     }
 }
 
@@ -104,6 +138,14 @@ fn dispatch_and_install_semantics() {
         b"secret".to_vec()
     );
 
+    // CCM 软件默认路径（安装前构造，供 2c 的保持性断言）。
+    let c = Aes128CcmAny::new(&[0x07; 16], 16).unwrap();
+    let ccm_sealed = c.seal(&[0x01; 12], b"aad", b"secret").unwrap();
+    assert_eq!(
+        c.open(&[0x01; 12], b"aad", &ccm_sealed).unwrap(),
+        b"secret".to_vec()
+    );
+
     // 2) 安装 mock 后端 → 新实例分发可观测；注册表可观测为已安装。
     ops::install(&MOCK_AEAD).expect("first install succeeds");
     assert!(
@@ -136,6 +178,40 @@ fn dispatch_and_install_semantics() {
         g.open(&[0x01; 12], b"aad", &sealed_again).unwrap(),
         b"secret".to_vec(),
         "pre-install instance still decrypts after install"
+    );
+
+    // 2c) CCM 注册表独立于 GCM：install_ccm 后新实例分发可观测。
+    ops::install_ccm(&MOCK_AEAD).expect("first ccm install succeeds");
+    assert!(
+        ops::installed_ccm().is_some(),
+        "installed CCM backend observable"
+    );
+    assert_eq!(ops::installed_ccm().unwrap().name(), "mock-aead");
+    let mock_c = Aes128CcmAny::new(&[0x07; 16], 16).unwrap();
+    let mut mock_buf = *b"xy";
+    let mut mock_tag = [0u8; 16];
+    mock_c
+        .seal_in_place(&[0x01; 12], b"aad", &mut mock_buf, &mut mock_tag)
+        .unwrap();
+    assert_eq!(mock_buf, [0xAA, 0xAA], "ccm seal routes through mock");
+    assert_eq!(mock_tag, [0xBB; 16]);
+    // open：mock 计算标签 0xDD.. 与 seal 的 0xBB.. 不匹配 → 统一失败
+    // 且缓冲零化。
+    assert_eq!(
+        mock_c.open_in_place(&[0x01; 12], b"aad", &mut mock_buf, &mock_tag),
+        Err(ferritls_core::Error::VerificationFailed)
+    );
+    assert!(mock_buf.iter().all(|&b| b == 0), "failed ccm open zeroizes");
+    // 安装前构造的 CCM 实例保持软件核心（同 2b 契约）。
+    assert_eq!(
+        c.seal(&[0x01; 12], b"aad", b"secret").unwrap(),
+        ccm_sealed,
+        "pre-install ccm instance keeps its software core"
+    );
+    // CCM 二次安装拒绝。
+    assert_eq!(
+        ops::install_ccm(&MOCK_AEAD),
+        Err(ferritls_core::Error::Unsupported)
     );
 
     // 3) 二次安装（含同一后端）拒绝。
@@ -171,11 +247,16 @@ fn fips_refuses_install() {
         Err(ferritls_core::Error::Unsupported)
     );
     assert_eq!(
+        ops::install_ccm(&MOCK_AEAD),
+        Err(ferritls_core::Error::Unsupported)
+    );
+    assert_eq!(
         ops::install_hash(&MOCK_HASH),
         Err(ferritls_core::Error::Unsupported)
     );
     // 注册表保持为空（批准模式固定软件路径的观测面）。
     assert!(ops::installed_aead().is_none());
+    assert!(ops::installed_ccm().is_none());
     assert!(ops::installed_hash().is_none());
     // 软件路径仍然可用。
     let d = Sha256::one_shot(b"abc");

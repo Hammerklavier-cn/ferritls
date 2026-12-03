@@ -65,3 +65,53 @@ fn chacha20poly1305_rejects_short_ciphertext_and_tag() {
         );
     }
 }
+
+/// 就地 API（记录层热路径）：与 Vec API 逐字节一致 + 往返 + 失败
+/// 路径统一错误 + 标签长度错误归一。边界长度全覆盖。
+#[test]
+fn chacha20poly1305_in_place_api() {
+    let key = [0x04u8; 32];
+    let nonce = [0x42u8; 12];
+    let aad = b"tls record aad";
+    let aead = ChaCha20Poly1305::new(&key);
+    for len in [
+        0usize, 1, 15, 16, 17, 63, 64, 65, 255, 256, 257, 1350, 16384,
+    ] {
+        let pt: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+        let sealed = aead.seal(&nonce, aad, &pt);
+
+        let mut buf = pt.clone();
+        let tag = aead.seal_in_place(&nonce, aad, &mut buf);
+        assert_eq!(buf, sealed[..len], "ct len={len}");
+        assert_eq!(tag.as_slice(), &sealed[len..], "tag len={len}");
+        aead.open_in_place(&nonce, aad, &mut buf, &tag)
+            .expect("in-place open");
+        assert_eq!(buf, pt, "roundtrip len={len}");
+
+        // 交叉：Vec seal 产物经就地 open。
+        let mut buf2 = sealed[..len].to_vec();
+        aead.open_in_place(&nonce, aad, &mut buf2, &sealed[len..])
+            .expect("cross open");
+        assert_eq!(buf2, pt);
+
+        // 篡改标签：统一错误；先验后出——buf 保持密文原样。
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 1;
+        let mut buf3 = sealed[..len].to_vec();
+        assert_eq!(
+            aead.open_in_place(&nonce, aad, &mut buf3, &bad_tag),
+            Err(ferritls_core::Error::VerificationFailed),
+            "tampered tag len={len}"
+        );
+        assert_eq!(
+            buf3,
+            sealed[..len],
+            "failed open leaves ciphertext len={len}"
+        );
+        assert!(
+            aead.open_in_place(&nonce, aad, &mut buf3, &tag[..15])
+                .is_err(),
+            "short tag len={len}"
+        );
+    }
+}

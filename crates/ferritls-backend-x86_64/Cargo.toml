@@ -11,7 +11,7 @@ readme = "README.md"
 keywords = ["cryptography", "tls", "aes", "x86-64", "sha"]
 categories.workspace = true
 authors.workspace = true
-description = "AES-NI + CLMUL + SHA-NI execution core for ferritls-core (out of the FIPS boundary, x86_64 only)"
+description = "AES-NI + CLMUL (GCM/CCM) + SHA-NI execution core for ferritls-core (out of the FIPS boundary, x86_64 only)"
 
 [dependencies]
 ferritls-core = { workspace = true }

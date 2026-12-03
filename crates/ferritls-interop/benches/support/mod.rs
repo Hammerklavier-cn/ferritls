@@ -6,6 +6,9 @@
 
 #![allow(dead_code)]
 
+#[cfg(feature = "tls12")]
+pub mod tls12;
+
 use std::borrow::Cow;
 use std::hash::Hasher;
 use std::sync::Arc;

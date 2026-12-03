@@ -242,3 +242,26 @@ fn ecdh_peer_seeds_complete_exchange() {
         assert!(got.is_ok(), "{name}: valid 点必须完成交换");
     }
 }
+
+/// verify-sm2 种子：与 `fuzz/fuzz_targets/verify_sm2.rs` 同构。
+/// 两个 valid 种子分别覆盖 ID_DEFAULT / ID_TLS13（固定消息的签名）。
+#[cfg(feature = "sm")]
+#[test]
+fn verify_sm2_seeds_parse_and_verify() {
+    use ferritls_core::sign::sm2::{ID_DEFAULT, ID_TLS13, VerifyKey};
+
+    for (name, data) in read_seeds("verify-sm2") {
+        assert!(data.len() >= 66, "{name}: 种子过短");
+        let id = if data[0] & 1 == 0 {
+            ID_DEFAULT
+        } else {
+            ID_TLS13
+        };
+        let vk = VerifyKey::from_sec1_point(&data[1..66])
+            .unwrap_or_else(|e| panic!("{name}: 公钥解析失败: {e:?}"));
+        let verified = vk.verify(id, b"ferritls-sm2-fuzz", &data[66..]).is_ok();
+        if name == "default.bin" || name == "tls13.bin" {
+            assert!(verified, "{name}: valid 种子必须验证通过");
+        }
+    }
+}

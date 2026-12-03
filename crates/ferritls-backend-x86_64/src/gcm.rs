@@ -204,7 +204,7 @@ fn open_hw<const N: usize>(
 
 /// 轮密钥装入向量（公开的轮号索引，无秘密相关访存）。
 #[inline]
-fn load_keys<const N: usize>(rk: &[[u8; 16]; N]) -> [__m128i; N] {
+pub(crate) fn load_keys<const N: usize>(rk: &[[u8; 16]; N]) -> [__m128i; N] {
     core::array::from_fn(|i| raw::loadu(&rk[i]))
 }
 
@@ -214,8 +214,16 @@ fn load_keys<const N: usize>(rk: &[[u8; 16]; N]) -> [__m128i; N] {
 /// 回环）。
 #[inline]
 #[target_feature(enable = "aes")]
-fn aes_encrypt_vec(keys: &[__m128i], block: [u8; 16]) -> __m128i {
-    let mut b = _mm_xor_si128(raw::loadu(&block), keys[0]);
+pub(crate) fn aes_encrypt_vec(keys: &[__m128i], block: [u8; 16]) -> __m128i {
+    aes_encrypt_vec_v(keys, raw::loadu(&block))
+}
+
+/// [`aes_encrypt_vec`] 的向量入参形态（CBC-MAC 链等中间量全程留在
+/// 向量寄存器，避免 store→load 回环）。
+#[inline]
+#[target_feature(enable = "aes")]
+pub(crate) fn aes_encrypt_vec_v(keys: &[__m128i], block: __m128i) -> __m128i {
+    let mut b = _mm_xor_si128(block, keys[0]);
     for k in &keys[1..keys.len() - 1] {
         b = _mm_aesenc_si128(b, *k);
     }
@@ -304,7 +312,7 @@ fn bcast_sub(x: __m128i) -> __m128i {
 
 /// AES-128：11 个轮密钥（FIPS-197）。
 #[target_feature(enable = "aes")]
-fn expand_128(key: &[u8; 16]) -> [[u8; 16]; 11] {
+pub(crate) fn expand_128(key: &[u8; 16]) -> [[u8; 16]; 11] {
     const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36];
     let mut rk = [[0u8; 16]; 11];
     rk[0] = *key;
@@ -319,7 +327,7 @@ fn expand_128(key: &[u8; 16]) -> [[u8; 16]; 11] {
 /// AES-256：15 个轮密钥（FIPS-197；偶数步带 RotWord+Rcon，奇数步仅
 /// SubWord）。60 字 = 输入 8 字 + 6 对推导 + 收尾单个偶数步。
 #[target_feature(enable = "aes")]
-fn expand_256(key: &[u8; 32]) -> [[u8; 16]; 15] {
+pub(crate) fn expand_256(key: &[u8; 32]) -> [[u8; 16]; 15] {
     const RCON: [u8; 7] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40];
     let mut rk = [[0u8; 16]; 15];
     rk[0] = key[..16].try_into().expect("16 bytes");

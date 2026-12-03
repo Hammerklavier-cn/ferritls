@@ -48,3 +48,73 @@ fn minimal_record_roundtrip() {
     )
     .expect("1-byte roundtrip");
 }
+
+// ---------- TLS 1.2（显式 nonce 记录格式） ----------
+//
+// TLS 1.2 的 GCM/CCM 记录多出 8 字节 explicit nonce（外加 tag），
+// 但明文分片上限仍是 16 KiB；这里用钉扎套件确保协商不会回落到
+// TLS 1.3，验证满记录、分片与最小负载三条边界。
+#[cfg(feature = "tls12")]
+mod tls12 {
+    use super::*;
+
+    fn configs(
+        suite: &'static rustls::Tls12CipherSuite,
+    ) -> (rustls::ServerConfig, rustls::ClientConfig) {
+        let provider = common::ferritls_pinned_tls12(suite, ferritls_rustls::kx::X25519_GROUP);
+        (
+            common::server_config(provider.clone()).expect("server config"),
+            common::client_config(provider),
+        )
+    }
+
+    #[test]
+    fn gcm_max_length_record_16k_roundtrip() {
+        let (server, client) =
+            configs(ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256());
+        common::transfer_roundtrip(server, client, &payload(16 * 1024))
+            .expect("tls12 GCM 16 KiB roundtrip");
+    }
+
+    #[test]
+    fn ccm_max_length_record_16k_roundtrip() {
+        let (server, client) =
+            configs(ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_256_ccm());
+        common::transfer_roundtrip(server, client, &payload(16 * 1024))
+            .expect("tls12 CCM 16 KiB roundtrip");
+    }
+
+    #[test]
+    fn forced_fragmentation_roundtrip() {
+        let (mut server, mut client) =
+            configs(ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256());
+        server.max_fragment_size = Some(512);
+        client.max_fragment_size = Some(512);
+        common::transfer_roundtrip(server, client, &payload(4096))
+            .expect("tls12 fragmented roundtrip");
+    }
+
+    #[test]
+    fn ccm_forced_fragmentation_roundtrip() {
+        let (mut server, mut client) =
+            configs(ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_ccm());
+        server.max_fragment_size = Some(512);
+        client.max_fragment_size = Some(512);
+        common::transfer_roundtrip(server, client, &payload(4096))
+            .expect("tls12 CCM fragmented roundtrip");
+    }
+
+    #[test]
+    fn minimal_record_roundtrip() {
+        let (server, client) =
+            configs(ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256());
+        common::transfer_roundtrip(server, client, b"x").expect("tls12 1-byte roundtrip");
+    }
+
+    #[test]
+    fn ccm_minimal_record_roundtrip() {
+        let (server, client) =
+            configs(ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_256_ccm());
+        common::transfer_roundtrip(server, client, b"x").expect("tls12 CCM 1-byte roundtrip");
+    }
+}

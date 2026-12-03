@@ -317,6 +317,8 @@ enum KeyKind {
     P384(EcdsaP384Key),
     Ed25519(Ed25519Key),
     Rsa(Box<RsaKey>),
+    #[cfg(all(feature = "sm", not(feature = "fips")))]
+    Sm2(Box<crate::sm::Sm2Key>),
 }
 
 impl KeyKind {
@@ -326,6 +328,8 @@ impl KeyKind {
             Self::P384(key) if key.has_spki() => Ok(Box::new(key)),
             Self::Ed25519(key) => Ok(Box::new(key)),
             Self::Rsa(key) => Ok(key),
+            #[cfg(all(feature = "sm", not(feature = "fips")))]
+            Self::Sm2(key) => Ok(key),
             Self::P256(_) | Self::P384(_) => Err(RustlsError::General(
                 "failed to derive ECDSA public key".into(),
             )),
@@ -355,6 +359,21 @@ fn parse_pkcs8(der: &[u8]) -> Result<KeyKind, RustlsError> {
                 .try_into()
                 .map_err(|_| RustlsError::General("invalid Ed25519 seed length".into()))?;
             Ok(KeyKind::Ed25519(Ed25519Key::new(&seed)))
+        }
+        ferritls_core::der::ParsedPrivateKey::Sm2 { scalar, .. } => {
+            // M9.4：sm 开且 fips 关时真实装配（RFC 8998 sm2sig_sm3）；
+            // 其余 feature 组合显式错误（SM2 密码学 sm 门控）。
+            #[cfg(all(feature = "sm", not(feature = "fips")))]
+            {
+                crate::sm::Sm2Key::new(&scalar).map(|k| KeyKind::Sm2(Box::new(k)))
+            }
+            #[cfg(not(all(feature = "sm", not(feature = "fips"))))]
+            {
+                let _ = scalar;
+                Err(RustlsError::General(
+                    "SM2 keys require the sm feature (non-fips build)".into(),
+                ))
+            }
         }
     }
 }
@@ -412,6 +431,8 @@ pub fn any_ecdsa_type(der: &PrivateKeyDer<'_>) -> Result<Box<dyn SigningKey>, Ru
         KeyKind::Ed25519(_) | KeyKind::Rsa(_) => {
             Err(RustlsError::General("not an ECDSA key".into()))
         }
+        #[cfg(all(feature = "sm", not(feature = "fips")))]
+        KeyKind::Sm2(_) => Err(RustlsError::General("not an ECDSA key".into())),
     }
 }
 

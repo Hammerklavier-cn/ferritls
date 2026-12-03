@@ -1,8 +1,9 @@
 //! 数字签名：ECDSA（P-256/P-384，RFC 6979 确定性 nonce）、Ed25519
-//! （RFC 8032）、RSA（PKCS#1 v1.5 / PSS，M4b 落地）。
+//! （RFC 8032）、RSA（PKCS#1 v1.5 / PSS，M4b 落地）。`sm` feature 下
+//! 另有 SM2（GB/T 32918.2 / RFC 8998，随机 k，M9.3）。
 //!
 //! 批准状态：ECDSA P-256/384 与 RSA 为 FIPS 批准；**Ed25519 非批准**
-//! （FIPS 186-5 不含 EdDSA）。
+//! （FIPS 186-5 不含 EdDSA）；SM2 非批准。
 //!
 //! **显式省略**：Ed448（需 Goldilocks 域 GF(2^448−2^224−1) 与
 //! SHAKE-256，域类型不存在）与 `ecdsa_secp521r1_sha512`（依赖 P-521，
@@ -305,6 +306,391 @@ pub mod ecdsa {
         HmacSha384,
         "P-384 ECDSA（SHA-384，RFC 6979 确定性 nonce）。"
     );
+}
+
+// ---------------------------------------------------------------------------
+// SM2（GB/T 32918.2 / RFC 8998，M9.3）——FIPS 非批准，sm feature
+// ---------------------------------------------------------------------------
+
+/// SM2 签名命名空间（curveSM2 固定，RFC 8998 §3.2.1；`sm` feature）。
+///
+/// 与 ECDSA 的算法差异（GB/T 32918.2）：
+/// - 消息先与 ZA 联合哈希：`e = SM3(ZA‖M)`，其中
+///   `ZA = SM3(ENTL‖ID‖a‖b‖Gx‖Gy‖Px‖Py)`（ENTL = ID 比特长的 2 字节
+///   BE）；**ID 由调用方显式传入**——RFC 8998 双 ID 语义（握手
+///   CertificateVerify 用 `ID_TLS13`，证书链验证用 `ID_DEFAULT`，
+///   见 docs/SM.md §3）；
+/// - nonce k **随机**（GB/T 32918.2 要求；OS 熵 64 字节 mod n 归约，
+///   偏置 ≤ 2⁻²⁵⁶，同 `ecdh::SecretKey::generate` 先例），不套 RFC 6979；
+/// - `r = (e + x(k·G)) mod n`，`s = (1+d)⁻¹·(k − r·d) mod n`；
+///   签名 DER 编码 SEQUENCE{r, s}（与 ECDSA 同形态）。
+///
+/// 侧信道设计（详见 docs/ROADMAP.md M9.3 设计说明）：标量乘经
+/// `ecdh::sm2` 的盲化阶梯（d′ = d + r·n）；标量域算术全 ct
+/// Montgomery；重试条件 r=0 / r+k=n / s=0 为概率 ~2⁻²⁵⁶ 的秘密分支
+/// （ECDSA `sign` 零检查同先例）；验证路径全公开数据。私钥 d 与
+/// 熵种子 Drop/显式零化。公钥点 (d·G) 懒缓存（公开数据，见
+/// `SigningKey`）——签名稳态只剩 k·G 一次盲化标量乘。
+///
+/// 向量：GB/T 32918.2-2016 附录 A.2 示例（示例曲线，独立 Python
+/// 参照锚定）+ curveSM2 派生向量（OpenSSL 交叉），见
+/// `tests/sm2.rs` 与 docs/VECTOR-PROVENANCE.md。
+#[cfg(feature = "sm")]
+pub mod sm2 {
+    use crate::ct::zeroize::Zeroize;
+    use crate::ecdh::sm2 as crv;
+    use crate::fields::FpSm2Scalar as S;
+    use crate::sm3::Sm3;
+
+    /// 坐标/标量字节数。
+    pub const SEED_LEN: usize = 32;
+    /// RFC 8998 §3.2.1 握手 CertificateVerify 的 SM2 ID。
+    pub const ID_TLS13: &[u8] = b"TLSv1.3+GM+Cipher+Suite";
+    /// GM/T 0009-2012 默认 ID（证书链验证，RFC 8998 §3.2.1）。
+    pub const ID_DEFAULT: &[u8] = b"1234567812345678";
+
+    /// 随机 k / 密钥生成的最大尝试次数（同 `ecdh::SecretKey::generate`
+    /// 先例；每轮拒绝概率 ~2⁻²⁵⁶，全部失败视为熵源异常）。
+    const GEN_ATTEMPTS: usize = 8;
+
+    /// SM2 签名私钥（d ∈ [1, n−2]，`ZeroizeOnDrop`）。
+    ///
+    /// 公钥点 (d·G) 经 `OnceLock` 懒缓存：ZA 每次签名都要用公钥，
+    /// 缓存后签名只剩 k·G 一次盲化标量乘（公钥是公开数据，缓存无
+    /// ct/零化顾虑；首次计算仍走盲化路径，熵失败照常传播）。
+    #[derive(Clone)]
+    pub struct SigningKey {
+        d: [u64; S::LIMBS],
+        pk: std::sync::OnceLock<(crv::F, crv::F)>,
+    }
+
+    impl SigningKey {
+        /// 本算法在 FIPS 140-3 下的批准状态。
+        pub const APPROVAL: crate::Approval = crate::Approval::NonApproved;
+
+        /// 由 32 字节 BE 标量装载：要求 d ∈ [1, n−2]（GB/T 32918.2
+        /// §6.1：d=0 非法；d=n−1 使 1+d ≡ 0 不可逆）。全宽比较，
+        /// 趟数与 d 无关（装载期一次，同 RSA 装载校验层级注记）。
+        pub fn from_scalar(bytes: &[u8; SEED_LEN]) -> Result<Self, crate::Error> {
+            let mut limbs = [0u64; S::LIMBS];
+            for (i, chunk) in bytes.rchunks(8).enumerate() {
+                let mut w = [0u8; 8];
+                w[8 - chunk.len()..].copy_from_slice(chunk);
+                limbs[i] = u64::from_be_bytes(w);
+            }
+            // d = 0 / d ≥ n / d = n−1 一律拒绝（掩码合成，无提前返回）。
+            let mut acc = 0u64;
+            for &l in limbs.iter() {
+                acc |= l;
+            }
+            let zero = ((acc | acc.wrapping_neg()) >> 63).wrapping_sub(1);
+            let geq_n = (S::geq_canonical(&limbs) as u64).wrapping_neg();
+            let mut n1 = S::P;
+            n1[0] -= 1; // n 为奇数，无借位
+            let mut diff = 0u64;
+            for (l, n1l) in limbs.iter().zip(n1.iter()) {
+                diff |= l ^ n1l;
+            }
+            let eq_n1 = ((diff | diff.wrapping_neg()) >> 63).wrapping_sub(1);
+            if (zero | geq_n | eq_n1) != 0 {
+                return Err(crate::Error::InvalidInput);
+            }
+            Ok(Self {
+                d: limbs,
+                pk: std::sync::OnceLock::new(),
+            })
+        }
+
+        /// 生成新私钥（OS 熵直读 + mod n 归约，拒绝 0 与 n−1）。
+        pub fn generate() -> Result<Self, crate::Error> {
+            for _ in 0..GEN_ATTEMPTS {
+                let mut seed = [0u8; 2 * SEED_LEN];
+                crate::entropy::fill(&mut seed)?;
+                let d = S::from_bytes_be_mod(&seed);
+                seed.zeroize(); // 熵衍生的标量材料，导入后零化
+                let mut n1 = S::P;
+                n1[0] -= 1;
+                if !d.is_zero() && d.to_raw() != n1 {
+                    return Ok(Self {
+                        d: d.to_raw(),
+                        pk: std::sync::OnceLock::new(),
+                    });
+                }
+            }
+            Err(crate::Error::EntropyFailed)
+        }
+
+        /// 公钥（未压缩 SEC1：0x04 || X || Y）。
+        /// 首次调用计算 d·G（盲化标量乘），OS 熵不可用返回
+        /// `Error::EntropyFailed`；结果缓存，后续调用不再消耗熵。
+        pub fn public_key_sec1(&self) -> Result<[u8; 1 + 2 * SEED_LEN], crate::Error> {
+            let (x, y) = self.public_point()?;
+            let mut out = [0u8; 1 + 2 * SEED_LEN];
+            out[0] = 0x04;
+            out[1..1 + SEED_LEN].copy_from_slice(&x.to_bytes_be());
+            out[1 + SEED_LEN..].copy_from_slice(&y.to_bytes_be());
+            Ok(out)
+        }
+
+        /// 公钥点（懒缓存；公开数据）。并发首次调用可能重复计算，
+        /// `get_or_init` 只保留一份——结果确定性一致，无正确性影响。
+        fn public_point(&self) -> Result<(crv::F, crv::F), crate::Error> {
+            if let Some(p) = self.pk.get() {
+                return Ok(*p);
+            }
+            let p = crv::mul_base(&self.d)?;
+            Ok(*self.pk.get_or_init(|| p))
+        }
+
+        /// 对消息签名（随机 k，GB/T 32918.2）：返回 DER 编码的
+        /// SEQUENCE{r, s}。`id` 为 SM2 用户标识（双 ID 语义见模块文档）。
+        /// OS 熵不可用返回 `Error::EntropyFailed`。
+        pub fn sign(&self, id: &[u8], message: &[u8]) -> Result<Vec<u8>, crate::Error> {
+            let e = self.digest_e(id, message)?;
+            for _ in 0..GEN_ATTEMPTS {
+                let mut seed = [0u8; 2 * SEED_LEN];
+                crate::entropy::fill(&mut seed)?;
+                let k = S::from_bytes_be_mod(&seed);
+                seed.zeroize(); // 熵衍生的 nonce 材料，导入后零化
+                if k.is_zero() {
+                    continue;
+                }
+                if let Some(sig) = self.try_sign(&e, &k)? {
+                    return Ok(sig);
+                }
+                // r=0 / r+k=n / s=0：概率 ~2⁻²⁵⁶，重抽 k（GB/T A5/A7）。
+            }
+            Err(crate::Error::EntropyFailed)
+        }
+
+        /// **测试/向量专用**：固定 nonce k 的确定性签名入口（生产
+        /// 路径必须用 [`SigningKey::sign`] 的随机 k）。k 必须严格属于
+        /// [1, n−1]；k 触发 r=0 / r+k=n / s=0 退化时返回 `InvalidInput`。
+        ///
+        /// # 安全警告
+        ///
+        /// 调用方必须保证 k 来自密码学安全随机源且**每个签名唯一**。
+        /// 固定、可预测或重复的 k 会直接泄漏私钥 d（SM2/ECDSA 通用
+        /// 结论）；本入口只为 ACVP/官方向量复现而公开，生产代码不得使用。
+        #[doc(hidden)]
+        pub fn sign_with_k_for_test(
+            &self,
+            id: &[u8],
+            message: &[u8],
+            k: &[u8; SEED_LEN],
+        ) -> Result<Vec<u8>, crate::Error> {
+            let n_be = n_bytes_be();
+            // k ≥ n 拒绝（全等即 k = n 也拒绝——先假设 ≥，遇到更小
+            // 字节才推翻；k = 0 由 nonzero 检查拒绝）。
+            let mut ge_n = true;
+            let mut nonzero = false;
+            for i in 0..SEED_LEN {
+                if k[i] < n_be[i] {
+                    ge_n = false;
+                    break;
+                }
+                if k[i] > n_be[i] {
+                    break;
+                }
+            }
+            for &b in k {
+                nonzero |= b != 0;
+            }
+            if ge_n || !nonzero {
+                return Err(crate::Error::InvalidInput);
+            }
+            let e = self.digest_e(id, message)?;
+            let k_s = S::from_bytes_be_mod(k); // k < n，无损
+            self.try_sign(&e, &k_s)?.ok_or(crate::Error::InvalidInput)
+        }
+
+        /// e = SM3(ZA‖M)（mod n 导入；ZA 含公钥，经懒缓存取公钥点）。
+        fn digest_e(&self, id: &[u8], message: &[u8]) -> Result<S, crate::Error> {
+            let (px, py) = self.public_point()?;
+            let za = za(id, &px, &py)?;
+            let mut h = Sm3::new();
+            h.update(&za);
+            h.update(message);
+            Ok(S::from_bytes_be_mod(&h.finalize()))
+        }
+
+        /// 单次签名尝试：`Ok(None)` = r/s 退化需重抽 k。
+        fn try_sign(&self, e: &S, k: &S) -> Result<Option<Vec<u8>>, crate::Error> {
+            let d_m = S::from_raw(self.d);
+            let (x1, _) = crv::mul_base(&k.to_raw())?;
+            let r = e.add(&S::from_bytes_be_mod(&x1.to_bytes_be()));
+            // GB/T 32918.2 A5：r=0 或 r+k=n 重试。
+            if r.is_zero() || r.add(k).is_zero() {
+                return Ok(None);
+            }
+            let s = S::one().add(&d_m).invert().mul(&k.sub(&r.mul(&d_m)));
+            // A7：s=0 重试。
+            if s.is_zero() {
+                return Ok(None);
+            }
+            Ok(Some(super::encode_der_sig(
+                &r.to_bytes_be(),
+                &s.to_bytes_be(),
+            )))
+        }
+    }
+
+    impl Drop for SigningKey {
+        fn drop(&mut self) {
+            self.d.fill(0);
+        }
+    }
+
+    impl std::fmt::Debug for SigningKey {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("sm2::SigningKey")
+        }
+    }
+
+    /// ZA = SM3(ENTL‖ID‖a‖b‖Gx‖Gy‖Px‖Py)（GB/T 32918.2 §5.5）。
+    /// 曲线参数全部由域常数派生（a = p−3），不手抄字节。
+    /// ENTL 为 16 比特比特长——ID 超过 8191 字节返回 `InvalidInput`。
+    fn za(id: &[u8], px: &crv::F, py: &crv::F) -> Result<[u8; 32], crate::Error> {
+        if id.len() > 8191 {
+            return Err(crate::Error::InvalidInput);
+        }
+        let entl = ((id.len() as u16) * 8).to_be_bytes();
+        let a = crv::F::zero().sub(&crv::F::three()); // a = −3 mod p
+        let mut h = Sm3::new();
+        h.update(&entl);
+        h.update(id);
+        h.update(&a.to_bytes_be());
+        h.update(&crv::curve_b().to_bytes_be());
+        h.update(&crv::gx().to_bytes_be());
+        h.update(&crv::gy().to_bytes_be());
+        h.update(&px.to_bytes_be());
+        h.update(&py.to_bytes_be());
+        Ok(h.finalize())
+    }
+
+    /// 模数 n 的规范 BE 字节（S::P 即 n 的普通形式 limbs；严禁经
+    /// from_raw/to_raw 转换——模数在 mod n 下映射为 0，ECDSA 同款注记）。
+    fn n_bytes_be() -> [u8; SEED_LEN] {
+        let mut out = [0u8; SEED_LEN];
+        for j in 0..S::LIMBS {
+            out[(S::LIMBS - 1 - j) * 8..(S::LIMBS - j) * 8].copy_from_slice(&S::P[j].to_be_bytes());
+        }
+        out
+    }
+
+    /// 解析 DER 签名并返回 (r, s) 的定长 BE 形式（与 ECDSA parse_sig
+    /// 同形态：严格最短编码、r/s ∈ [1, n−1]、无尾随字节）。
+    fn parse_sig(signature_der: &[u8]) -> Result<([u8; SEED_LEN], [u8; SEED_LEN]), crate::Error> {
+        let (rs_body, rest) = crate::der::sequence(signature_der)?;
+        if !rest.is_empty() {
+            return Err(crate::Error::InvalidInput);
+        }
+        let (r_bytes, rest) = crate::der::integer(rs_body)?;
+        let (s_bytes, rest2) = crate::der::integer(rest)?;
+        if !rest2.is_empty() || r_bytes.len() > SEED_LEN || s_bytes.len() > SEED_LEN {
+            return Err(crate::Error::VerificationFailed);
+        }
+        let mut rb = [0u8; SEED_LEN];
+        rb[SEED_LEN - r_bytes.len()..].copy_from_slice(r_bytes);
+        let mut sb = [0u8; SEED_LEN];
+        sb[SEED_LEN - s_bytes.len()..].copy_from_slice(s_bytes);
+        let n_bytes = n_bytes_be();
+        // r/s ≥ n 拒绝（全等即 = n 也拒绝）。
+        let mut r_ge_n = true;
+        for i in 0..SEED_LEN {
+            if rb[i] < n_bytes[i] {
+                r_ge_n = false;
+                break;
+            }
+            if rb[i] > n_bytes[i] {
+                break;
+            }
+        }
+        let mut s_ge_n = true;
+        for i in 0..SEED_LEN {
+            if sb[i] < n_bytes[i] {
+                s_ge_n = false;
+                break;
+            }
+            if sb[i] > n_bytes[i] {
+                break;
+            }
+        }
+        if r_ge_n || s_ge_n {
+            return Err(crate::Error::VerificationFailed);
+        }
+        if rb == [0u8; SEED_LEN] || sb == [0u8; SEED_LEN] {
+            return Err(crate::Error::VerificationFailed);
+        }
+        Ok((rb, sb))
+    }
+
+    /// SM2 验证公钥。
+    ///
+    /// 唯一构造路径 [`VerifyKey::from_sec1_point`]：输入必须是
+    /// **未压缩 SEC1 点**（`0x04 ‖ X ‖ Y`），不含 SPKI 包装——
+    /// X.509 剥离由调用方完成（rustls 适配层透传 webpki 的
+    /// `key_value`，ECDSA 同款约定）。
+    pub struct VerifyKey {
+        qx: crv::F,
+        qy: crv::F,
+    }
+
+    impl std::fmt::Debug for VerifyKey {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("sm2::VerifyKey")
+        }
+    }
+
+    impl VerifyKey {
+        /// 解析未压缩 SEC1 点（含规范性与在曲线校验）。
+        pub fn from_sec1_point(bytes: &[u8]) -> Result<Self, crate::Error> {
+            let (qx, qy) = crv::parse_public(bytes)?;
+            Ok(Self { qx, qy })
+        }
+
+        /// 验证 DER 编码的 SM2 签名（GB/T 32918.2 §7）：
+        /// t = (r+s) mod n ≠ 0，(x₁,y₁) = s·G + t·P，R = (e+x₁) mod n
+        /// 与 r 比对。`id` 必须与签名时一致（双 ID 语义见模块文档）。
+        pub fn verify(
+            &self,
+            id: &[u8],
+            message: &[u8],
+            signature_der: &[u8],
+        ) -> Result<(), crate::Error> {
+            let (rb, sb) = parse_sig(signature_der)?;
+            let za = za(id, &self.qx, &self.qy)?;
+            let mut h = Sm3::new();
+            h.update(&za);
+            h.update(message);
+            let e = S::from_bytes_be_mod(&h.finalize());
+            let r_s = S::from_bytes_be_mod(&rb);
+            let s_s = S::from_bytes_be_mod(&sb);
+
+            let t = r_s.add(&s_s);
+            if t.is_zero() {
+                return Err(crate::Error::VerificationFailed);
+            }
+            // 公开数据路径：s·G 与 t·P（mul_point_pub 入口 k mod n
+            // 规范化，AGENTS §9 注记）。
+            let p1 = crv::mul_point_pub(&s_s.to_raw(), &crv::gx(), &crv::gy());
+            if p1.is_infinity() {
+                return Err(crate::Error::VerificationFailed);
+            }
+            let p2 = crv::mul_point_pub(&t.to_raw(), &self.qx, &self.qy);
+            if p2.is_infinity() {
+                return Err(crate::Error::VerificationFailed);
+            }
+            let (x1, _) =
+                crv::add_points_affine_pub(&crv::to_affine_pub(&p1), &crv::to_affine_pub(&p2))?;
+            let r_prime = e.add(&S::from_bytes_be_mod(&x1.to_bytes_be()));
+            if r_prime == r_s {
+                Ok(())
+            } else {
+                Err(crate::Error::VerificationFailed)
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

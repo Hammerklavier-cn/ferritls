@@ -17,12 +17,17 @@ ferritls-core.workspace = true
 rustls.workspace = true
 
 [features]
-default = ["simd"]
+default = ["simd", "tls12"]
 # 转发到 ferritls-core 的显式向量化路径（P2，见 ferritls-core
 # Cargo.toml 注释；stable 工具链需 RUSTC_BOOTSTRAP=1）。
 simd = ["ferritls-core/simd"]
 # 转发到 ferritls-core 的批准模式门控（见 ferritls-core Cargo.toml 注释）。
 fips = ["ferritls-core/fips"]
+# 转发到 ferritls-core 的国密算法（M9.3 起；RFC 8998 套件装配 M9.4）。
+sm = ["ferritls-core/sm"]
+# TLS 1.2 适配（M8.6）：启用 crate::tls12。rustls 0.24 不再提供 tls12
+# cargo feature（TLS 1.2 恒编译），此处仅是本 crate 的模块/装配门控。
+tls12 = []
 
 # Ni 后端测试钩子（仅 x86_64）：tests/common 的 FERRITLS_TEST_NI 预 main
 # 安装经此引入 backend + ctor；dev-deps 不受边界白名单约束（AGENTS §6.1）。

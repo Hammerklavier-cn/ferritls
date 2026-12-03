@@ -60,6 +60,12 @@
 //! assert!(cipher.open(&nonce, b"aad", &tampered).is_err());
 //! ```
 //!
+//! Every AEAD also exposes an in-place API (`seal_in_place` /
+//! `open_in_place`) for record-layer hot paths: the buffer is sealed or
+//! opened without intermediate allocations, with the tag returned or
+//! verified separately (CCM writes/reads its runtime-length M tag via a
+//! caller slice). The `Vec` API above is a convenience wrapper over it.
+//!
 //! Key agreement, signatures, KEMs and the DRBG follow the same pattern:
 //! typed keys, explicit errors (no panics on attacker-controlled input),
 //! and zeroization of secret material on drop.
@@ -70,12 +76,13 @@
 //! |---|---|---|
 //! | [`sha2`] | SHA-256/384/512 | approved |
 //! | [`sha3`] | SHA3-224/256/384/512, SHAKE-128/256 (full FIPS 202 family) | approved |
-//! | [`hmac`] / [`hkdf`] | HMAC, HKDF | approved |
-//! | [`aes`] / [`gcm`] / [`ccm`] | AES, AES-GCM, AES-CCM | approved |
+//! | [`hmac`] / [`hkdf`] | HMAC, HKDF (SHA-2 approved; SM3 instances under `sm`) | mixed |
+//! | [`aes`] / [`gcm`] / [`ccm`] | AES, AES-GCM, AES-CCM (SM4-GCM/CCM under `sm`) | mixed |
 //! | [`chacha20poly1305`] | ChaCha20-Poly1305 | not approved |
-//! | [`ecdh`] | X25519 (not approved), P-256/384 (approved) | mixed |
+//! | [`ecdh`] | X25519 (not approved), P-256/384 (approved), SM2 under `sm` | mixed |
 //! | [`mlkem`] | ML-KEM-512/768/1024 (FIPS 203) | approved |
-//! | [`sign`] | ECDSA, RSA (approved), Ed25519 (not approved) | mixed |
+//! | [`sign`] | ECDSA, RSA (approved), Ed25519 (not approved), SM2 under `sm` | mixed |
+//! | `sm3` / `sm4` | SM3 (GB/T 32905), SM4 (GB/T 32907) (`sm` feature, default off) | not approved |
 //! | [`drbg`] / [`entropy`] | SP 800-90A CTR-DRBG, OS entropy | approved |
 //! | [`selftest`] | Power-on self-tests (KATs) | required |
 //! | [`der`] | Minimal DER/PKCS#8/SEC1 parsing | — |
@@ -83,10 +90,11 @@
 //!
 //! All modules are fully implemented and covered by official
 //! NIST/RFC/CAVP vectors, Wycheproof and the RFC 8448 key schedule (see
-//! `docs/VECTOR-PROVENANCE.md` for sources). AES-GCM and SHA-256 public
-//! types dispatch through [`ops`]: the default is a zero-overhead direct
-//! software path, and an optional out-of-boundary hardware backend crate
-//! can be installed to replace the execution core (see [`ops`]).
+//! `docs/VECTOR-PROVENANCE.md` for sources). AES-GCM, AES-CCM and
+//! SHA-256 public types dispatch through [`ops`]: the default is a
+//! zero-overhead direct software path, and an optional out-of-boundary
+//! hardware backend crate can be installed to replace the execution
+//! core (see [`ops`]).
 
 #![forbid(unsafe_code)]
 // Default feature `simd`: explicit core::simd (portable_simd) paths — std
@@ -132,6 +140,10 @@ pub mod selftest;
 pub mod sha2;
 pub mod sha3;
 pub mod sign;
+#[cfg(feature = "sm")]
+pub mod sm3;
+#[cfg(feature = "sm")]
+pub mod sm4;
 
 pub use policy::Approval;
 

@@ -2,7 +2,7 @@
 //!
 //! 模块首次使用前必须执行**已知答案测试（KAT）**，覆盖全部批准算法：
 //! SHA-256/384/512、SHA3-224/256/384/512（FIPS 202）、HMAC-SHA256、
-//! HKDF-SHA256/SHA384、AES-128/256-GCM、AES-128-CCM、
+//! HKDF-SHA256/SHA384、AES-128/256-GCM、AES-128/256-CCM、
 //! ECDSA P-256/384（RFC 6979 确定性签名逐字节比对 + 验证）、RSA PKCS#1
 //! v1.5 与 PSS 签名/验证（内建 KAT 密钥）、CTR-DRBG（CAVP 向量流程）。
 //! 任一失败 → 模块进入错误状态，此后所有密码操作返回
@@ -93,7 +93,7 @@ static SELF_TEST_RUN: Mutex<bool> = Mutex::new(false);
 type KatFn = fn() -> Result<(), crate::Error>;
 
 fn run_kats() -> SelfTestStatus {
-    let kats: [(&'static str, KatFn); 20] = [
+    let kats: [(&'static str, KatFn); 21] = [
         ("sha256", kat_sha256),
         ("sha384", kat_sha384),
         ("sha512", kat_sha512),
@@ -107,6 +107,7 @@ fn run_kats() -> SelfTestStatus {
         ("aes128-gcm", kat_aes128_gcm),
         ("aes256-gcm", kat_aes256_gcm),
         ("aes128-ccm", kat_aes128_ccm),
+        ("aes256-ccm", kat_aes256_ccm),
         ("ecdsa-p256", kat_ecdsa_p256),
         ("ecdsa-p384", kat_ecdsa_p384),
         ("rsa-pkcs1v15", kat_rsa_pkcs1v15),
@@ -401,7 +402,7 @@ fn kat_aes256_gcm() -> Result<(), crate::Error> {
 }
 
 // ---------------------------------------------------------------------------
-// KAT：AES-128-CCM（加解密往返 + 标签篡改拒绝）
+// KAT：AES-128-CCM（固定答案 + 加解密往返 + 标签篡改拒绝）
 // ---------------------------------------------------------------------------
 
 fn kat_aes128_ccm() -> Result<(), crate::Error> {
@@ -412,9 +413,19 @@ fn kat_aes128_ccm() -> Result<(), crate::Error> {
     const NONCE: [u8; 13] = [
         0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
     ];
+    // 密文(17B) ‖ 标签(16B)，python-cryptography 50.0.0（OpenSSL 后端）
+    // 2026-11-21 生成；KAT 必须锚定固定答案，不能只做往返。
+    const EXPECTED: [u8; 33] = [
+        0x3a, 0xd5, 0x13, 0xe8, 0x17, 0xd5, 0x85, 0x63, 0x36, 0x61, 0x8b, 0xde, 0x3f, 0x40, 0xee,
+        0x2f, 0x1e, 0x49, 0xd1, 0xed, 0xba, 0xf4, 0x3f, 0xec, 0x4b, 0x9f, 0xae, 0x8c, 0xc7, 0x5d,
+        0x38, 0x80, 0x98,
+    ];
     let ccm = crate::ccm::Aes128Ccm::new(&KEY);
     let pt = b"self-test ccm kat";
     let sealed = ccm.seal(&NONCE, b"", pt)?;
+    if sealed != EXPECTED {
+        return Err(crate::Error::SelfTestFailed("aes128-ccm"));
+    }
     let opened = ccm.open(&NONCE, b"", &sealed)?;
     if opened != pt {
         return Err(crate::Error::SelfTestFailed("aes128-ccm"));
@@ -424,6 +435,45 @@ fn kat_aes128_ccm() -> Result<(), crate::Error> {
     bad[last] ^= 1;
     if ccm.open(&NONCE, b"", &bad).is_ok() {
         return Err(crate::Error::SelfTestFailed("aes128-ccm"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// KAT：AES-256-CCM（固定答案 + 往返 + 篡改拒绝；密钥调度独立于 AES-128）
+// ---------------------------------------------------------------------------
+
+fn kat_aes256_ccm() -> Result<(), crate::Error> {
+    const KEY: [u8; 32] = [
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e,
+        0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d,
+        0x5e, 0x5f,
+    ];
+    const NONCE: [u8; 13] = [
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
+    ];
+    // 同 AES-128 KAT 的输入形状；期望值由 python-cryptography 50.0.0
+    // （OpenSSL 后端）2026-11-21 生成。
+    const EXPECTED: [u8; 33] = [
+        0x13, 0x16, 0x33, 0xfa, 0x4c, 0x20, 0xd4, 0x88, 0xaa, 0xbd, 0x32, 0x68, 0xa8, 0x79, 0x94,
+        0x3a, 0x58, 0x91, 0x16, 0xa4, 0x96, 0x48, 0xe7, 0xc8, 0x40, 0x15, 0x80, 0xd0, 0xbe, 0xfa,
+        0xa8, 0xfa, 0x91,
+    ];
+    let ccm = crate::ccm::Aes256CcmAny::new(&KEY, 16)?;
+    let pt = b"self-test ccm kat";
+    let sealed = ccm.seal(&NONCE, b"", pt)?;
+    if sealed != EXPECTED {
+        return Err(crate::Error::SelfTestFailed("aes256-ccm"));
+    }
+    let opened = ccm.open(&NONCE, b"", &sealed)?;
+    if opened != pt {
+        return Err(crate::Error::SelfTestFailed("aes256-ccm"));
+    }
+    let mut bad = sealed.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    if ccm.open(&NONCE, b"", &bad).is_ok() {
+        return Err(crate::Error::SelfTestFailed("aes256-ccm"));
     }
     Ok(())
 }

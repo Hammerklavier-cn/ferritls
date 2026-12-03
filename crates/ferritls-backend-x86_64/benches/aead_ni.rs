@@ -13,6 +13,7 @@
 mod bench {
     use criterion::{BenchmarkId, Criterion, Throughput, criterion_group};
     use ferritls_backend_x86_64::AesNi;
+    use ferritls_core::ccm::{Aes128CcmAny, Aes256CcmAny};
     use ferritls_core::gcm::{Aes128Gcm, Aes256Gcm};
 
     /// 与 ferritls-core aead 基准一致的确定性填充。
@@ -75,6 +76,69 @@ mod bench {
             });
             group.bench_function(BenchmarkId::new("ni256-seal", size), |b| {
                 b.iter(|| ni256.seal(&nonce, AAD, &mut pt.clone()))
+            });
+        }
+
+        // AES-128/256-CCM（M=16，TLS 形态 12 字节 nonce）：软 vs Ni。
+        let nonce12 = [0x11u8; 12];
+        let soft_ccm128 = Aes128CcmAny::new(&[0x03; 16], 16).unwrap();
+        let ni_ccm128 = tok.ccm128(&[0x03; 16], 16);
+        let soft_ccm256 = Aes256CcmAny::new(&[0x05; 32], 16).unwrap();
+        let ni_ccm256 = tok.ccm256(&[0x05; 32], 16);
+
+        for size in SIZES {
+            let pt = pattern(0xA11CE, size);
+            let soft_ct_ccm128 = soft_ccm128.seal(&nonce12, AAD, &pt).unwrap();
+            let soft_ct_ccm256 = soft_ccm256.seal(&nonce12, AAD, &pt).unwrap();
+
+            group.throughput(Throughput::Bytes(size as u64));
+            group.bench_function(BenchmarkId::new("soft-ccm128-seal", size), |b| {
+                b.iter(|| soft_ccm128.seal(&nonce12, AAD, &pt).unwrap())
+            });
+            group.bench_function(BenchmarkId::new("ni-ccm128-seal", size), |b| {
+                b.iter(|| {
+                    let mut buf = pt.clone();
+                    let mut tag = [0u8; 16];
+                    ni_ccm128.seal(&nonce12, AAD, &mut buf, &mut tag);
+                    (buf, tag)
+                })
+            });
+            group.bench_function(BenchmarkId::new("soft-ccm128-open", size), |b| {
+                b.iter(|| soft_ccm128.open(&nonce12, AAD, &soft_ct_ccm128).unwrap())
+            });
+            group.bench_function(BenchmarkId::new("ni-ccm128-open", size), |b| {
+                let ct = soft_ct_ccm128[..size].to_vec();
+                let soft_tag = &soft_ct_ccm128[size..];
+                b.iter(|| {
+                    let mut buf = ct.clone();
+                    let mut tag = [0u8; 16];
+                    ni_ccm128.open_compute_tag(&nonce12, AAD, &mut buf, &mut tag);
+                    assert_eq!(tag.as_slice(), soft_tag, "bench rot guard");
+                })
+            });
+            group.bench_function(BenchmarkId::new("soft-ccm256-seal", size), |b| {
+                b.iter(|| soft_ccm256.seal(&nonce12, AAD, &pt).unwrap())
+            });
+            group.bench_function(BenchmarkId::new("ni-ccm256-seal", size), |b| {
+                b.iter(|| {
+                    let mut buf = pt.clone();
+                    let mut tag = [0u8; 16];
+                    ni_ccm256.seal(&nonce12, AAD, &mut buf, &mut tag);
+                    (buf, tag)
+                })
+            });
+            group.bench_function(BenchmarkId::new("soft-ccm256-open", size), |b| {
+                b.iter(|| soft_ccm256.open(&nonce12, AAD, &soft_ct_ccm256).unwrap())
+            });
+            group.bench_function(BenchmarkId::new("ni-ccm256-open", size), |b| {
+                let ct = soft_ct_ccm256[..size].to_vec();
+                let soft_tag = &soft_ct_ccm256[size..];
+                b.iter(|| {
+                    let mut buf = ct.clone();
+                    let mut tag = [0u8; 16];
+                    ni_ccm256.open_compute_tag(&nonce12, AAD, &mut buf, &mut tag);
+                    assert_eq!(tag.as_slice(), soft_tag, "bench rot guard");
+                })
             });
         }
         group.finish();

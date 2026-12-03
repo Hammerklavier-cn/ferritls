@@ -32,12 +32,36 @@ simd = []
 # 注意：此 feature 不是“已通过 CMVP 认证”的声明——认证落地前 rustls 侧
 # 的 fips() 恒为 false（见 AGENTS.md 硬性规则 3）。
 fips = []
+# 国密（ShangMi）算法：SM3/HMAC-SM3/HKDF-SM3（M9.1）、
+# SM4/SM4-GCM/SM4-CCM（M9.2）、SM2 曲线/ECDH/签名（M9.3，见 docs/SM.md）。
+# 默认关闭——FIPS 送审构建（fips，sm 不开）的编译产物不含国密密码学，
+# 边界不膨胀（der.rs 的 SM2 OID 解析分派除外：纯 DER 无密码学，
+# 保证适配层穷举 match 全 feature 组合编译，见 docs/SM.md 门控例外）。
+# SM 算法全部非批准（同 ChaCha20/Ed25519 口径），永不进批准模式套件清单。
+sm = []
 
 # serde_json 仅用于测试向量解析（dev-dependencies 不受边界白名单约束，
 # 见 AGENTS.md §2 规则 2）。
 [dev-dependencies]
 criterion = "0.8.2"
 serde_json = "1"
+# M9（国密）差分测试的社区参照实现，仅 dev 目标、不进入发布依赖或
+# FIPS 边界（AGENTS.md §2 规则 2）：
+# - sm3/sm4/sm2：RustCrypto 实现（官方仓库的独立代码基）
+# - gmcrypto-core：社区 SM4-GCM/CCM 与 X.509/PKCS#8 参照；用于
+#   AEAD 与 SM2 验证的第三方交叉（RustCrypto 无 SM4 AEAD）
+sm3 = "0.5"
+sm4 = { version = "0.6", default-features = false }
+sm2 = { version = "0.14", default-features = false, features = [
+    "der",
+    "dsa",
+    "pkcs8",
+    "precomputed-tables",
+    "std",
+] }
+gmcrypto-core = { version = "1.21", features = ["sm4-aead"] }
+# 与 sm2 共用同一 elliptic-curve 实例；仅启用 ECDH 以取得 x 坐标参照。
+elliptic-curve = { version = "0.14", features = ["ecdh"] }
 
 # 性能基准（criterion，harness = false）。基准是 dev 目标，不进入 FIPS
 # 边界；运行 `cargo bench -p ferritls-core`。

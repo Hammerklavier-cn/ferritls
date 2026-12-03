@@ -157,6 +157,50 @@ fn bench_aes_block() {
     });
 }
 
+/// SM3 / SM4 / SM4-GCM / SM4-CCM 吞吐（`sm` feature；RFC 8998 原语，
+/// 与 AES/SHA 各腿同形态，供同机前后对比）。
+#[cfg(feature = "sm")]
+fn bench_sm() {
+    use ferritls_core::ccm::Sm4Ccm;
+    use ferritls_core::gcm::Sm4Gcm;
+    use ferritls_core::sm3::Sm3;
+
+    let mut buf = vec![0u8; 16 * 1024];
+    fill_pseudo(&mut buf);
+    bench("SM3 16384 B", 16 * 1024, || Sm3::one_shot(&buf));
+
+    let mut key = [0u8; 16];
+    fill_pseudo(&mut key);
+    // SM4 单块成本不在此测：encrypt_block 是 inline(always)，独立
+    // 测量上下文的 LLVM 形态漂移大（死存储消除假数字 / cmov 慢形态，
+    // 2026-12-02 实测）。稳定锚点 = openssl_matrix 的 sm4-ecb-16384
+    // 案例与 core aead 的 sm4ccm（CBC-MAC 真实消费形态）。
+
+    let nonce = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+    ];
+    let aad = [0x17u8, 0x03, 0x03, 0x10, 0x00];
+    let gcm = Sm4Gcm::new(&key);
+    for &size in &[1024, 16 * 1024] {
+        let pt = &buf[..size];
+        bench(&format!("SM4-GCM seal  {size:>6} B"), size, || {
+            gcm.seal(&nonce, &aad, pt)
+        });
+        let ct = gcm.seal(&nonce, &aad, pt);
+        bench(&format!("SM4-GCM open  {size:>6} B"), size, || {
+            gcm.open(&nonce, &aad, &ct).expect("perf: open failed")
+        });
+    }
+    let ccm = Sm4Ccm::new(&key);
+    bench("SM4-CCM seal  16384 B", 16 * 1024, || {
+        ccm.seal(&nonce, &aad, &buf).expect("perf: ccm seal failed")
+    });
+    let ct = ccm.seal(&nonce, &aad, &buf).expect("perf: ccm seal failed");
+    bench("SM4-CCM open  16384 B", 16 * 1024, || {
+        ccm.open(&nonce, &aad, &ct).expect("perf: open failed")
+    });
+}
+
 fn main() {
     println!("ferritls perf (P1 baseline tool) — numbers are same-machine before/after only\n");
     bench_gcm_128();
@@ -165,4 +209,6 @@ fn main() {
     bench_chacha();
     bench_sha2();
     bench_aes_block();
+    #[cfg(feature = "sm")]
+    bench_sm();
 }

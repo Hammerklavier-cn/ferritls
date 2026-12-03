@@ -150,6 +150,30 @@ pub fn ring_pinned(suite: &'static rustls::Tls13CipherSuite) -> CryptoProvider {
     }
 }
 
+/// ferritls provider，钉扎到单个 TLS 1.2 套件与组（TLS 1.3 列表清空）。
+pub fn ferritls_pinned_tls12(
+    suite: &'static rustls::Tls12CipherSuite,
+    group: &'static dyn rustls::crypto::kx::SupportedKxGroup,
+) -> CryptoProvider {
+    let base = ferritls_rustls::default_provider();
+    CryptoProvider {
+        tls12_cipher_suites: Cow::Owned(vec![suite]),
+        tls13_cipher_suites: Cow::Borrowed(&[]),
+        kx_groups: Cow::Owned(vec![group]),
+        ..base
+    }
+}
+
+/// ring provider，钉扎到单个 TLS 1.2 套件（组用 ring 全集）。
+pub fn ring_pinned_tls12(suite: &'static rustls::Tls12CipherSuite) -> CryptoProvider {
+    let base = rustls_ring::DEFAULT_PROVIDER.clone();
+    CryptoProvider {
+        tls12_cipher_suites: Cow::Owned(vec![suite]),
+        tls13_cipher_suites: Cow::Borrowed(&[]),
+        ..base
+    }
+}
+
 /// 服务端身份：本地测试证书（CN=localhost）+ PKCS#8 私钥。
 fn server_identity() -> (Arc<Identity<'static>>, PrivateKeyDer<'static>) {
     let cert = CertificateDer::from_pem_slice(SERVER_CERT_PEM.as_bytes()).expect("server cert pem");
@@ -164,6 +188,37 @@ pub fn server_config(provider: CryptoProvider) -> Result<ServerConfig, Box<dyn s
         .with_no_client_auth()
         .with_single_cert(identity, key)
         .map_err(|e| format!("server config: {e}").into())
+}
+
+/// 用 `tests/certs/` 下任意 leaf 证书与 PKCS#8 DER 私钥构造服务端配置
+/// （TLS 1.2 矩阵的 ECDSA/RSA/P-384/Ed25519 变体）。
+pub fn server_config_with_cert(
+    provider: CryptoProvider,
+    cert_name: &str,
+    key_name: &str,
+) -> Result<ServerConfig, Box<dyn std::error::Error>> {
+    let certs = vec![cert_from_certs_dir(cert_name)];
+    let key = key_from_certs_dir(key_name);
+    let identity = Identity::from_cert_chain(certs).expect("non-empty cert chain");
+    ServerConfig::builder(Arc::new(provider))
+        .with_no_client_auth()
+        .with_single_cert(Arc::new(identity), key)
+        .map_err(|e| format!("server config: {e}").into())
+}
+
+/// 同 [`server_config_with_cert`]，但版本面钉到 TLS 1.2（webpki 与
+/// OpenSSL 互操作腿用）：0.24 的版本面由 provider 套件列表决定——
+/// 清空 TLS 1.3 列表即可。
+pub fn server_config_tls12_with_cert(
+    provider: CryptoProvider,
+    cert_name: &str,
+    key_name: &str,
+) -> Result<ServerConfig, Box<dyn std::error::Error>> {
+    let provider = CryptoProvider {
+        tls13_cipher_suites: Cow::Borrowed(&[]),
+        ..provider
+    };
+    server_config_with_cert(provider, cert_name, key_name)
 }
 
 /// 带客户端认证的服务端配置：客户端证书由调用方提供的验证器校验
@@ -220,6 +275,15 @@ pub fn client_config(provider: CryptoProvider) -> ClientConfig {
 /// ferritls 无 TLS 1.2 套件，此类客户端用 rustls-ring 装配。用于钉扎
 /// ferritls 服务端「无任何 TLS 1.2 套件 → 协商层拒绝」的协议版本面。
 pub fn client_config_tls12_only(provider: Arc<CryptoProvider>) -> ClientConfig {
+    try_client_config_tls12_only(provider).expect("TLS 1.2 client config")
+}
+
+/// [`client_config_tls12_only`] 的可失败版本：0.24 的组过滤发生在握手
+/// 阶段（provider 套件列表决定版本面），配置构建本身不会因组不可用
+/// 而失败。保留 `Result` 形状让 PQ 门禁负例可同时容忍两种拒绝面。
+pub fn try_client_config_tls12_only(
+    provider: Arc<CryptoProvider>,
+) -> Result<ClientConfig, rustls::Error> {
     let base = (*provider).clone();
     let provider = Arc::new(CryptoProvider {
         tls13_cipher_suites: Cow::Borrowed(&[]),
@@ -229,7 +293,6 @@ pub fn client_config_tls12_only(provider: Arc<CryptoProvider>) -> ClientConfig {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAll))
         .with_no_client_auth()
-        .expect("TLS 1.2 client config")
 }
 
 /// 阻塞式 TLS 流：封装 rustls 0.24 的连接状态机与底层 `TcpStream`。
@@ -664,6 +727,35 @@ pub fn raw_tcp_pair() -> (std::net::TcpStream, std::net::TcpStream) {
         .set_read_timeout(timeout)
         .expect("client read timeout");
     (server_io, client_io)
+}
+
+/// 驱动一次必须失败的握手，返回首个观察到的 rustls 错误；任一侧
+/// 完成握手则 panic。用于「无公共套件/组」这类协商层负例。
+pub fn expect_handshake_failure(
+    server_cfg: ServerConfig,
+    client_cfg: ClientConfig,
+) -> rustls::Error {
+    let (server_io, client_io) = tcp_pair();
+    let server = std::thread::spawn(move || TlsStream::accept(server_io, Arc::new(server_cfg)));
+    let err = match TlsStream::connect(
+        client_io,
+        Arc::new(client_cfg),
+        ServerName::try_from("localhost".to_string()).expect("server name"),
+    ) {
+        Err(e) => e,
+        Ok(mut stream) => {
+            // 客户端单侧完成：继续读，服务端 alert 必须显式浮出。
+            let mut buf = [0u8; 16];
+            match stream.read(&mut buf) {
+                Ok(0) => panic!("client saw EOF before the fatal alert"),
+                Ok(_) => panic!("handshake unexpectedly completed"),
+                Err(e) => unpack_tls_error(e),
+            }
+        }
+    };
+    // 对端线程的结果不参与断言（失败面可能只在一侧显式）。
+    let _ = server.join();
+    err
 }
 
 /// 完整握手后传输任意长度负载：客户端发 `payload`，服务端读全并回显，

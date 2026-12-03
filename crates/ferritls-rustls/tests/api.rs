@@ -127,9 +127,12 @@ fn default_provider_smoke() {
         rustls::pki_types::FipsStatus::Unvalidated,
         "认证前 fips() 必须为 Unvalidated"
     );
-    assert!(p.tls12_cipher_suites.is_empty());
-    assert_eq!(p.tls13_cipher_suites.len(), 5);
-    assert_eq!(p.kx_groups.len(), 7);
+    let tls12 = if cfg!(feature = "tls12") { 10 } else { 0 };
+    assert_eq!(p.tls12_cipher_suites.len(), tls12);
+    // sm（非 fips）追加 2 个 SM 套件与 curveSM2 组（M9.4）。
+    let sm_extra = usize::from(cfg!(all(feature = "sm", not(feature = "fips"))));
+    assert_eq!(p.tls13_cipher_suites.len(), 5 + 2 * sm_extra);
+    assert_eq!(p.kx_groups.len(), 7 + sm_extra);
 }
 
 #[test]
@@ -143,10 +146,117 @@ fn fips_mode_provider_smoke() {
         "批准模式无 ChaCha20-Poly1305"
     );
     assert_eq!(
+        p.tls12_cipher_suites.len(),
+        if cfg!(feature = "tls12") { 6 } else { 0 },
+        "批准模式 TLS 1.2 批准子集（GCM×4 + CCM M=16×2）"
+    );
+    assert_eq!(
         p.kx_groups.len(),
         6,
         "批准模式：X25519MLKEM768 混合 + 纯 ML-KEM 三参数集 + P-256/384，无独立 X25519"
     );
+}
+
+/// TLS 1.2 套件面：10 个默认套件、6 个批准子集，且两个 provider 都已
+/// 装配（防止「模块存在但 provider 未接线」的漂移）。
+#[cfg(feature = "tls12")]
+#[test]
+fn tls12_suite_inventory_and_provider_assembly() {
+    use rustls::crypto::CipherSuite;
+
+    let all = ferritls_rustls::tls12::all_tls12_suites();
+    assert_eq!(all.len(), 10);
+    assert_eq!(ferritls_rustls::tls12::TLS12_SUITE_NAMES.len(), 10);
+    for (name, id) in [
+        ("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", 0xc02bu16),
+        ("TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", 0xc02c),
+        ("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", 0xc02f),
+        ("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", 0xc030),
+        ("TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", 0xcca9),
+        ("TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", 0xcca8),
+        ("TLS_ECDHE_ECDSA_WITH_AES_128_CCM", 0xc0ac),
+        ("TLS_ECDHE_ECDSA_WITH_AES_256_CCM", 0xc0ad),
+        ("TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8", 0xc0ae),
+        ("TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8", 0xc0af),
+    ] {
+        assert!(
+            ferritls_rustls::tls12::TLS12_SUITE_NAMES.contains(&name),
+            "TLS12_SUITE_NAMES missing {name}"
+        );
+        assert!(
+            all.iter().any(|s| u16::from(s.common.suite) == id),
+            "suite list missing {name} (0x{id:04x})"
+        );
+    }
+    let fips = ferritls_rustls::tls12::fips_tls12_suites();
+    assert_eq!(fips.len(), 6);
+    for excluded in [
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8,
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8,
+    ] {
+        assert!(
+            fips.iter().all(|s| s.common.suite != excluded),
+            "批准子集不得含 {excluded:?}"
+        );
+        assert!(
+            all.iter().any(|s| s.common.suite == excluded),
+            "默认面必须含 {excluded:?}"
+        );
+    }
+
+    let def = ferritls_rustls::default_provider();
+    assert_eq!(def.tls12_cipher_suites.len(), 10);
+    let fips_p = ferritls_rustls::fips_mode_provider();
+    assert_eq!(fips_p.tls12_cipher_suites.len(), 6);
+    assert!(
+        def.tls12_cipher_suites
+            .iter()
+            .any(|s| s.common.suite == CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM)
+    );
+    assert!(
+        fips_p
+            .tls12_cipher_suites
+            .iter()
+            .any(|s| s.common.suite == CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM)
+    );
+}
+
+/// PQ 组必须只在 TLS 1.3 提供：TLS 1.2 的 supported_groups 不得出现
+/// X25519MLKEM768 / 纯 ML-KEM（否则协商层会选到无 TLS 1.2 语义的组）。
+#[test]
+fn pq_kx_groups_are_tls13_only() {
+    use rustls::enums::ProtocolVersion;
+
+    for group in [
+        ferritls_rustls::kx::X25519MLKEM768_GROUP,
+        ferritls_rustls::kx::MLKEM512_GROUP,
+        ferritls_rustls::kx::MLKEM768_GROUP,
+        ferritls_rustls::kx::MLKEM1024_GROUP,
+    ] {
+        assert!(
+            !group.name().usable_for_version(ProtocolVersion::TLSv1_2),
+            "{:?} must not be offered for TLS 1.2",
+            group.name()
+        );
+        assert!(
+            group.name().usable_for_version(ProtocolVersion::TLSv1_3),
+            "{:?} must be offered for TLS 1.3",
+            group.name()
+        );
+    }
+    for group in [
+        ferritls_rustls::kx::X25519_GROUP,
+        ferritls_rustls::kx::SECP256R1_GROUP,
+        ferritls_rustls::kx::SECP384R1_GROUP,
+    ] {
+        assert!(
+            group.name().usable_for_version(ProtocolVersion::TLSv1_2),
+            "{:?} must be offered for TLS 1.2",
+            group.name()
+        );
+    }
 }
 
 /// 验证算法表形状防漂移：默认表 9 项（含 Ed25519），批准表 8 项且是
@@ -215,9 +325,15 @@ fn providers_consume_their_verification_tables() {
     let def = ferritls_rustls::default_provider();
     let fips = ferritls_rustls::fips_mode_provider();
 
+    // sm（非 fips）下默认 provider 消费 sm 扩展表（M9.4）。
+    #[cfg(all(feature = "sm", not(feature = "fips")))]
+    let def_table = ferritls_rustls::sm::SM_SUPPORTED_ALGORITHMS;
+    #[cfg(not(all(feature = "sm", not(feature = "fips"))))]
+    let def_table = ferritls_rustls::verify::SUPPORTED_ALGORITHMS;
+
     assert!(ptr::eq(
         def.signature_verification_algorithms.mapping(),
-        ferritls_rustls::verify::SUPPORTED_ALGORITHMS.mapping()
+        def_table.mapping()
     ));
     assert!(ptr::eq(
         fips.signature_verification_algorithms.mapping(),
@@ -943,5 +1059,130 @@ fn key_provider_fips_and_exact_suite_ordering() {
             "TLS_AES_128_CCM_SHA256"
         ],
         "批准模式清单顺序与构成"
+    );
+}
+
+/// RFC 8998 SM 清单防漂移（M9.4，sm 门控）：码点、套件/组/方案装配、
+/// 批准模式排除、双门控（fips 构建下 sm 不装配）。
+#[cfg(feature = "sm")]
+#[test]
+fn sm_inventory_and_gating() {
+    use rustls::crypto::kx::NamedGroup;
+    use rustls::crypto::{CipherSuite, SignatureScheme};
+
+    assert_eq!(ferritls_rustls::sm::SM_SUITE_NAMES.len(), 2);
+    let suites = ferritls_rustls::sm::sm_tls13_suites();
+    assert_eq!(suites.len(), 2);
+    assert_eq!(u16::from(suites[0].common.suite), 0x00C6);
+    assert_eq!(u16::from(suites[1].common.suite), 0x00C7);
+    assert_eq!(
+        ferritls_rustls::sm::CURVESM2_GROUP.name(),
+        NamedGroup(0x0029)
+    );
+    assert_eq!(u16::from(ferritls_rustls::sm::SM2SIG_SM3), 0x0708);
+
+    let def = ferritls_rustls::default_provider();
+    let fips = ferritls_rustls::fips_mode_provider();
+    if cfg!(not(feature = "fips")) {
+        // 默认 provider：SM 套件在末尾、curveSM2 在组清单、0x0708 在
+        // scheme 映射。
+        assert!(
+            def.tls13_cipher_suites
+                .iter()
+                .any(|s| s.common.suite == CipherSuite(0x00C6))
+        );
+        assert!(
+            def.tls13_cipher_suites
+                .iter()
+                .any(|s| s.common.suite == CipherSuite(0x00C7))
+        );
+        assert_eq!(
+            u16::from(def.tls13_cipher_suites.last().unwrap().common.suite),
+            0x00C7,
+            "SM 套件在偏好序末尾"
+        );
+        assert!(def.kx_groups.iter().any(|g| g.name() == NamedGroup(0x0029)));
+        assert!(
+            def.signature_verification_algorithms
+                .mapping()
+                .iter()
+                .any(|(s, _)| *s == SignatureScheme(0x0708))
+        );
+    } else {
+        // fips 构建：双门控生效，默认 provider 亦不含 SM。
+        assert!(
+            def.tls13_cipher_suites
+                .iter()
+                .all(|s| u16::from(s.common.suite) != 0x00C6)
+        );
+        assert!(
+            def.tls13_cipher_suites
+                .iter()
+                .all(|s| u16::from(s.common.suite) != 0x00C7)
+        );
+        assert!(def.kx_groups.iter().all(|g| g.name() != NamedGroup(0x0029)));
+    }
+    // 批准模式 provider 永不 SM（独立 FIPS 清单 = 策略过滤）。
+    assert!(
+        fips.tls13_cipher_suites
+            .iter()
+            .all(|s| u16::from(s.common.suite) != 0x00C6)
+    );
+    assert!(
+        fips.tls13_cipher_suites
+            .iter()
+            .all(|s| u16::from(s.common.suite) != 0x00C7)
+    );
+    assert!(
+        fips.kx_groups
+            .iter()
+            .all(|g| g.name() != NamedGroup(0x0029))
+    );
+    assert!(
+        fips.signature_verification_algorithms
+            .mapping()
+            .iter()
+            .all(|(s, _)| *s != SignatureScheme(0x0708))
+    );
+    // SM 套件 fips() 恒 Unvalidated。
+    for s in &suites {
+        assert_eq!(s.fips(), rustls::pki_types::FipsStatus::Unvalidated);
+    }
+}
+
+/// 严格 RFC 8998 provider 的清单：只含两 SM 套件、curveSM2、SM2
+/// 验证方案；与默认混合 provider 区分（M9.4 修正）。
+#[cfg(all(feature = "sm", not(feature = "fips")))]
+#[test]
+fn sm_provider_is_strict() {
+    use rustls::crypto::kx::NamedGroup;
+    use rustls::crypto::{CipherSuite, SignatureScheme};
+
+    let p = ferritls_rustls::sm_provider();
+    assert_eq!(p.fips(), rustls::pki_types::FipsStatus::Unvalidated);
+    assert_eq!(p.tls13_cipher_suites.len(), 2);
+    assert_eq!(u16::from(p.tls13_cipher_suites[0].common.suite), 0x00C6);
+    assert_eq!(u16::from(p.tls13_cipher_suites[1].common.suite), 0x00C7);
+    assert_eq!(p.kx_groups.len(), 1);
+    assert_eq!(p.kx_groups[0].name(), NamedGroup(0x0029));
+    assert_eq!(p.signature_verification_algorithms.mapping().len(), 1);
+    assert_eq!(
+        p.signature_verification_algorithms.mapping()[0].0,
+        SignatureScheme(0x0708)
+    );
+    assert_eq!(p.signature_verification_algorithms.mapping()[0].1.len(), 1);
+    // 严格 provider 的 key provider 拒绝非 SM2 密钥（类型层面已由
+    // interop 配置期测试覆盖）；这里钉住 fips 口径。
+    assert_eq!(
+        p.key_provider.fips(),
+        rustls::pki_types::FipsStatus::Unvalidated
+    );
+    // 默认 provider 仍保留混合面（SM 套件只是追加）。
+    let def = ferritls_rustls::default_provider();
+    assert!(def.tls13_cipher_suites.len() > p.tls13_cipher_suites.len());
+    assert!(
+        def.tls13_cipher_suites
+            .iter()
+            .any(|s| s.common.suite == CipherSuite(0x00C6))
     );
 }

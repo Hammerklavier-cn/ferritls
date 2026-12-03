@@ -4,8 +4,8 @@
 依次驱动 `openssl_matrix` 基准的两条腿并在每腿后解析 criterion 落盘，
 聚合出 Markdown 报告：
 
-- 腿 A：`--no-default-features` → ferritls-标量 + openssl 锚点；
-- 腿 B：默认构建 → ferritls-simd + ferritls-simd+Ni（组间安装桥）+ openssl 锚点。
+- 腿 A：`--no-default-features --features tls12,sm` → ferritls-标量 + openssl 锚点；
+- 腿 B：`--features sm` → ferritls-simd + ferritls-simd+Ni（组间安装桥）+ openssl 锚点。
 
 标量与 simd 是编译期 feature、无法同进程共存，故分两腿；simd 与 simd+Ni
 同进程先后测（直接可比），跨腿比较一律经「对本腿 openssl 锚点的比值」
@@ -33,7 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CRITERION = ROOT / "target" / "criterion"
 
-FAMILIES = ["aead", "hash", "ecdh", "sign"]
+FAMILIES = ["aead", "hash", "ecdh", "sign", "sm"]
 # 与 benches/openssl_matrix.rs 的案例登记严格同步（改 bench 必须同步这里）。
 CASES = {
     "aead": [
@@ -53,6 +53,11 @@ CASES = {
         ("ed25519-sign", False), ("ed25519-verify", False),
         ("rsa2048-pkcs1v15-sign", False), ("rsa2048-pkcs1v15-verify", False),
         ("rsa2048-pss-sign", False), ("rsa2048-pss-verify", False),
+    ],
+    # SM（sm feature 两条腿都开启）：SM4-GCM/CCM、SM2 签名与 SM2 ECDH
+    # 不在矩阵（openssl 绑定缺席，见 openssl_matrix.rs 模块文档）。
+    "sm": [
+        ("sm3-stream", True), ("sm4-ecb-16384", False),
     ],
 }
 SIZES = [1350, 16384]
@@ -151,7 +156,11 @@ def clean_matrix_dirs():
 
 
 def run_leg(label, no_default_features, extra_args):
-    features = ["--no-default-features"] if no_default_features else []
+    features = (
+        ["--no-default-features", "--features", "tls12,sm"]
+        if no_default_features
+        else ["--features", "sm"]
+    )
     cmd = ["cargo", "bench", "--locked", "-p", "ferritls-interop",
            "--bench", "openssl_matrix", *features, "--", *extra_args]
     print(f"[{label}] {' '.join(cmd)}", flush=True)
@@ -280,12 +289,15 @@ def render(leg_a, leg_b, meta_a, meta_b, extra_args, quick):
                  "CCM/HMAC/HKDF/签名为 one-shot 形态（每次完整构建上下文，"
                  "对 openssl 偏保守——openssl 侧 HMAC/HKDF 显著慢于 Ni 列时"
                  "先看形态差异，勿直接下「快于 OpenSSL」结论）。"
-                 "ML-KEM 不在矩阵内（openssl crate 无 encap/decap 绑定）。")
+                 "ML-KEM 不在矩阵内（openssl crate 无 encap/decap 绑定）；"
+                 "SM4-GCM/CCM 与 SM2 签名/ECDH 亦不在（绑定缺席，"
+                 "见 BENCHMARKS §8.5），SM 家族仅 SM3 与 SM4 裸块。")
     lines.append("")
 
     for family in FAMILIES:
         title = {"aead": "AEAD", "hash": "哈希 / MAC / KDF",
-                 "ecdh": "ECDH（完整 derive）", "sign": "签名"}[family]
+                 "ecdh": "ECDH（完整 derive）", "sign": "签名",
+                 "sm": "国密（SM3 / SM4；sm feature）"}[family]
         lines.append(f"## {title}")
         lines.append("")
         lines.append("| 案例 | 标量 | simd | simd+Ni | openssl |"

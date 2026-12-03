@@ -218,3 +218,60 @@ fn aes_gcm_rejects_short_inputs_and_tampers() {
         "wrong nonce must fail"
     );
 }
+
+/// 就地 API（记录层热路径）：与 Vec API 逐字节一致 + 往返 + 失败
+/// 路径统一错误且缓冲零化 + 标签长度错误归一。边界长度全覆盖。
+#[test]
+fn aes_gcm_in_place_api() {
+    let aad = b"tls record aad";
+    let nonce = [0x42u8; 12];
+    for len in [0usize, 1, 15, 16, 17, 1350, 16384] {
+        let pt: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+
+        let g128 = Aes128Gcm::new(&[0x01; 16]);
+        let sealed = g128.seal(&nonce, aad, &pt);
+        let mut buf = pt.clone();
+        let tag = g128.seal_in_place(&nonce, aad, &mut buf);
+        assert_eq!(buf, sealed[..len], "gcm128 ct len={len}");
+        assert_eq!(tag.as_slice(), &sealed[len..], "gcm128 tag len={len}");
+        g128.open_in_place(&nonce, aad, &mut buf, &tag)
+            .expect("gcm128 in-place open");
+        assert_eq!(buf, pt, "gcm128 roundtrip len={len}");
+
+        // 交叉：Vec seal 产物经就地 open。
+        let mut buf2 = sealed[..len].to_vec();
+        g128.open_in_place(&nonce, aad, &mut buf2, &sealed[len..])
+            .expect("cross open");
+        assert_eq!(buf2, pt);
+
+        // 篡改标签：统一错误 + 解密缓冲零化。
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 1;
+        let mut buf3 = sealed[..len].to_vec();
+        assert_eq!(
+            g128.open_in_place(&nonce, aad, &mut buf3, &bad_tag),
+            Err(ferritls_core::Error::VerificationFailed),
+            "tampered tag len={len}"
+        );
+        assert!(
+            buf3.iter().all(|&b| b == 0),
+            "failed open zeroizes len={len}"
+        );
+        // 标签长度非 16：归一到同一错误。
+        assert!(
+            g128.open_in_place(&nonce, aad, &mut buf3, &tag[..15])
+                .is_err(),
+            "short tag len={len}"
+        );
+
+        let g256 = Aes256Gcm::new(&[0x02; 32]);
+        let sealed256 = g256.seal(&nonce, aad, &pt);
+        let mut buf = pt.clone();
+        let tag = g256.seal_in_place(&nonce, aad, &mut buf);
+        assert_eq!(buf, sealed256[..len], "gcm256 ct len={len}");
+        assert_eq!(tag.as_slice(), &sealed256[len..], "gcm256 tag len={len}");
+        g256.open_in_place(&nonce, aad, &mut buf, &tag)
+            .expect("gcm256 in-place open");
+        assert_eq!(buf, pt, "gcm256 roundtrip len={len}");
+    }
+}

@@ -1,0 +1,186 @@
+name: Yank
+
+# 从 crates.io 撤回（yank）指定版本，可选删除对应的远端 v* tag。
+#
+# 设计要点：
+# - 只允许手动触发（workflow_dispatch）：yank 是不可逆的破坏性操作
+#   （重新发布同号版本仍被 crates.io 拒绝，yank 也不释放号位，见
+#   AGENTS.md §7）。走 `crates-io` environment，复用发布所需的
+#   required reviewers 与审计留痕；environment 的 deployment 规则必须
+#   允许本 workflow 的 dispatch ref（若只放行 `v*`，请把 `main` 也加入
+#   允许列表，或从对应 tag 上 dispatch）。
+# - 输入是 crate 版本（如 `0.10.0`，带前导 `v` 也接受）；tag 一律派生
+#   为 `v<version>`，避免“删错 tag”。
+# - 预检用 crates.io API 确认三个发布 crate 的该版本都已存在；已 yank
+#   的逐项跳过，重跑幂等；全部已 yank 时只做 tag 清理。
+# - yank 与 tag 删除都显式逐项记录；tag 删除只在 yank 成功后执行。
+# - 受保护的 `v*` tag 无法用 workflow 自带的 GITHUB_TOKEN 删除：配置
+#   仓库 secret `TAG_ADMIN_TOKEN`（具备 tag 删除/bypass 权限的 PAT）即
+#   可删除；未配置时给出明确错误，绝不静默跳过。
+# - GitHub Release 不随 tag 删除自动清理；如需移除 Release 请另行手动
+#   操作（本 workflow 不触碰 Release，避免误删发布说明留痕）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "要 yank 的 crate 版本（如 0.10.0；可带前导 v）"
+        required: true
+        type: string
+      remove_tag:
+        description: "yank 成功后是否删除对应的远端 v* tag"
+        required: true
+        type: boolean
+        default: false
+
+# 最小权限基线：只有删 tag 的步骤需要写权限（crates.io token 走 secret，
+# 与 GITHUB_TOKEN 无关）。
+permissions:
+  contents: read
+
+# 同一版本的 yank/tag 删除不并发执行；不同版本互不阻塞。
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.version }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  yank:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    permissions:
+      # 删除远端 tag 需要 contents: write。
+      contents: write
+    env:
+      # 与 publish job 的发布拓扑一致；ferritls-interop 为 publish=false，
+      # 不发布到 crates.io，故不在列表内。
+      CRATES: "ferritls-core ferritls-backend-x86_64 ferritls-rustls"
+      # crates.io API 要求带可识别的 User-Agent。
+      CRATES_IO_USER_AGENT: "ferritls-yank-workflow (https://github.com/Hammerklavier-cn/ferritls)"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # 仅用于获取 origin 凭据/仓库上下文；删 tag 走 API，不需要历史。
+          fetch-depth: 1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve and validate version
+        env:
+          # 输入经 env 传递而不是直接内插进 shell，避免命令注入。
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION_INPUT#v}"
+          if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid version '${VERSION_INPUT}' (expected semver like 0.10.0)"
+            exit 1
+          fi
+          # 校验通过后再写入 GITHUB_ENV，后续步骤只消费可信值。
+          {
+            echo "VERSION=${version}"
+            echo "TAG=v${version}"
+          } >> "${GITHUB_ENV}"
+          echo "Resolved version=${version}, tag=v${version}"
+
+      - name: Check crates.io for version
+        run: |
+          set -euo pipefail
+          : > yank-pending.txt
+          missing=0
+          for crate in ${CRATES}; do
+            body="$(mktemp)"
+            if ! status="$(curl -sS -o "${body}" -w '%{http_code}' \
+              -H "User-Agent: ${CRATES_IO_USER_AGENT}" \
+              "https://crates.io/api/v1/crates/${crate}/${VERSION}")"; then
+              echo "::error::Failed to query crates.io for ${crate} ${VERSION}"
+              exit 1
+            fi
+            case "${status}" in
+              200) ;;
+              404)
+                echo "::error::${crate} ${VERSION} not found on crates.io"
+                rm -f "${body}"
+                missing=1
+                continue
+                ;;
+              *)
+                echo "::error::crates.io API returned HTTP ${status} for ${crate} ${VERSION}"
+                cat "${body}" || true
+                exit 1
+                ;;
+            esac
+            if [ "$(jq -r '.version.yanked' "${body}")" = "true" ]; then
+              echo "::notice::${crate} ${VERSION} is already yanked; skipping"
+            else
+              echo "${crate}" >> yank-pending.txt
+              echo "Will yank ${crate} ${VERSION}"
+            fi
+            rm -f "${body}"
+          done
+          # 版本必须在三个发布 crate 上都存在，避免对“半发布”的版本做
+          # 不完整撤回；部分发布的清理请显式按 crate 手动处理。
+          if [ "${missing}" -ne 0 ]; then
+            echo "::error::${VERSION} is not fully published to all crates; refusing to yank."
+            exit 1
+          fi
+          if [ ! -s yank-pending.txt ]; then
+            echo "::notice::All crates are already yanked; nothing to do."
+          fi
+
+      - name: Yank from crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ ! -s yank-pending.txt ]; then
+            echo "Nothing to yank."
+            exit 0
+          fi
+          while IFS= read -r crate; do
+            [ -n "${crate}" ] || continue
+            echo "Yanking ${crate} ${VERSION}"
+            cargo yank --version "${VERSION}" "${crate}"
+          done < yank-pending.txt
+
+      - name: Delete remote tag
+        if: inputs.remove_tag
+        env:
+          # 受保护的 v* tag 需要管理员/bypass 权限：优先用专用 PAT，
+          # 缺省回退到 workflow 自带的 GITHUB_TOKEN（仅能删未受保护 tag）。
+          GH_TOKEN: ${{ secrets.TAG_ADMIN_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          # 远端不存在即视为已清理（重跑幂等）；其他查询错误（鉴权/网络）
+          # 必须显式失败，不能伪装成“tag 不存在”。
+          if ! ref_out="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>&1)"; then
+            if grep -q 'HTTP 404' <<<"${ref_out}"; then
+              echo "::notice::Tag ${TAG} does not exist on origin; nothing to delete."
+              exit 0
+            fi
+            echo "::error::Failed to query tag ${TAG}: ${ref_out}"
+            exit 1
+          fi
+          if ! gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}"; then
+            echo "::error::Failed to delete tag ${TAG}."
+            echo "::error::Protected v* tags cannot be deleted by GITHUB_TOKEN; configure the TAG_ADMIN_TOKEN secret (PAT with tag bypass) or delete the tag manually."
+            exit 1
+          fi
+          echo "Deleted remote tag ${TAG}."
+
+      - name: Summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Yank ${VERSION:-unknown}"
+            echo
+            echo "- version: \`${VERSION:-unknown}\`"
+            echo "- tag: \`${TAG:-unknown}\`"
+            echo "- remove_tag: \`${{ inputs.remove_tag }}\`"
+            echo "- crates.io: https://crates.io/crates/ferritls-core/${VERSION:-unknown}"
+          } >> "${GITHUB_STEP_SUMMARY}"

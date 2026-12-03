@@ -1,7 +1,9 @@
 //! 哈希 / MAC / KDF 基准：SHA-256/384 流式吞吐、HMAC-SHA256、
-//! HKDF-SHA256 extract/expand。
+//! HKDF-SHA256 extract/expand；`sm` feature 下另有 SM3 / HMAC-SM3 /
+//! HKDF-SM3 同形态案例。
 //!
-//! 运行：`cargo bench -p ferritls-core --bench hash`。
+//! 运行：`cargo bench -p ferritls-core --bench hash`（SM 案例加
+//! `--features sm`）。
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use ferritls_core::hkdf;
@@ -60,6 +62,36 @@ fn bench_hash(c: &mut Criterion) {
     group.bench_function("hkdf-sha256-expand-64", |b| {
         b.iter(|| hkdf::expand_sha256(&prk, &info, &mut okm).expect("okm length ok"))
     });
+
+    // SM3 / HMAC-SM3 / HKDF-SM3（sm feature；RFC 8998 密钥调度形态）。
+    #[cfg(feature = "sm")]
+    {
+        use ferritls_core::hmac::HmacSm3;
+        use ferritls_core::sm3::Sm3;
+
+        for size in SIZES {
+            group.throughput(Throughput::Bytes(size as u64));
+            let data: &[u8] = &data[..size];
+            group.bench_with_input(BenchmarkId::new("sm3-stream", size), data, |b, d| {
+                b.iter(|| {
+                    let mut h = Sm3::new();
+                    h.update(d);
+                    h.finalize()
+                })
+            });
+        }
+        group.throughput(Throughput::Bytes(hmac_msg.len() as u64));
+        group.bench_function("hmac-sm3-1350", |b| {
+            b.iter(|| HmacSm3::one_shot(&hmac_key, &hmac_msg))
+        });
+        group.bench_function("hkdf-sm3-extract", |b| {
+            b.iter(|| hkdf::extract_sm3(&salt, &ikm))
+        });
+        let prk_sm3 = hkdf::extract_sm3(&salt, &ikm);
+        group.bench_function("hkdf-sm3-expand-64", |b| {
+            b.iter(|| hkdf::expand_sm3(&prk_sm3, &info, &mut okm).expect("okm length ok"))
+        });
+    }
 
     group.finish();
 }

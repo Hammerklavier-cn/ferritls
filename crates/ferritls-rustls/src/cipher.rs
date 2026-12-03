@@ -136,7 +136,7 @@ pub(crate) static SHA384_HASH: &dyn Hash = &Sha384Hash;
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct HmacSha256Impl;
+pub(crate) struct HmacSha256Impl;
 
 #[derive(Debug)]
 struct HmacSha256Key(Vec<u8>);
@@ -168,7 +168,7 @@ impl Hmac for HmacSha256Impl {
 }
 
 #[derive(Debug)]
-struct HmacSha384Impl;
+pub(crate) struct HmacSha384Impl;
 
 #[derive(Debug)]
 struct HmacSha384Key(Vec<u8>);
@@ -199,8 +199,8 @@ impl Hmac for HmacSha384Impl {
     }
 }
 
-static HMAC_SHA256_IMPL: HmacSha256Impl = HmacSha256Impl;
-static HMAC_SHA384_IMPL: HmacSha384Impl = HmacSha384Impl;
+pub(crate) static HMAC_SHA256_IMPL: HmacSha256Impl = HmacSha256Impl;
+pub(crate) static HMAC_SHA384_IMPL: HmacSha384Impl = HmacSha384Impl;
 static HKDF_USING_HMAC_SHA256: HkdfUsingHmac<'static> = HkdfUsingHmac(&HMAC_SHA256_IMPL);
 static HKDF_USING_HMAC_SHA384: HkdfUsingHmac<'static> = HkdfUsingHmac(&HMAC_SHA384_IMPL);
 
@@ -214,9 +214,16 @@ pub(crate) static HKDF_SHA384_PROVIDER: &dyn rustls::crypto::tls13::Hkdf = &HKDF
 const TAG_LEN: usize = 16;
 
 /// 从 `AeadKey` 提取定长密钥字节。
+///
+/// 生产路径中 rustls 经 `AeadKey::with_length(enc_key_len)` 构造
+/// `used` 恰为套件密钥长度的键；测试代码只能用公开的
+/// `From<[u8; 32]>`，故按前 `N` 字节截取（与 `with_length` 语义
+/// 一致）。短于 `N` 仍是 provider 内部不变式破坏，显式 panic。
 pub(crate) fn key_bytes<const N: usize>(key: &AeadKey) -> [u8; N] {
+    let key = key.as_ref();
+    assert!(key.len() >= N, "AeadKey shorter than the suite key length");
     let mut out = [0u8; N];
-    out.copy_from_slice(key.as_ref());
+    out.copy_from_slice(&key[..N]);
     out
 }
 
@@ -228,9 +235,34 @@ trait Aead: Send + Sync {
 }
 
 /// GCM 实例（按密钥长度选择 AES-128/256）。
-enum GcmInstance {
+pub(crate) enum GcmInstance {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),
+}
+
+impl GcmInstance {
+    /// TLS 1.2 记录层需要的就地密封（返回 16 字节标签）。
+    pub(crate) fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+        match self {
+            GcmInstance::Aes128(g) => g.seal_in_place(nonce, aad, buf),
+            GcmInstance::Aes256(g) => g.seal_in_place(nonce, aad, buf),
+        }
+    }
+
+    /// TLS 1.2 记录层需要的就地打开（先验后出）。
+    pub(crate) fn open_in_place(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), Error> {
+        match self {
+            GcmInstance::Aes128(g) => g.open_in_place(nonce, aad, buf, tag),
+            GcmInstance::Aes256(g) => g.open_in_place(nonce, aad, buf, tag),
+        }
+        .map_err(|_| Error::DecryptError)
+    }
 }
 
 impl Aead for GcmInstance {
@@ -290,7 +322,7 @@ impl<const M: usize> Aead for CcmAead<M> {
     }
 }
 
-fn gcm_of<const N: usize>(key: &AeadKey) -> GcmInstance {
+pub(crate) fn gcm_of<const N: usize>(key: &AeadKey) -> GcmInstance {
     // 套件宏只以 16/32 实例化；编译期拦截未来错误的新增档位——
     // 此前的 else 分支会把任意 N≠32 静默按 AES-128 处理。
     const {

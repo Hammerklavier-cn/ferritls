@@ -9,12 +9,16 @@
 //! （SHA-256/384/512）。SHA-512 无 TLS 消费者（TLS 1.3 套件只用
 //! SHA-256/384），属边界内公开 API 的家族补全；RFC 5869 的全部逻辑
 //! （零盐、255 块上限、T 链）由内部 `expand_generic` 统一承载，
-//! 实例只注入 hash 类型与 HashLen。
+//! 实例只注入 hash 类型与 HashLen。`sm` feature 下另有
+//! `extract_sm3`/`expand_sm3`（HMAC-SM3，非批准，M9.1，docs/SM.md）。
 //!
 //! 向量：RFC 5869 Test Case 1–3（SHA-256，`tests/hkdf.rs`）；
 //! SHA-384/512 期望值由双参照链生成互验（纯 python RFC 5869 参照 +
-//! python-cryptography/OpenSSL 后端，2026-09-17）。
+//! python-cryptography/OpenSSL 后端，2026-09-17）；HKDF-SM3 见
+//! `tests/sm3.rs`（RFC 5869 输入形态，参照链 + OpenSSL 交叉）。
 
+#[cfg(feature = "sm")]
+use crate::hmac::HmacSm3;
 use crate::hmac::{HmacSha256, HmacSha384, HmacSha512};
 
 /// 生成一对 HKDF Extract/Expand 公开函数。
@@ -51,6 +55,8 @@ macro_rules! hkdf_impl {
 hkdf_impl!(extract_sha256, expand_sha256, HmacSha256, 32, "SHA-256");
 hkdf_impl!(extract_sha384, expand_sha384, HmacSha384, 48, "SHA-384");
 hkdf_impl!(extract_sha512, expand_sha512, HmacSha512, 64, "SHA-512");
+#[cfg(feature = "sm")]
+hkdf_impl!(extract_sm3, expand_sm3, HmacSm3, 32, "SM3");
 
 fn expand_generic<const L: usize, F>(
     hmac: F,
