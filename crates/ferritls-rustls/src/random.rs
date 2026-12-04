@@ -8,6 +8,7 @@
 use std::sync::Mutex;
 
 use rustls::crypto::{GetRandomFailed, SecureRandom};
+use rustls::pki_types::FipsStatus;
 
 /// ferritls 的 `SecureRandom` 实现（OS 熵直读）。
 #[derive(Debug)]
@@ -18,9 +19,9 @@ impl SecureRandom for SystemRandom {
         ferritls_core::entropy::fill(buf).map_err(|_| GetRandomFailed)
     }
 
-    fn fips(&self) -> bool {
-        // 认证前恒 false（lib.rs“fips() 语义”）。
-        false
+    fn fips(&self) -> FipsStatus {
+        // 认证前恒 Unvalidated（lib.rs“fips() 语义”）。
+        FipsStatus::Unvalidated
     }
 }
 
@@ -47,9 +48,9 @@ impl SecureRandom for FipsRandom {
         drbg.generate_mixed(buf).map_err(|_| GetRandomFailed)
     }
 
-    fn fips(&self) -> bool {
-        // 认证前恒 false（lib.rs“fips() 语义”）。
-        false
+    fn fips(&self) -> FipsStatus {
+        // 认证前恒 Unvalidated（lib.rs“fips() 语义”）。
+        FipsStatus::Unvalidated
     }
 }
 

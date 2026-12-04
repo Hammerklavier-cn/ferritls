@@ -7,8 +7,13 @@
 //! `CryptoProvider::secure_random` 与密钥生成入口的自检守卫覆盖；
 //! ECDH 私钥生成熵需求为曲线阶长，风险敞口极小）。
 
-use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup};
-use rustls::{Error as RustlsError, NamedGroup, PeerMisbehaved, ProtocolVersion};
+use rustls::Error as RustlsError;
+use rustls::crypto::kx::{
+    ActiveKeyExchange, CompletedKeyExchange, NamedGroup, SharedSecret, StartedKeyExchange,
+    SupportedKxGroup,
+};
+use rustls::error::PeerMisbehaved;
+use rustls::pki_types::FipsStatus;
 
 use ferritls_core::ecdh::{p256, p384, x25519};
 use ferritls_core::mlkem;
@@ -21,6 +26,11 @@ fn map_dh_err(_: ferritls_core::Error) -> RustlsError {
 /// 本地故障（OS 熵不可用）映射：不得归咎为对端不当行为。
 fn map_local_err(_: ferritls_core::Error) -> RustlsError {
     RustlsError::General("local entropy source failed".into())
+}
+
+/// 0.24 的经典 ECDH 组统一返回 `StartedKeyExchange::Single`。
+fn single(kx: Box<dyn ActiveKeyExchange>) -> StartedKeyExchange {
+    StartedKeyExchange::Single(kx)
 }
 
 /// X25519（RFC 7748）密钥交换组。
@@ -36,52 +46,52 @@ pub struct SecP256R1;
 pub struct SecP384R1;
 
 impl SupportedKxGroup for X25519 {
-    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, RustlsError> {
+    fn start(&self) -> Result<StartedKeyExchange, RustlsError> {
         let sk = x25519::SecretKey::generate().map_err(map_local_err)?;
         let pk = sk.public_key();
-        Ok(Box::new(ActiveX25519 { sk, pk }))
+        Ok(single(Box::new(ActiveX25519 { sk, pk })))
     }
 
     fn name(&self) -> NamedGroup {
         NamedGroup::X25519
     }
 
-    fn fips(&self) -> bool {
+    fn fips(&self) -> FipsStatus {
         // X25519 独立使用为非批准算法；即便认证后也不会在批准模式提供。
-        false
+        FipsStatus::Unvalidated
     }
 }
 
 impl SupportedKxGroup for SecP256R1 {
-    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, RustlsError> {
+    fn start(&self) -> Result<StartedKeyExchange, RustlsError> {
         let sk = p256::SecretKey::generate().map_err(map_local_err)?;
         let pk = sk.public_key().map_err(map_local_err)?;
-        Ok(Box::new(ActiveSecP256R1 { sk, pk }))
+        Ok(single(Box::new(ActiveSecP256R1 { sk, pk })))
     }
 
     fn name(&self) -> NamedGroup {
         NamedGroup::secp256r1
     }
 
-    fn fips(&self) -> bool {
-        // 认证（阶段 C）落地前恒 false。
-        false
+    fn fips(&self) -> FipsStatus {
+        // 认证（阶段 C）落地前恒 Unvalidated。
+        FipsStatus::Unvalidated
     }
 }
 
 impl SupportedKxGroup for SecP384R1 {
-    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, RustlsError> {
+    fn start(&self) -> Result<StartedKeyExchange, RustlsError> {
         let sk = p384::SecretKey::generate().map_err(map_local_err)?;
         let pk = sk.public_key().map_err(map_local_err)?;
-        Ok(Box::new(ActiveSecP384R1 { sk, pk }))
+        Ok(single(Box::new(ActiveSecP384R1 { sk, pk })))
     }
 
     fn name(&self) -> NamedGroup {
         NamedGroup::secp384r1
     }
 
-    fn fips(&self) -> bool {
-        false
+    fn fips(&self) -> FipsStatus {
+        FipsStatus::Unvalidated
     }
 }
 
@@ -190,13 +200,13 @@ pub(crate) struct ActiveX25519Mlkem768 {
 }
 
 impl SupportedKxGroup for X25519Mlkem768 {
-    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, RustlsError> {
+    fn start(&self) -> Result<StartedKeyExchange, RustlsError> {
         let (ek, dk) = mlkem::generate_keypair().map_err(map_dh_err)?;
         let sk = x25519::SecretKey::generate().map_err(map_dh_err)?;
         let mut share = Vec::with_capacity(mlkem::EK_BYTES + 32);
         share.extend_from_slice(ek.as_bytes());
         share.extend_from_slice(&sk.public_key());
-        Ok(Box::new(ActiveX25519Mlkem768 { dk, sk, share }))
+        Ok(single(Box::new(ActiveX25519Mlkem768 { dk, sk, share })))
     }
 
     fn start_and_complete(&self, peer_pub_key: &[u8]) -> Result<CompletedKeyExchange, RustlsError> {
@@ -229,15 +239,9 @@ impl SupportedKxGroup for X25519Mlkem768 {
         NamedGroup::X25519MLKEM768
     }
 
-    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
-        // 混合组仅在 TLS 1.3 的 key_share 语义下定义；TLS 1.2 的
-        // supported_groups 不得出现 PQ 组。
-        version == ProtocolVersion::TLSv1_3
-    }
-
-    fn fips(&self) -> bool {
-        // 认证（阶段 C）落地前恒 false（AGENTS.md 规则 3）。
-        false
+    fn fips(&self) -> FipsStatus {
+        // 认证（阶段 C）落地前恒 Unvalidated（AGENTS.md 规则 3）。
+        FipsStatus::Unvalidated
     }
 }
 
@@ -340,11 +344,11 @@ macro_rules! mlkem_pure_group {
         }
 
         impl SupportedKxGroup for $group {
-            fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, RustlsError> {
+            fn start(&self) -> Result<StartedKeyExchange, RustlsError> {
                 let (ek, dk) =
                     ferritls_core::mlkem::$set::generate_keypair().map_err(map_dh_err)?;
                 let share = ek.as_bytes().to_vec();
-                Ok(Box::new($active { dk, share }))
+                Ok(single(Box::new($active { dk, share })))
             }
 
             fn start_and_complete(
@@ -371,14 +375,9 @@ macro_rules! mlkem_pure_group {
                 $ng
             }
 
-            fn usable_for_version(&self, version: ProtocolVersion) -> bool {
-                // 纯 ML-KEM 组仅用于 TLS 1.3 key_share。
-                version == ProtocolVersion::TLSv1_3
-            }
-
-            fn fips(&self) -> bool {
-                // 认证（阶段 C）落地前恒 false（AGENTS.md 规则 3）。
-                false
+            fn fips(&self) -> FipsStatus {
+                // 认证（阶段 C）落地前恒 Unvalidated（AGENTS.md 规则 3）。
+                FipsStatus::Unvalidated
             }
         }
 

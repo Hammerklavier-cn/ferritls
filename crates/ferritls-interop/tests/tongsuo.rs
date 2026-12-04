@@ -32,8 +32,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustls::Tls13CipherSuite;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConnection, ServerConnection, SupportedCipherSuite};
 
 use ferritls_rustls::sm::{CURVESM2_GROUP, tls13_sm4_ccm_sm3, tls13_sm4_gcm_sm3};
 
@@ -65,7 +65,7 @@ macro_rules! require_tongsuo {
     };
 }
 
-fn cases() -> [(&'static str, SupportedCipherSuite); 2] {
+fn cases() -> [(&'static str, &'static Tls13CipherSuite); 2] {
     [
         ("TLS_SM4_GCM_SM3", tls13_sm4_gcm_sm3()),
         ("TLS_SM4_CCM_SM3", tls13_sm4_ccm_sm3()),
@@ -141,46 +141,29 @@ fn ferritls_client_tongsuo_server() {
             let provider = common::ferritls_pinned(suite, CURVESM2_GROUP);
             let mut roots = rustls::RootCertStore::empty();
             roots.add(common::cert_from_certs_dir("sm2_root.pem"))?;
-            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-                .with_safe_default_protocol_versions()
-                .unwrap()
+            let cfg = rustls::ClientConfig::builder(Arc::new(provider))
                 .with_root_certificates(roots)
-                .with_no_client_auth();
-            let mut conn = ClientConnection::new(
+                .with_no_client_auth()
+                .expect("client config");
+            let io = std::net::TcpStream::connect(("127.0.0.1", port))?;
+            let mut stream = common::TlsStream::connect(
+                io,
                 Arc::new(cfg),
                 ServerName::try_from("localhost".to_string())?,
             )?;
-            let mut io = std::net::TcpStream::connect(("127.0.0.1", port))?;
-            io.set_read_timeout(Some(Duration::from_millis(200)))?;
-            let hdl = Instant::now() + Duration::from_secs(15);
-            while conn.is_handshaking() {
-                if Instant::now() > hdl {
-                    return Err("handshake stalled (15s)".into());
-                }
-                common::drive_client(&mut conn, &mut io)?;
-            }
             assert_eq!(
-                conn.negotiated_cipher_suite().unwrap().suite(),
-                suite.suite()
+                stream.conn().negotiated_cipher_suite().unwrap().suite(),
+                suite.common.suite
             );
             // HTTP 请求 → 状态页。
-            common::retry_would_block(|| conn.writer().write_all(b"GET / HTTP/1.0\r\n\r\n"))?;
-            while conn.wants_write() {
-                common::drive_client(&mut conn, &mut io)?;
-            }
+            stream.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+            stream.flush()?;
             let mut page = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut buf = [0u8; 4096];
             loop {
-                let mut buf = [0u8; 4096];
-                match conn.reader().read(&mut buf) {
+                match stream.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => page.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if Instant::now() > deadline {
-                            return Err("timeout reading status page".into());
-                        }
-                        common::drive_client(&mut conn, &mut io)?;
-                    }
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -219,73 +202,35 @@ fn tongsuo_client_ferritls_server() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
 
         let provider = common::ferritls_pinned(suite, CURVESM2_GROUP);
-        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .unwrap()
+        let identity = Arc::new(
+            rustls::crypto::Identity::from_cert_chain(vec![
+                common::cert_from_certs_dir("sm2_leaf.pem"),
+                common::cert_from_certs_dir("sm2_int.pem"),
+            ])
+            .expect("non-empty chain"),
+        );
+        let server_cfg = rustls::ServerConfig::builder(Arc::new(provider))
             .with_no_client_auth()
-            .with_single_cert(
-                vec![
-                    common::cert_from_certs_dir("sm2_leaf.pem"),
-                    common::cert_from_certs_dir("sm2_int.pem"),
-                ],
-                common::key_from_certs_dir("sm2_leaf.key.der"),
-            )
+            .with_single_cert(identity, common::key_from_certs_dir("sm2_leaf.key.der"))
             .expect("server config");
 
         let server =
             std::thread::spawn(move || -> Result<(), Box<dyn std::error::Error + Send>> {
-                let (mut io, _) = listener.accept().map_err(|e| Box::new(e) as _)?;
-                io.set_read_timeout(Some(Duration::from_millis(200)))
+                let (io, _) = listener.accept().map_err(|e| Box::new(e) as _)?;
+                let mut stream = common::TlsStream::accept(io, Arc::new(server_cfg))
                     .map_err(|e| Box::new(e) as _)?;
-                let mut conn =
-                    ServerConnection::new(Arc::new(server_cfg)).map_err(|e| Box::new(e) as _)?;
-                let hs_deadline = Instant::now() + Duration::from_secs(15);
-                while conn.is_handshaking() {
-                    if Instant::now() > hs_deadline {
-                        return Err(Box::new(std::io::Error::other("handshake stalled (15s)"))
-                            as Box<dyn std::error::Error + Send>);
-                    }
-                    common::drive_server(&mut conn, &mut io).map_err(|e| Box::new(e) as _)?;
-                }
                 assert_eq!(
-                    conn.negotiated_cipher_suite().unwrap().suite(),
-                    suite.suite()
+                    stream.conn().negotiated_cipher_suite().unwrap().suite(),
+                    suite.common.suite
                 );
                 // 读 ping 回 pong。
                 let mut buf = [0u8; 4];
-                let mut got = 0;
-                let deadline = Instant::now() + Duration::from_secs(15);
-                while got < 4 {
-                    match conn.reader().read(&mut buf[got..]) {
-                        Ok(0) => {
-                            return Err(Box::new(std::io::Error::other("eof before ping"))
-                                as Box<dyn std::error::Error + Send>);
-                        }
-                        Ok(n) => got += n,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            if Instant::now() > deadline {
-                                return Err(
-                                    Box::new(std::io::Error::other("timeout reading ping"))
-                                        as Box<dyn std::error::Error + Send>,
-                                );
-                            }
-                            common::drive_server(&mut conn, &mut io)
-                                .map_err(|e| Box::new(e) as _)?;
-                        }
-                        Err(e) => return Err(Box::new(e) as _),
-                    }
-                }
+                stream.read_exact(&mut buf).map_err(|e| Box::new(e) as _)?;
                 assert_eq!(&buf, b"ping");
-                common::retry_would_block(|| conn.writer().write_all(b"pong"))
-                    .map_err(|e| Box::new(e) as _)?;
-                while conn.wants_write() {
-                    common::drive_server(&mut conn, &mut io).map_err(|e| Box::new(e) as _)?;
-                }
+                stream.write_all(b"pong").map_err(|e| Box::new(e) as _)?;
+                stream.flush().map_err(|e| Box::new(e) as _)?;
                 // 关闭写侧让 s_client 收到 EOF 退出。
-                conn.send_close_notify();
-                while conn.wants_write() {
-                    common::drive_server(&mut conn, &mut io).map_err(|e| Box::new(e) as _)?;
-                }
+                stream.send_close_notify().map_err(|e| Box::new(e) as _)?;
                 Ok(())
             });
 

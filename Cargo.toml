@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0-alpha.0"
 edition = "2024"
 # MSRV 锚定标量回退路径（--no-default-features）：实测 1.88 全绿、
 # 1.85 死于 slice::as_chunks（1.88 稳定）/ is_multiple_of（1.87 稳定）。
@@ -29,11 +29,16 @@ authors = [
 # default-features=false + 成员侧 simd/fips feature 转发：使下游的
 # opt-out 链路（default-features = false）端到端传导（P2，见各 crate
 # Cargo.toml 注释）。
-ferritls-core = { version = "0.10.0", path = "crates/ferritls-core", default-features = false }
-ferritls-rustls = { version = "0.10.0", path = "crates/ferritls-rustls", default-features = false }
+ferritls-core = { version = "0.11.0-alpha.0", path = "crates/ferritls-core", default-features = false }
+ferritls-rustls = { version = "0.11.0-alpha.0", path = "crates/ferritls-rustls", default-features = false }
 # 边界外硬件后端（仅 x86_64；不进入 FIPS 边界，依赖方向：backend → core）。
-ferritls-backend-x86_64 = { version = "0.10.0", path = "crates/ferritls-backend-x86_64" }
-rustls = { version = "0.23", default-features = false, features = ["std"] }
+ferritls-backend-x86_64 = { version = "0.11.0-alpha.0", path = "crates/ferritls-backend-x86_64" }
+# 0.10 / rustls 0.24 线（预适配；0.9 线在 main/v0.9 使用 rustls 0.23）。
+# 锁定 dev.3 直至 0.24.0 final；webpki 用于 RootCertStore/验证器构建。
+rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std", "webpki"] }
+# 仅 interop dev-dep：0.24 不再自带 ring provider，交叉互操作需独立
+# rustls-ring（不进 FIPS 边界、不参与发布产物）。
+rustls-ring = { version = "=0.24.0-dev.3", default-features = false, features = ["std"] }
 # 边界内依赖白名单仅此三者（见 docs/FIPS.md）。getrandom 自 M3/M5 起由
 # ferritls-core::entropy 使用；在此之前不得引入其他依赖。
 getrandom = "0.2"

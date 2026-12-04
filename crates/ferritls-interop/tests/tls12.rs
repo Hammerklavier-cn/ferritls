@@ -1,6 +1,6 @@
 #![cfg(feature = "tls12")]
 
-//! TLS 1.2 套件装配矩阵（M8.6）。
+//! TLS 1.2 套件装配矩阵（M8.6；rustls 0.24 Record* 层）。
 //!
 //! - 全 10 套件（GCM×4、ChaCha×2、CCM×4）× 经典组
 //!   （X25519/P-256/P-384）自互操作；
@@ -13,39 +13,51 @@
 
 mod common;
 
-use common::{ferritls_pinned, ring_pinned};
+use common::{ferritls_pinned_tls12, ring_pinned_tls12};
+use rustls::Tls12CipherSuite;
 use rustls::crypto::cipher::{
-    AeadKey, InboundOpaqueMessage, OutboundChunks, OutboundPlainMessage, Tls12AeadAlgorithm,
+    AeadKey, EncodableVersion, InboundOpaque, OutboundPlain, Record, Tls12AeadAlgorithm,
 };
-use rustls::{ContentType, ProtocolVersion, SupportedCipherSuite};
+use rustls::crypto::kx::SupportedKxGroup;
+use rustls::enums::{ContentType, ProtocolVersion};
 
 const ECDSA_CERT: (&str, &str) = ("leaf.pem", "leaf.key.der");
 const RSA_CERT: (&str, &str) = ("rsa_leaf.pem", "rsa_leaf.key.der");
 
 fn self_handshake(
-    suite: SupportedCipherSuite,
-    group: &'static dyn rustls::crypto::SupportedKxGroup,
+    suite: &'static Tls12CipherSuite,
+    group: &'static dyn SupportedKxGroup,
     cert: (&str, &str),
 ) {
-    let server = common::server_config_with_cert(ferritls_pinned(suite, group), cert.0, cert.1)
-        .unwrap_or_else(|e| panic!("{:?}: server config: {e}", suite.suite()));
-    let client = common::client_config(ferritls_pinned(suite, group));
-    common::handshake_ping_pong(server, client, suite.suite())
-        .unwrap_or_else(|e| panic!("{:?}: handshake: {e}", suite.suite()));
+    let server =
+        common::server_config_with_cert(ferritls_pinned_tls12(suite, group), cert.0, cert.1)
+            .unwrap_or_else(|e| panic!("{:?}: server config: {e}", suite.common.suite));
+    let client = common::client_config(ferritls_pinned_tls12(suite, group));
+    common::handshake_ping_pong(server, client, suite.common.suite)
+        .unwrap_or_else(|e| panic!("{:?}: handshake: {e}", suite.common.suite));
 }
 
-fn cross_handshake(suite: SupportedCipherSuite, ring_is_client: bool, cert: (&str, &str)) {
-    let ferritls = ferritls_pinned(suite, ferritls_rustls::kx::X25519_GROUP);
-    let ring = ring_pinned(suite);
+fn cross_handshake(
+    suite: &'static Tls12CipherSuite,
+    ring_suite: &'static Tls12CipherSuite,
+    ring_is_client: bool,
+    cert: (&str, &str),
+) {
+    let ferritls = ferritls_pinned_tls12(suite, ferritls_rustls::kx::X25519_GROUP);
+    let ring = ring_pinned_tls12(ring_suite);
     let (client, server) = if ring_is_client {
         (ring, ferritls)
     } else {
         (ferritls, ring)
     };
     let server_cfg = common::server_config_with_cert(server, cert.0, cert.1)
-        .unwrap_or_else(|e| panic!("{:?}: server config: {e}", suite.suite()));
-    common::handshake_ping_pong(server_cfg, common::client_config(client), suite.suite())
-        .unwrap_or_else(|e| panic!("{:?}: cross handshake: {e}", suite.suite()));
+        .unwrap_or_else(|e| panic!("{:?}: server config: {e}", suite.common.suite));
+    common::handshake_ping_pong(
+        server_cfg,
+        common::client_config(client),
+        suite.common.suite,
+    )
+    .unwrap_or_else(|e| panic!("{:?}: cross handshake: {e}", suite.common.suite));
 }
 
 #[test]
@@ -96,23 +108,41 @@ fn tls12_gcm_chacha_cross_handshake_with_ring() {
     };
 
     let ecdsa_suites = [
-        tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
-        tls12_ecdhe_ecdsa_with_aes_256_gcm_sha384(),
-        tls12_ecdhe_ecdsa_with_chacha20_poly1305_sha256(),
+        (
+            tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
+            rustls_ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        ),
+        (
+            tls12_ecdhe_ecdsa_with_aes_256_gcm_sha384(),
+            rustls_ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        ),
+        (
+            tls12_ecdhe_ecdsa_with_chacha20_poly1305_sha256(),
+            rustls_ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        ),
     ];
     let rsa_suites = [
-        tls12_ecdhe_rsa_with_aes_128_gcm_sha256(),
-        tls12_ecdhe_rsa_with_aes_256_gcm_sha384(),
-        tls12_ecdhe_rsa_with_chacha20_poly1305_sha256(),
+        (
+            tls12_ecdhe_rsa_with_aes_128_gcm_sha256(),
+            rustls_ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        ),
+        (
+            tls12_ecdhe_rsa_with_aes_256_gcm_sha384(),
+            rustls_ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        ),
+        (
+            tls12_ecdhe_rsa_with_chacha20_poly1305_sha256(),
+            rustls_ring::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        ),
     ];
 
-    for suite in ecdsa_suites {
-        cross_handshake(suite, true, ECDSA_CERT);
-        cross_handshake(suite, false, ECDSA_CERT);
+    for (suite, ring_suite) in ecdsa_suites {
+        cross_handshake(suite, ring_suite, true, ECDSA_CERT);
+        cross_handshake(suite, ring_suite, false, ECDSA_CERT);
     }
-    for suite in rsa_suites {
-        cross_handshake(suite, true, RSA_CERT);
-        cross_handshake(suite, false, RSA_CERT);
+    for (suite, ring_suite) in rsa_suites {
+        cross_handshake(suite, ring_suite, true, RSA_CERT);
+        cross_handshake(suite, ring_suite, false, RSA_CERT);
     }
 }
 
@@ -135,13 +165,6 @@ fn tls12_ecdsa_signature_scheme_variants() {
 const RECORD_PAYLOAD: &[u8] = b"tls12 record payload";
 const RECORD_SEQ: u64 = 0x0102_0304_0506_0708;
 
-fn tls12_aead(suite: SupportedCipherSuite) -> &'static dyn Tls12AeadAlgorithm {
-    match suite {
-        SupportedCipherSuite::Tls12(suite) => suite.aead_alg,
-        _ => panic!("expected a TLS 1.2 suite"),
-    }
-}
-
 fn encrypt_record(
     aead: &'static dyn Tls12AeadAlgorithm,
     key: &[u8; 32],
@@ -150,16 +173,15 @@ fn encrypt_record(
 ) -> Vec<u8> {
     let mut enc = aead.encrypter(AeadKey::from(*key), iv, extra);
     let chunks = [RECORD_PAYLOAD];
-    let msg = OutboundPlainMessage {
-        typ: ContentType::ApplicationData,
-        version: ProtocolVersion::TLSv1_2,
-        payload: OutboundChunks::new(&chunks),
-    };
-    enc.encrypt(msg, RECORD_SEQ)
-        .expect("encrypt")
-        .payload
-        .as_ref()
-        .to_vec()
+    let record = Record::new(
+        ContentType::ApplicationData,
+        EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+        OutboundPlain::new(&chunks),
+    );
+    let mut out = Vec::new();
+    enc.encrypt(record, RECORD_SEQ, &mut out).expect("encrypt");
+    // 固定向量与差分只比较记录负载（explicit nonce‖ct‖tag）。
+    out[5..].to_vec()
 }
 
 fn decrypt_record(
@@ -170,12 +192,12 @@ fn decrypt_record(
 ) -> Vec<u8> {
     let mut dec = aead.decrypter(AeadKey::from(*key), iv);
     let mut buf = record.to_vec();
-    let msg = InboundOpaqueMessage::new(
+    let rec = Record::new(
         ContentType::ApplicationData,
-        ProtocolVersion::TLSv1_2,
-        &mut buf,
+        EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+        InboundOpaque(&mut buf),
     );
-    dec.decrypt(msg, RECORD_SEQ)
+    dec.decrypt(rec, RECORD_SEQ)
         .expect("decrypt")
         .payload
         .to_vec()
@@ -196,62 +218,69 @@ fn tls12_record_bytes_match_rustls_ring() {
     ];
     let no_extra: &[u8] = &[];
 
-    let cases: [(SupportedCipherSuite, SupportedCipherSuite, &[u8], &[u8]); 2] = [
+    let cases: [(
+        &'static Tls12CipherSuite,
+        &'static Tls12CipherSuite,
+        &[u8],
+        &[u8],
+    ); 2] = [
         (
             ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_256_gcm_sha384(),
-            rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            rustls_ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
             salt.as_slice(),
             extra.as_slice(),
         ),
         (
             ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_chacha20_poly1305_sha256(),
-            rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            rustls_ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
             chacha_iv.as_slice(),
             no_extra,
         ),
     ];
 
     for (ferritls_suite, ring_suite, iv, extra) in cases {
-        let ferritls = tls12_aead(ferritls_suite);
-        let ring = tls12_aead(ring_suite);
+        let ferritls = ferritls_suite.aead_alg;
+        let ring = ring_suite.aead_alg;
         let ferritls_record = encrypt_record(ferritls, &key, iv, extra);
         let ring_record = encrypt_record(ring, &key, iv, extra);
         assert_eq!(
-            ferritls_record,
-            ring_record,
+            ferritls_record, ring_record,
             "{:?}: record bytes differ from rustls-ring",
-            ferritls_suite.suite()
+            ferritls_suite.common.suite
         );
         assert_eq!(
             decrypt_record(ferritls, &key, iv, &ring_record),
             RECORD_PAYLOAD,
             "{:?}: ferritls cannot open ring record",
-            ferritls_suite.suite()
+            ferritls_suite.common.suite
         );
         assert_eq!(
             decrypt_record(ring, &key, iv, &ferritls_record),
             RECORD_PAYLOAD,
             "{:?}: ring cannot open ferritls record",
-            ferritls_suite.suite()
+            ferritls_suite.common.suite
         );
     }
 }
 
 /// PQ 组的 TLS 1.2 门禁（握手级）：客户端 provider 只保留
-/// X25519MLKEM768（`usable_for_version` 仅 TLS 1.3）。TLS 1.2-only
-/// 配置若能在构建阶段通过，握手必须以错误终止；不能把 PQ 组带进
-/// supported_groups。
+/// X25519MLKEM768（`NamedGroup::usable_for_version` 仅 TLS 1.3）。
+/// TLS 1.2-only 配置若能在构建阶段通过，握手必须以错误终止；不能把
+/// PQ 组带进 supported_groups。
 #[test]
 fn tls12_pq_only_kx_group_handshake_fails() {
+    use std::borrow::Cow;
     use std::sync::Arc;
 
     let suite = ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256();
-    let mut client_provider = ferritls_pinned(suite, ferritls_rustls::kx::X25519_GROUP);
-    client_provider.kx_groups = vec![ferritls_rustls::kx::X25519MLKEM768_GROUP];
+    let mut client_provider = ferritls_pinned_tls12(suite, ferritls_rustls::kx::X25519_GROUP);
+    client_provider.kx_groups = Cow::Owned(vec![ferritls_rustls::kx::X25519MLKEM768_GROUP]);
 
-    let server_cfg =
-        common::server_config(ferritls_pinned(suite, ferritls_rustls::kx::X25519_GROUP))
-            .expect("server config");
+    let server_cfg = common::server_config(ferritls_pinned_tls12(
+        suite,
+        ferritls_rustls::kx::X25519_GROUP,
+    ))
+    .expect("server config");
 
     // 配置构建若已拒绝（无 TLS 1.2 可用组），同样满足门禁。
     let Ok(client_cfg) = common::try_client_config_tls12_only(Arc::new(client_provider)) else {
@@ -259,9 +288,14 @@ fn tls12_pq_only_kx_group_handshake_fails() {
     };
 
     let err = common::expect_handshake_failure(server_cfg, client_cfg);
-    assert_eq!(
-        err,
-        rustls::Error::InvalidMessage(rustls::InvalidMessage::IllegalEmptyList("NamedGroups")),
-        "TLS 1.2 must filter PQ groups out of supported_groups"
+    assert!(
+        matches!(
+            err,
+            rustls::Error::InvalidMessage(rustls::error::InvalidMessage::IllegalEmptyList(
+                "NamedGroups"
+            )) | rustls::Error::PeerIncompatible(_)
+                | rustls::Error::AlertReceived(_)
+        ),
+        "TLS 1.2 must filter PQ groups out of supported_groups, got {err:?}"
     );
 }

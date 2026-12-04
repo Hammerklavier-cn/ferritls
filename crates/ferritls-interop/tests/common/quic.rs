@@ -1,11 +1,16 @@
-//! 最小内存 QUIC 传输（M8.5）：仅包头编解码 + 包保护（HP/AEAD），
-//! 足以驱动 rustls `quic::Connection` 的完整 TLS 1.3 握手。
+//! 最小内存 QUIC 传输（M8.5 / rustls 0.24）：仅包头编解码 + 包保护
+//! （HP/AEAD），足以驱动 rustls `Connection<Side, Quic>` 的完整 TLS 1.3
+//! 握手。
 //!
 //! 真实 QUIC 传输栈（流/可靠性/拥塞/重传）不在测试范围；本 harness
 //! 的价值在于让 provider 的 `quic::Algorithm` 经受真实协议时序——
-//! Initial/Handshake/1-RTT 密钥切换（`write_hs` 的 KeyChange 语义与
-//! quinn-proto `write_crypto` 一致：buf 按切换前层级保护）、HP 样本
-//! 取位、包头位运算——并与 rustls-ring 交叉互操作。
+//! Initial/Handshake/1-RTT 密钥切换（`QuicEvent::Message` 按切换前层级
+//! 保护、`KeyChange` 再升级）、HP 样本取位、包头位运算——并与
+//! rustls-ring 交叉互操作。
+//!
+//! rustls 0.24 的 QUIC 握手不再有 `write_hs`/`read_hs` 缓冲队列形态：
+//! 握手消息与密钥变更以 `QuicEvent` 事件序列交付，应用侧按事件顺序
+//! 组包/安装密钥。
 //!
 //! CID 建模：客户端初始 DCID（8 B，初始密钥推导输入）+ 空 SCID；
 //! 服务端 SCID 固定 8 B；服务端在首个 Initial 包中按其 DCID 推导
@@ -16,10 +21,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use rustls::crypto::CipherSuite;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
-use rustls::quic::{self, ClientConnection, Connection, KeyChange, ServerConnection, Version};
-use rustls::{CipherSuite, ClientConfig, ServerConfig, Side};
+use rustls::quic::{self, KeyChange, QuicEvent, Version};
+use rustls::{ClientConfig, ClientSide, Connection, ServerConfig, ServerSide};
 
 pub const QUIC_VERSION: Version = Version::V1;
 
@@ -30,15 +36,10 @@ const SERVER_SCID: [u8; 8] = [0x71, 0x40, 0x2d, 0x51, 0x0e, 0x8a, 0x3b, 0xc2];
 /// （RFC 9001 §5.2 强制基准；跨 provider 时各用各的实现）。
 pub fn provider_initial_suite(provider: &CryptoProvider) -> Option<quic::Suite> {
     let t13 = provider
-        .cipher_suites
+        .tls13_cipher_suites
         .iter()
-        .find(|s| s.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256)?
-        .tls13()
-        .expect("aes128gcm is tls13");
-    Some(quic::Suite {
-        suite: t13,
-        quic: t13.quic.expect("aes128gcm must support QUIC"),
-    })
+        .find(|s| s.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256)?;
+    quic::Suite::try_from(*t13).ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,8 +78,8 @@ pub struct Packet {
 }
 
 /// 内存 QUIC 端点（rustls TLS 状态 + 三级包保护密钥）。
-pub struct Endpoint {
-    conn: Connection,
+pub struct Endpoint<S: rustls::SideData> {
+    conn: Connection<S, quic::Quic>,
     initial_suite: quic::Suite,
     levels: [LevelKeys; 3],
     tx: Level,
@@ -90,28 +91,19 @@ pub struct Endpoint {
     next_secrets: Option<quic::Secrets>,
 }
 
-impl Endpoint {
+impl Endpoint<ClientSide> {
     pub fn new_client(
         config: Arc<ClientConfig>,
         initial_suite: quic::Suite,
         dcid: [u8; 8],
         params: Vec<u8>,
     ) -> Result<Self, rustls::Error> {
-        let conn = ClientConnection::new(
-            config,
-            QUIC_VERSION,
-            ServerName::try_from("localhost".to_string()).expect("server name"),
-            params,
-        )?;
-        let keys = quic::Keys::initial(
-            QUIC_VERSION,
-            initial_suite.suite,
-            initial_suite.quic,
-            &dcid,
-            Side::Client,
-        );
+        let conn = config
+            .connect(ServerName::try_from("localhost".to_string()).expect("server name"))
+            .build_quic(QUIC_VERSION, params)?;
+        let keys = quic::Keys::initial(QUIC_VERSION, initial_suite, &dcid, quic::Side::Client);
         Ok(Self {
-            conn: conn.into(),
+            conn,
             initial_suite,
             levels: [
                 LevelKeys {
@@ -128,16 +120,18 @@ impl Endpoint {
             next_secrets: None,
         })
     }
+}
 
+impl Endpoint<ServerSide> {
     pub fn new_server(
         config: Arc<ServerConfig>,
         initial_suite: quic::Suite,
         params: Vec<u8>,
     ) -> Result<Self, rustls::Error> {
-        let conn = ServerConnection::new(config, QUIC_VERSION, params)?;
+        let conn = Connection::new_quic(config, QUIC_VERSION, params)?;
         // 服务端初始密钥在收到首个 Initial 包时按其 DCID 推导（handle）
         Ok(Self {
-            conn: conn.into(),
+            conn,
             initial_suite,
             levels: [LevelKeys::NONE, LevelKeys::NONE, LevelKeys::NONE],
             tx: Level::Initial,
@@ -147,9 +141,15 @@ impl Endpoint {
             next_secrets: None,
         })
     }
+}
 
-    pub fn conn(&self) -> &Connection {
+impl<S: rustls::SideData> Endpoint<S> {
+    pub fn conn(&self) -> &Connection<S, quic::Quic> {
         &self.conn
+    }
+
+    pub fn conn_mut(&mut self) -> &mut Connection<S, quic::Quic> {
+        &mut self.conn
     }
 
     pub fn is_handshaking(&self) -> bool {
@@ -189,36 +189,40 @@ impl Endpoint {
         self.unprotect(&pkt, keys).map(|(plain, _)| plain)
     }
 
-    /// 排空 TLS 层待发数据为受保护包（时序照 quinn-proto write_crypto：
-    /// buf 按 KeyChange 之前的层级保护）。
+    /// 排空 TLS 层待发事件为受保护包（Message 按事件发生时的层级保护，
+    /// KeyChange 随后升级发送层级）。
     pub fn flush(&mut self, out: &mut VecDeque<Packet>) -> Result<(), rustls::Error> {
         loop {
-            let space = self.tx;
-            let mut buf = Vec::new();
-            let kc = self.conn.write_hs(&mut buf);
-            if !buf.is_empty() {
-                out.push_back(self.protect(space, buf));
+            let events: Vec<QuicEvent> = self.conn.events().collect();
+            if events.is_empty() {
+                return Ok(());
             }
-            match kc {
-                Some(KeyChange::Handshake { keys }) => {
-                    self.levels[idx(Level::Handshake)] = LevelKeys {
-                        local: Some(keys.local),
-                        remote: Some(keys.remote),
-                    };
-                    self.tx = Level::Handshake;
+            for event in events {
+                match event {
+                    QuicEvent::Message(bytes) => {
+                        let space = self.tx;
+                        let pkt = self.protect(space, bytes);
+                        out.push_back(pkt);
+                    }
+                    QuicEvent::KeyChange(KeyChange::Handshake { keys }) => {
+                        self.levels[idx(Level::Handshake)] = LevelKeys {
+                            local: Some(keys.local),
+                            remote: Some(keys.remote),
+                        };
+                        self.tx = Level::Handshake;
+                    }
+                    QuicEvent::KeyChange(KeyChange::OneRtt { keys, next }) => {
+                        self.levels[idx(Level::OneRtt)] = LevelKeys {
+                            local: Some(keys.local),
+                            remote: Some(keys.remote),
+                        };
+                        self.tx = Level::OneRtt;
+                        self.next_secrets = Some(next);
+                    }
+                    _ => {}
                 }
-                Some(KeyChange::OneRtt { keys, next }) => {
-                    self.levels[idx(Level::OneRtt)] = LevelKeys {
-                        local: Some(keys.local),
-                        remote: Some(keys.remote),
-                    };
-                    self.tx = Level::OneRtt;
-                    self.next_secrets = Some(next);
-                }
-                None => break,
             }
         }
-        Ok(())
     }
 
     /// 解开对端包并把明文喂给 TLS 层。
@@ -227,10 +231,9 @@ impl Endpoint {
         if pkt.level == Level::Initial && self.levels[0].remote.is_none() {
             let keys = quic::Keys::initial(
                 QUIC_VERSION,
-                self.initial_suite.suite,
-                self.initial_suite.quic,
+                self.initial_suite,
                 &pkt.dcid,
-                Side::Server,
+                quic::Side::Server,
             );
             self.levels[0] = LevelKeys {
                 local: Some(keys.local),
@@ -241,11 +244,12 @@ impl Endpoint {
             .remote
             .as_ref()
             .expect("rx keys");
-        let (plain, scid) = self.unprotect(&pkt, keys)?;
+        let (mut plain, scid) = self.unprotect(&pkt, keys)?;
         if pkt.level != Level::OneRtt {
             self.peer_cid = scid;
         }
-        self.conn.read_hs(&plain)
+        let mut input = rustls::SliceInput::new(&mut plain);
+        self.conn.read_hs(&mut input)
     }
 
     fn protect(&mut self, level: Level, payload: Vec<u8>) -> Packet {
@@ -257,7 +261,7 @@ impl Endpoint {
         let mut buf = payload;
         let tag = keys
             .packet
-            .encrypt_in_place(pn, &header, &mut buf)
+            .encrypt_in_place(pn, &header, &mut buf, None)
             .expect("seal");
         let mut raw = header;
         raw.extend_from_slice(&buf);
@@ -340,7 +344,7 @@ impl Endpoint {
         let header = raw[..aad_end].to_vec();
         let plain = keys
             .packet
-            .decrypt_in_place(pn, &header, &mut raw[aad_end..])?
+            .decrypt_in_place(pn, &header, &mut raw[aad_end..], None)?
             .to_vec();
         Ok((plain, pkt.scid.clone()))
     }
@@ -348,11 +352,13 @@ impl Endpoint {
 
 /// 驱动两侧直至握手完成。
 ///
-/// 逐包投递且每包投递后立即 flush 接收端：KeyChange 只在本端
-/// `write_hs` 时被消费安装，若整批投递会在对端升级密钥前送抵
-/// 下一层级的包（quinn 按数据报内 CRYPTO 顺序同样如此交错）。
-/// 双向连续一轮无包即收敛；上限防挂死。
-pub fn drive(client: &mut Endpoint, server: &mut Endpoint) -> Result<(), rustls::Error> {
+/// 逐包投递且每包投递后立即 flush 接收端：KeyChange 只在事件处理时被
+/// 消费安装，若整批投递会在对端升级密钥前送抵下一层级的包。双向连续
+/// 一轮无包即收敛；上限防挂死。
+pub fn drive(
+    client: &mut Endpoint<ClientSide>,
+    server: &mut Endpoint<ServerSide>,
+) -> Result<(), rustls::Error> {
     let mut c2s: VecDeque<Packet> = VecDeque::new();
     let mut s2c: VecDeque<Packet> = VecDeque::new();
     client.flush(&mut c2s)?;
@@ -379,12 +385,11 @@ const TEST_PARAMS: &[u8] = b"ferritls-quic-interop-params";
 const TEST_ALPN: &[u8] = b"ftls-quic/1";
 
 /// 构建一对内存 QUIC 端点并完成握手 + 后置断言（协商套件、ALPN、
-/// transport parameters、export_keying_material 双侧一致、1-RTT
-/// 数据包双向往返）。
+/// transport parameters、exporter 双侧一致、1-RTT 数据包双向往返）。
 pub fn quic_handshake(
     client_provider: CryptoProvider,
     server_provider: CryptoProvider,
-    expect_suite: rustls::CipherSuite,
+    expect_suite: CipherSuite,
 ) {
     let client_initial =
         provider_initial_suite(&client_provider).expect("client provider has aes128gcm");
@@ -392,9 +397,9 @@ pub fn quic_handshake(
         provider_initial_suite(&server_provider).expect("server provider has aes128gcm");
 
     let mut client_cfg = crate::common::client_config(client_provider);
-    client_cfg.alpn_protocols = vec![TEST_ALPN.to_vec()];
+    client_cfg.alpn_protocols = vec![TEST_ALPN.to_vec().into()];
     let mut server_cfg = crate::common::server_config(server_provider).expect("server config");
-    server_cfg.alpn_protocols = vec![TEST_ALPN.to_vec()];
+    server_cfg.alpn_protocols = vec![TEST_ALPN.to_vec().into()];
 
     let mut client = Endpoint::new_client(
         Arc::new(client_cfg),
@@ -433,19 +438,29 @@ pub fn quic_handshake(
     );
 
     // ALPN 协商一致
-    assert_eq!(client.conn().alpn_protocol(), Some(TEST_ALPN));
-    assert_eq!(server.conn().alpn_protocol(), Some(TEST_ALPN));
+    assert_eq!(
+        client.conn().alpn_protocol().map(|p| p.as_ref()),
+        Some(TEST_ALPN)
+    );
+    assert_eq!(
+        server.conn().alpn_protocol().map(|p| p.as_ref()),
+        Some(TEST_ALPN)
+    );
 
-    // export_keying_material：同一 label/context 双侧导出一致
+    // exporter：同一 label/context 双侧导出一致
     let mut c = [0u8; 32];
     let mut s = [0u8; 32];
     client
-        .conn()
-        .export_keying_material(&mut c, b"EXPORTER ftls quic", Some(b"ctx"))
+        .conn_mut()
+        .exporter()
+        .expect("client exporter")
+        .derive(b"EXPORTER ftls quic", Some(b"ctx"), &mut c[..])
         .expect("client export");
     server
-        .conn()
-        .export_keying_material(&mut s, b"EXPORTER ftls quic", Some(b"ctx"))
+        .conn_mut()
+        .exporter()
+        .expect("server exporter")
+        .derive(b"EXPORTER ftls quic", Some(b"ctx"), &mut s[..])
         .expect("server export");
     assert_eq!(c, s, "exported keying material must agree");
 

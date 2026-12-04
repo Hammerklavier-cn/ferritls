@@ -60,6 +60,21 @@ fn setup() -> bool {
     })
 }
 
+/// TLS 1.2 版本：套件是 `Tls12CipherSuite`，provider 清空 TLS 1.3 列表。
+#[cfg(feature = "tls12")]
+fn assert_handshake_tls12(
+    suite: &'static rustls::Tls12CipherSuite,
+    group: &'static dyn rustls::crypto::kx::SupportedKxGroup,
+) {
+    let mk = || common::ferritls_pinned_tls12(suite, group);
+    common::handshake_ping_pong(
+        common::server_config(mk()).expect("server config"),
+        common::client_config(mk()),
+        suite.common.suite,
+    )
+    .expect("handshake");
+}
+
 // ---------- ferritls(Ni) ↔ ferritls(Ni) ----------
 
 #[test]
@@ -103,7 +118,7 @@ fn ni_ping_pong_tls12_aes128gcm_x25519() {
     if !setup() {
         return;
     }
-    assert_handshake(
+    assert_handshake_tls12(
         ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
         ferritls_rustls::kx::X25519_GROUP,
     );
@@ -115,7 +130,7 @@ fn ni_ping_pong_tls12_aes256gcm_x25519() {
     if !setup() {
         return;
     }
-    assert_handshake(
+    assert_handshake_tls12(
         ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_256_gcm_sha384(),
         ferritls_rustls::kx::X25519_GROUP,
     );
@@ -136,8 +151,8 @@ fn ni_fips_mode_matrix() {
 // ---------- ring ↔ ferritls(Ni) 双向交叉 ----------
 
 fn ferritls_ni_pinned(
-    suite: rustls::SupportedCipherSuite,
-    group: &'static dyn rustls::crypto::SupportedKxGroup,
+    suite: &'static rustls::Tls13CipherSuite,
+    group: &'static dyn rustls::crypto::kx::SupportedKxGroup,
 ) -> CryptoProvider {
     // install 已由 setup() 完成；此处 provider 构造经 core 公开 API
     // 取到 Ni 执行核心。
@@ -153,7 +168,7 @@ fn ni_ring_client_ferritls_server_aes128gcm() {
     cross_handshake(
         ring_pinned(s),
         ferritls_ni_pinned(s, ferritls_rustls::kx::X25519_GROUP),
-        s.suite(),
+        s.common.suite,
     );
 }
 
@@ -166,7 +181,7 @@ fn ni_ring_client_ferritls_server_aes256gcm() {
     cross_handshake(
         ring_pinned(s),
         ferritls_ni_pinned(s, ferritls_rustls::kx::X25519_GROUP),
-        s.suite(),
+        s.common.suite,
     );
 }
 
@@ -179,7 +194,7 @@ fn ni_ferritls_client_ring_server_aes128gcm() {
     cross_handshake(
         ferritls_ni_pinned(s, ferritls_rustls::kx::X25519_GROUP),
         ring_pinned(s),
-        s.suite(),
+        s.common.suite,
     );
 }
 
@@ -192,6 +207,6 @@ fn ni_ferritls_client_ring_server_aes256gcm() {
     cross_handshake(
         ferritls_ni_pinned(s, ferritls_rustls::kx::X25519_GROUP),
         ring_pinned(s),
-        s.suite(),
+        s.common.suite,
     );
 }

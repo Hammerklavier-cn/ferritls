@@ -13,18 +13,19 @@
 //! 默认模式另含 ChaCha20-Poly1305 与 `TLS_AES_128_CCM_8_SHA256`
 //! （8 字节标签不在 SP 800-52r2 TLS 批准套件面，见 [`ferritls_core::policy`]）。
 
+use rustls::crypto::CipherSuite;
 use rustls::crypto::CipherSuiteCommon;
+use rustls::crypto::HashAlgorithm;
 use rustls::crypto::cipher::{
-    AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter, MessageEncrypter,
-    Nonce, PrefixedPayload, Tls13AeadAlgorithm, UnsupportedOperationError, make_tls13_aad,
+    AeadKey, InboundOpaque, Iv, Nonce, OutboundPlain, Record, RecordDecrypter, RecordEncrypter,
+    Tls13AeadAlgorithm, UnsupportedOperationError, encode_record_header, make_tls13_aad,
 };
-use rustls::crypto::hash::{Context, Hash, HashAlgorithm, Output};
+use rustls::crypto::hash::{Context, Hash, Output};
 use rustls::crypto::hmac::{self, Hmac, Key};
 use rustls::crypto::tls13::HkdfUsingHmac;
-use rustls::{
-    ConnectionTrafficSecrets, ContentType, Error, ProtocolVersion, SupportedCipherSuite,
-    Tls13CipherSuite,
-};
+use rustls::enums::ContentType;
+use rustls::pki_types::FipsStatus;
+use rustls::{ConnectionTrafficSecrets, Error, Tls13CipherSuite};
 
 use ferritls_core::chacha20poly1305::ChaCha20Poly1305;
 use ferritls_core::gcm::{Aes128Gcm, Aes256Gcm};
@@ -207,7 +208,7 @@ pub(crate) static HKDF_SHA256_PROVIDER: &dyn rustls::crypto::tls13::Hkdf = &HKDF
 pub(crate) static HKDF_SHA384_PROVIDER: &dyn rustls::crypto::tls13::Hkdf = &HKDF_USING_HMAC_SHA384;
 
 // ---------------------------------------------------------------------------
-// AEAD 适配：GCM
+// AEAD 适配：GCM / ChaCha20-Poly1305 / AES-CCM（记录层）
 // ---------------------------------------------------------------------------
 
 const TAG_LEN: usize = 16;
@@ -226,6 +227,13 @@ pub(crate) fn key_bytes<const N: usize>(key: &AeadKey) -> [u8; N] {
     out
 }
 
+/// TLS 1.3 记录层需要的 AEAD 最小接口。
+trait Aead: Send + Sync {
+    fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error>;
+    fn open(&self, nonce: &[u8; 12], aad: &[u8], ct_and_tag: &[u8]) -> Result<Vec<u8>, Error>;
+    fn tag_len(&self) -> usize;
+}
+
 /// GCM 实例（按密钥长度选择 AES-128/256）。
 pub(crate) enum GcmInstance {
     Aes128(Aes128Gcm),
@@ -233,25 +241,84 @@ pub(crate) enum GcmInstance {
 }
 
 impl GcmInstance {
-    pub(crate) fn seal_in_place(&self, nonce: &Nonce, aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+    /// TLS 1.2 记录层需要的就地密封（返回 16 字节标签）。
+    pub(crate) fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
         match self {
-            GcmInstance::Aes128(g) => g.seal_in_place(&nonce.0, aad, buf),
-            GcmInstance::Aes256(g) => g.seal_in_place(&nonce.0, aad, buf),
+            GcmInstance::Aes128(g) => g.seal_in_place(nonce, aad, buf),
+            GcmInstance::Aes256(g) => g.seal_in_place(nonce, aad, buf),
         }
     }
 
+    /// TLS 1.2 记录层需要的就地打开（先验后出）。
     pub(crate) fn open_in_place(
         &self,
-        nonce: &Nonce,
+        nonce: &[u8; 12],
         aad: &[u8],
         buf: &mut [u8],
         tag: &[u8],
     ) -> Result<(), Error> {
         match self {
-            GcmInstance::Aes128(g) => g.open_in_place(&nonce.0, aad, buf, tag),
-            GcmInstance::Aes256(g) => g.open_in_place(&nonce.0, aad, buf, tag),
+            GcmInstance::Aes128(g) => g.open_in_place(nonce, aad, buf, tag),
+            GcmInstance::Aes256(g) => g.open_in_place(nonce, aad, buf, tag),
         }
         .map_err(|_| Error::DecryptError)
+    }
+}
+
+impl Aead for GcmInstance {
+    fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        Ok(match self {
+            Self::Aes128(g) => g.seal(nonce, aad, plaintext),
+            Self::Aes256(g) => g.seal(nonce, aad, plaintext),
+        })
+    }
+
+    fn open(&self, nonce: &[u8; 12], aad: &[u8], ct_and_tag: &[u8]) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Aes128(g) => g.open(nonce, aad, ct_and_tag),
+            Self::Aes256(g) => g.open(nonce, aad, ct_and_tag),
+        }
+        .map_err(|_| Error::DecryptError)
+    }
+
+    fn tag_len(&self) -> usize {
+        TAG_LEN
+    }
+}
+
+impl Aead for ChaCha20Poly1305 {
+    fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        Ok(ChaCha20Poly1305::seal(self, nonce, aad, plaintext))
+    }
+
+    fn open(&self, nonce: &[u8; 12], aad: &[u8], ct_and_tag: &[u8]) -> Result<Vec<u8>, Error> {
+        ChaCha20Poly1305::open(self, nonce, aad, ct_and_tag).map_err(|_| Error::DecryptError)
+    }
+
+    fn tag_len(&self) -> usize {
+        TAG_LEN
+    }
+}
+
+/// CCM 引擎按编译期 M 参数化；`Aes128CcmAny` 的 tag_len 是运行时值，
+/// 适配层用 const 泛型重新固定，避免把 `M` 从公共 API 泄漏出去。
+struct CcmAead<const M: usize>(Aes128CcmAny);
+
+impl<const M: usize> Aead for CcmAead<M> {
+    fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        self.0
+            .seal(nonce, aad, plaintext)
+            .map_err(|_| Error::EncryptError)
+    }
+
+    fn open(&self, nonce: &[u8; 12], aad: &[u8], ct_and_tag: &[u8]) -> Result<Vec<u8>, Error> {
+        self.0
+            .open(nonce, aad, ct_and_tag)
+            .map_err(|_| Error::DecryptError)
+    }
+
+    fn tag_len(&self) -> usize {
+        M
     }
 }
 
@@ -271,65 +338,94 @@ pub(crate) fn gcm_of<const N: usize>(key: &AeadKey) -> GcmInstance {
     }
 }
 
-struct GcmEncrypter<const N: usize> {
-    gcm: GcmInstance,
-    iv: Iv,
-    _n: std::marker::PhantomData<[u8; N]>,
+fn ccm_engine<const M: usize>(key: &AeadKey) -> CcmAead<M> {
+    // M 为编译期常量，构造必不失败
+    CcmAead(Aes128CcmAny::new(&key_bytes::<16>(key), M).expect("fixed tag length"))
 }
 
-struct GcmDecrypter<const N: usize> {
-    gcm: GcmInstance,
+/// 0.24 的 `RecordEncrypter` + `RecordDecrypter` 共用同一个 AEAD 实例。
+struct RecordCrypter<A> {
+    aead: A,
     iv: Iv,
-    _n: std::marker::PhantomData<[u8; N]>,
 }
 
-impl<const N: usize> MessageEncrypter for GcmEncrypter<N> {
+impl<A: Aead> RecordCrypter<A> {
+    fn encrypt_record(
+        &mut self,
+        record: Record<OutboundPlain<'_>>,
+        seq: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let total_len = record.payload.len() + 1 + self.aead.tag_len();
+        let total_len_u16 = u16::try_from(total_len).map_err(|_| Error::EncryptError)?;
+        let typ = ContentType::ApplicationData;
+        let header = encode_record_header(typ, record.version, total_len_u16);
+        let base = out.len();
+        out.reserve(header.len() + total_len);
+        out.extend_from_slice(&header);
+
+        let nonce: [u8; 12] = Nonce::new(&self.iv, seq).to_array()?;
+        let aad = make_tls13_aad(typ, record.version.encode(), total_len);
+
+        let start = out.len();
+        record.payload.copy_to_vec(out);
+        out.extend_from_slice(&record.typ.to_array());
+        match self.aead.seal(&nonce, &aad, &out[start..]) {
+            Ok(sealed) => {
+                debug_assert_eq!(sealed.len(), total_len);
+                out.truncate(start);
+                out.extend_from_slice(&sealed);
+                Ok(())
+            }
+            Err(e) => {
+                out.truncate(base);
+                Err(e)
+            }
+        }
+    }
+
+    fn decrypt_record<'a>(
+        &mut self,
+        mut record: Record<InboundOpaque<'a>>,
+        seq: u64,
+    ) -> Result<Record<&'a [u8]>, Error> {
+        let payload = &mut record.payload;
+        if payload.len() < self.aead.tag_len() {
+            return Err(Error::DecryptError);
+        }
+
+        let nonce: [u8; 12] = Nonce::new(&self.iv, seq).to_array()?;
+        let aad = make_tls13_aad(record.typ, record.version.version(), payload.len());
+        let plain = self.aead.open(&nonce, &aad, &payload[..])?;
+        let plain_len = plain.len();
+        payload[..plain_len].copy_from_slice(&plain);
+        payload.truncate(plain_len);
+        record.into_tls13_unpadded_record()
+    }
+}
+
+impl<A: Aead> RecordEncrypter for RecordCrypter<A> {
     fn encrypt(
         &mut self,
-        msg: rustls::crypto::cipher::OutboundPlainMessage<'_>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-    ) -> Result<rustls::crypto::cipher::OutboundOpaqueMessage, Error> {
-        let total_len = self.encrypted_payload_len(msg.payload.len());
-        let nonce = Nonce::new(&self.iv, seq);
-        let aad = make_tls13_aad(total_len);
-
-        // 内层明文 = payload || content type（1 B）：一次拷入记录
-        // 缓冲后就地密封，标签追加在末尾（零中间 Vec）。
-        let mut payload = PrefixedPayload::with_capacity(total_len);
-        payload.extend_from_chunks(&msg.payload);
-        payload.extend_from_slice(&msg.typ.to_array());
-        let tag = self.gcm.seal_in_place(&nonce, &aad, payload.as_mut());
-        payload.extend_from_slice(&tag);
-        Ok(rustls::crypto::cipher::OutboundOpaqueMessage::new(
-            ContentType::ApplicationData,
-            // RFC 8446 §5.1：TLS 1.3 应用数据记录沿用 legacy 版本 0x0303
-            ProtocolVersion::TLSv1_2,
-            payload,
-        ))
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.encrypt_record(record, seq, out)
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
-        payload_len + 1 + TAG_LEN
+        payload_len + 1 + self.aead.tag_len()
     }
 }
 
-impl<const N: usize> MessageDecrypter for GcmDecrypter<N> {
+impl<A: Aead> RecordDecrypter for RecordCrypter<A> {
     fn decrypt<'a>(
         &mut self,
-        mut msg: InboundOpaqueMessage<'a>,
+        record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<InboundPlainMessage<'a>, Error> {
-        let payload = &mut msg.payload;
-        if payload.len() < TAG_LEN + 1 {
-            return Err(Error::DecryptError);
-        }
-        let nonce = Nonce::new(&self.iv, seq);
-        let aad = make_tls13_aad(payload.len());
-        let plain_len = payload.len() - TAG_LEN;
-        let (ct, tag) = payload.split_at_mut(plain_len);
-        self.gcm.open_in_place(&nonce, &aad, ct, tag)?;
-        payload.truncate(plain_len);
-        msg.into_tls13_unpadded_message()
+    ) -> Result<Record<&'a [u8]>, Error> {
+        self.decrypt_record(record, seq)
     }
 }
 
@@ -340,19 +436,17 @@ macro_rules! gcm_aead {
         pub struct $name;
 
         impl Tls13AeadAlgorithm for $name {
-            fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter> {
-                Box::new(GcmEncrypter::<$key_len> {
-                    gcm: gcm_of::<$key_len>(&key),
+            fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordEncrypter> {
+                Box::new(RecordCrypter {
+                    aead: gcm_of::<$key_len>(&key),
                     iv,
-                    _n: std::marker::PhantomData,
                 })
             }
 
-            fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter> {
-                Box::new(GcmDecrypter::<$key_len> {
-                    gcm: gcm_of::<$key_len>(&key),
+            fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordDecrypter> {
+                Box::new(RecordCrypter {
+                    aead: gcm_of::<$key_len>(&key),
                     iv,
-                    _n: std::marker::PhantomData,
                 })
             }
 
@@ -366,6 +460,10 @@ macro_rules! gcm_aead {
                 iv: Iv,
             ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
                 Ok(ConnectionTrafficSecrets::$secret { key, iv })
+            }
+
+            fn fips(&self) -> FipsStatus {
+                FipsStatus::Unvalidated
             }
         }
     };
@@ -381,75 +479,16 @@ gcm_aead!(Gcm256Aead, 32, Aes256Gcm, "AES-256-GCM AEAD 适配（批准）。");
 #[derive(Debug)]
 pub struct Chacha20Poly1305Aead;
 
-struct ChachaEncrypter {
-    aead: ChaCha20Poly1305,
-    iv: Iv,
-}
-
-struct ChachaDecrypter {
-    aead: ChaCha20Poly1305,
-    iv: Iv,
-}
-
-impl MessageEncrypter for ChachaEncrypter {
-    fn encrypt(
-        &mut self,
-        msg: rustls::crypto::cipher::OutboundPlainMessage<'_>,
-        seq: u64,
-    ) -> Result<rustls::crypto::cipher::OutboundOpaqueMessage, Error> {
-        let total_len = self.encrypted_payload_len(msg.payload.len());
-        let nonce = Nonce::new(&self.iv, seq);
-        let aad = make_tls13_aad(total_len);
-
-        let mut payload = PrefixedPayload::with_capacity(total_len);
-        payload.extend_from_chunks(&msg.payload);
-        payload.extend_from_slice(&msg.typ.to_array());
-        let tag = self.aead.seal_in_place(&nonce.0, &aad, payload.as_mut());
-        payload.extend_from_slice(&tag);
-        Ok(rustls::crypto::cipher::OutboundOpaqueMessage::new(
-            ContentType::ApplicationData,
-            ProtocolVersion::TLSv1_2,
-            payload,
-        ))
-    }
-
-    fn encrypted_payload_len(&self, payload_len: usize) -> usize {
-        payload_len + 1 + TAG_LEN
-    }
-}
-
-impl MessageDecrypter for ChachaDecrypter {
-    fn decrypt<'a>(
-        &mut self,
-        mut msg: InboundOpaqueMessage<'a>,
-        seq: u64,
-    ) -> Result<InboundPlainMessage<'a>, Error> {
-        let payload = &mut msg.payload;
-        if payload.len() < TAG_LEN + 1 {
-            return Err(Error::DecryptError);
-        }
-        let nonce = Nonce::new(&self.iv, seq);
-        let aad = make_tls13_aad(payload.len());
-        let plain_len = payload.len() - TAG_LEN;
-        let (ct, tag) = payload.split_at_mut(plain_len);
-        self.aead
-            .open_in_place(&nonce.0, &aad, ct, tag)
-            .map_err(|_| Error::DecryptError)?;
-        payload.truncate(plain_len);
-        msg.into_tls13_unpadded_message()
-    }
-}
-
 impl Tls13AeadAlgorithm for Chacha20Poly1305Aead {
-    fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter> {
-        Box::new(ChachaEncrypter {
+    fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordEncrypter> {
+        Box::new(RecordCrypter {
             aead: ChaCha20Poly1305::new(&key_bytes::<32>(&key)),
             iv,
         })
     }
 
-    fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter> {
-        Box::new(ChachaDecrypter {
+    fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordDecrypter> {
+        Box::new(RecordCrypter {
             aead: ChaCha20Poly1305::new(&key_bytes::<32>(&key)),
             iv,
         })
@@ -465,6 +504,10 @@ impl Tls13AeadAlgorithm for Chacha20Poly1305Aead {
         iv: Iv,
     ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
         Ok(ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv })
+    }
+
+    fn fips(&self) -> FipsStatus {
+        FipsStatus::Unvalidated
     }
 }
 
@@ -482,87 +525,19 @@ pub struct Ccm128Aead;
 #[derive(Debug)]
 pub struct Ccm8TlsAead;
 
-fn ccm_engine<const M: usize>(key: &AeadKey) -> Aes128CcmAny {
-    // M 为编译期常量，构造必不失败
-    Aes128CcmAny::new(&key_bytes::<16>(key), M).expect("fixed tag length")
-}
-
-struct CcmEncrypter<const M: usize> {
-    ccm: Aes128CcmAny,
-    iv: Iv,
-}
-
-struct CcmDecrypter<const M: usize> {
-    ccm: Aes128CcmAny,
-    iv: Iv,
-}
-
-impl<const M: usize> MessageEncrypter for CcmEncrypter<M> {
-    fn encrypt(
-        &mut self,
-        msg: rustls::crypto::cipher::OutboundPlainMessage<'_>,
-        seq: u64,
-    ) -> Result<rustls::crypto::cipher::OutboundOpaqueMessage, Error> {
-        let total_len = self.encrypted_payload_len(msg.payload.len());
-        let nonce = Nonce::new(&self.iv, seq);
-        let aad = make_tls13_aad(total_len);
-
-        let mut payload = PrefixedPayload::with_capacity(total_len);
-        payload.extend_from_chunks(&msg.payload);
-        payload.extend_from_slice(&msg.typ.to_array());
-        let mut tag = [0u8; M];
-        self.ccm
-            .seal_in_place(&nonce.0, &aad, payload.as_mut(), &mut tag)
-            .map_err(|_| Error::EncryptError)?;
-        payload.extend_from_slice(&tag);
-        Ok(rustls::crypto::cipher::OutboundOpaqueMessage::new(
-            ContentType::ApplicationData,
-            ProtocolVersion::TLSv1_2,
-            payload,
-        ))
-    }
-
-    fn encrypted_payload_len(&self, payload_len: usize) -> usize {
-        payload_len + 1 + M
-    }
-}
-
-impl<const M: usize> MessageDecrypter for CcmDecrypter<M> {
-    fn decrypt<'a>(
-        &mut self,
-        mut msg: InboundOpaqueMessage<'a>,
-        seq: u64,
-    ) -> Result<InboundPlainMessage<'a>, Error> {
-        let payload = &mut msg.payload;
-        if payload.len() < M + 1 {
-            return Err(Error::DecryptError);
-        }
-        let nonce = Nonce::new(&self.iv, seq);
-        let aad = make_tls13_aad(payload.len());
-        let plain_len = payload.len() - M;
-        let (ct, tag) = payload.split_at_mut(plain_len);
-        self.ccm
-            .open_in_place(&nonce.0, &aad, ct, tag)
-            .map_err(|_| Error::DecryptError)?;
-        payload.truncate(plain_len);
-        msg.into_tls13_unpadded_message()
-    }
-}
-
-/// 两档标签长度的 `Tls13AeadAlgorithm` 完全同构，仅 M 常量不同。
 macro_rules! ccm_aead_impl {
     ($name:ident, $tag_len:expr) => {
         impl Tls13AeadAlgorithm for $name {
-            fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter> {
-                Box::new(CcmEncrypter::<$tag_len> {
-                    ccm: ccm_engine::<$tag_len>(&key),
+            fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordEncrypter> {
+                Box::new(RecordCrypter {
+                    aead: ccm_engine::<$tag_len>(&key),
                     iv,
                 })
             }
 
-            fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter> {
-                Box::new(CcmDecrypter::<$tag_len> {
-                    ccm: ccm_engine::<$tag_len>(&key),
+            fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordDecrypter> {
+                Box::new(RecordCrypter {
+                    aead: ccm_engine::<$tag_len>(&key),
                     iv,
                 })
             }
@@ -576,9 +551,14 @@ macro_rules! ccm_aead_impl {
                 _key: AeadKey,
                 _iv: Iv,
             ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
-                // ConnectionTrafficSecrets 无 CCM 变体：导出 traffic secrets（key
-                // exporter / key log）对 CCM 套件不可用——与 AGENTS.md §4 记载一致
+                // ConnectionTrafficSecrets 无 CCM 变体：导出 traffic secrets
+                // （key exporter / key log）对 CCM 套件不可用——与
+                // AGENTS.md §4 记载一致。
                 Err(UnsupportedOperationError)
+            }
+
+            fn fips(&self) -> FipsStatus {
+                FipsStatus::Unvalidated
             }
         }
     };
@@ -599,11 +579,12 @@ static CCM8_AEAD: Ccm8TlsAead = Ccm8TlsAead;
 
 pub(crate) static TLS13_AES_128_GCM_SHA256: Tls13CipherSuite = Tls13CipherSuite {
     common: CipherSuiteCommon {
-        suite: rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+        suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
         hash_provider: SHA256_HASH,
         // draft-irtf-aead-limits-08 §5.1.1（与 rustls ring provider 一致）
         confidentiality_limit: 1 << 24,
     },
+    protocol_version: rustls::version::TLS13_VERSION,
     hkdf_provider: HKDF_SHA256_PROVIDER,
     aead_alg: &GCM128_AEAD,
     quic: Some(&crate::quic::QUIC_AES_128_GCM),
@@ -611,10 +592,11 @@ pub(crate) static TLS13_AES_128_GCM_SHA256: Tls13CipherSuite = Tls13CipherSuite 
 
 pub(crate) static TLS13_AES_256_GCM_SHA384: Tls13CipherSuite = Tls13CipherSuite {
     common: CipherSuiteCommon {
-        suite: rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+        suite: CipherSuite::TLS13_AES_256_GCM_SHA384,
         hash_provider: SHA384_HASH,
         confidentiality_limit: 1 << 24,
     },
+    protocol_version: rustls::version::TLS13_VERSION,
     hkdf_provider: HKDF_SHA384_PROVIDER,
     aead_alg: &GCM256_AEAD,
     quic: Some(&crate::quic::QUIC_AES_256_GCM),
@@ -622,11 +604,12 @@ pub(crate) static TLS13_AES_256_GCM_SHA384: Tls13CipherSuite = Tls13CipherSuite 
 
 pub(crate) static TLS13_CHACHA20_POLY1305_SHA256: Tls13CipherSuite = Tls13CipherSuite {
     common: CipherSuiteCommon {
-        suite: rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        suite: CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
         hash_provider: SHA256_HASH,
         // draft-irtf-aead-limits-08 §5.2.1
         confidentiality_limit: u64::MAX,
     },
+    protocol_version: rustls::version::TLS13_VERSION,
     hkdf_provider: HKDF_SHA256_PROVIDER,
     aead_alg: &CHACHA_AEAD,
     quic: Some(&crate::quic::QUIC_CHACHA20_POLY1305),
@@ -634,10 +617,11 @@ pub(crate) static TLS13_CHACHA20_POLY1305_SHA256: Tls13CipherSuite = Tls13Cipher
 
 static TLS13_AES_128_CCM_SHA256: Tls13CipherSuite = Tls13CipherSuite {
     common: CipherSuiteCommon {
-        suite: rustls::CipherSuite::TLS13_AES_128_CCM_SHA256,
+        suite: CipherSuite::TLS13_AES_128_CCM_SHA256,
         hash_provider: SHA256_HASH,
         confidentiality_limit: 1 << 23,
     },
+    protocol_version: rustls::version::TLS13_VERSION,
     hkdf_provider: HKDF_SHA256_PROVIDER,
     aead_alg: &CCM128_AEAD,
     // CCM 不参与 QUIC：RFC 9001 §5.1 以 AES-GCM 为强制基准（ring 同），
@@ -647,11 +631,12 @@ static TLS13_AES_128_CCM_SHA256: Tls13CipherSuite = Tls13CipherSuite {
 
 static TLS13_AES_128_CCM_8_SHA256: Tls13CipherSuite = Tls13CipherSuite {
     common: CipherSuiteCommon {
-        suite: rustls::CipherSuite::TLS13_AES_128_CCM_8_SHA256,
+        suite: CipherSuite::TLS13_AES_128_CCM_8_SHA256,
         hash_provider: SHA256_HASH,
         // 与 AES_128_CCM 同源（draft-irtf-aead-limits-08 §5.3）
         confidentiality_limit: 1 << 23,
     },
+    protocol_version: rustls::version::TLS13_VERSION,
     hkdf_provider: HKDF_SHA256_PROVIDER,
     aead_alg: &CCM8_AEAD,
     // CCM（含 CCM_8）不参与 QUIC，理由同上。
@@ -659,49 +644,146 @@ static TLS13_AES_128_CCM_8_SHA256: Tls13CipherSuite = Tls13CipherSuite {
 };
 
 /// `TLS_AES_128_GCM_SHA256`（批准）。
-pub fn tls13_aes_128_gcm_sha256() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls13(&TLS13_AES_128_GCM_SHA256)
+pub fn tls13_aes_128_gcm_sha256() -> &'static Tls13CipherSuite {
+    &TLS13_AES_128_GCM_SHA256
 }
 
 /// `TLS_AES_256_GCM_SHA384`（批准）。
-pub fn tls13_aes_256_gcm_sha384() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls13(&TLS13_AES_256_GCM_SHA384)
+pub fn tls13_aes_256_gcm_sha384() -> &'static Tls13CipherSuite {
+    &TLS13_AES_256_GCM_SHA384
 }
 
 /// `TLS_CHACHA20_POLY1305_SHA256`（非批准，仅默认模式）。
-pub fn tls13_chacha20_poly1305_sha256() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls13(&TLS13_CHACHA20_POLY1305_SHA256)
+pub fn tls13_chacha20_poly1305_sha256() -> &'static Tls13CipherSuite {
+    &TLS13_CHACHA20_POLY1305_SHA256
 }
 
 /// `TLS_AES_128_CCM_SHA256`（批准，SP 800-52r2 面向受限环境）。
-pub fn tls13_aes_128_ccm_sha256() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls13(&TLS13_AES_128_CCM_SHA256)
+pub fn tls13_aes_128_ccm_sha256() -> &'static Tls13CipherSuite {
+    &TLS13_AES_128_CCM_SHA256
 }
 
 /// `TLS_AES_128_CCM_8_SHA256`（非批准 TLS 套件面：8 字节标签不在
 /// SP 800-52r2 批准清单，仅默认模式装配）。
-pub fn tls13_aes_128_ccm_8_sha256() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls13(&TLS13_AES_128_CCM_8_SHA256)
+pub fn tls13_aes_128_ccm_8_sha256() -> &'static Tls13CipherSuite {
+    &TLS13_AES_128_CCM_8_SHA256
 }
 
+/// 默认模式全部套件（偏好序；0.24 `CryptoProvider` 的 TLS 1.3 列表）。
+pub static ALL_TLS13_SUITES: &[&Tls13CipherSuite] = &[
+    &TLS13_AES_128_GCM_SHA256,
+    &TLS13_AES_256_GCM_SHA384,
+    &TLS13_CHACHA20_POLY1305_SHA256,
+    &TLS13_AES_128_CCM_SHA256,
+    &TLS13_AES_128_CCM_8_SHA256,
+];
+
+/// 批准模式套件（无 ChaCha20-Poly1305）。
+pub static FIPS_TLS13_SUITES: &[&Tls13CipherSuite] = &[
+    &TLS13_AES_128_GCM_SHA256,
+    &TLS13_AES_256_GCM_SHA384,
+    &TLS13_AES_128_CCM_SHA256,
+];
+
 /// 默认模式全部套件（偏好序）。
-pub fn all_tls13_suites() -> Vec<SupportedCipherSuite> {
-    vec![
-        tls13_aes_128_gcm_sha256(),
-        tls13_aes_256_gcm_sha384(),
-        tls13_chacha20_poly1305_sha256(),
-        tls13_aes_128_ccm_sha256(),
-        tls13_aes_128_ccm_8_sha256(),
-    ]
+pub fn all_tls13_suites() -> &'static [&'static Tls13CipherSuite] {
+    ALL_TLS13_SUITES
 }
 
 /// 批准模式套件（无 ChaCha20-Poly1305）。
-pub fn fips_tls13_suites() -> Vec<SupportedCipherSuite> {
-    vec![
-        tls13_aes_128_gcm_sha256(),
-        tls13_aes_256_gcm_sha384(),
-        tls13_aes_128_ccm_sha256(),
-    ]
+pub fn fips_tls13_suites() -> &'static [&'static Tls13CipherSuite] {
+    FIPS_TLS13_SUITES
+}
+
+// ---------------------------------------------------------------------------
+// 0.24 RecordEncrypter/RecordDecrypter 锚定：完整 wire record（含 5 字节
+// 头）、inner content type、短记录/标签篡改、CES 套件 M=8/16。
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod record_layer_tests {
+    use super::*;
+    use rustls::crypto::cipher::{
+        EncodableVersion, InboundOpaque, OutboundPlain, Record, Tls13AeadAlgorithm,
+    };
+    use rustls::enums::ProtocolVersion;
+
+    fn check_suite(aead: &'static dyn Tls13AeadAlgorithm, key_len: usize, tag_len: usize) {
+        let key = || {
+            if key_len == 16 {
+                AeadKey::from([0x11u8; 16])
+            } else {
+                AeadKey::from([0x11u8; 32])
+            }
+        };
+        let mut enc = aead.encrypter(key(), Iv::from([0x42u8; 12]));
+        let mut dec = aead.decrypter(key(), Iv::from([0x42u8; 12]));
+
+        for (seq, payload_len) in [0usize, 1, 1350, 16384].into_iter().enumerate() {
+            let payload = vec![0x5au8; payload_len];
+            let mut wire = Vec::new();
+            let record = Record::new(
+                ContentType::ApplicationData,
+                EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+                OutboundPlain::Single(&payload),
+            );
+            enc.encrypt(record, seq as u64, &mut wire)
+                .expect("record encrypt");
+
+            let total = payload.len() + 1 + tag_len;
+            assert_eq!(wire.len(), 5 + total);
+            assert_eq!(wire[0], u8::from(ContentType::ApplicationData));
+            assert_eq!(&wire[1..3], &[0x03, 0x03]);
+            assert_eq!(
+                u16::from_be_bytes([wire[3], wire[4]]) as usize,
+                total,
+                "record header length = inner type + payload + tag"
+            );
+            assert_eq!(enc.encrypted_payload_len(payload.len()), total);
+
+            let mut body = wire[5..].to_vec();
+            let record = Record::new(
+                ContentType::ApplicationData,
+                EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+                InboundOpaque(&mut body),
+            );
+            let plain = dec.decrypt(record, seq as u64).expect("record decrypt");
+            assert_eq!(plain.payload, payload.as_slice());
+            assert_eq!(plain.typ, ContentType::ApplicationData);
+
+            // 标签篡改
+            let mut bad = wire.clone();
+            let last = bad.len() - 1;
+            bad[last] ^= 1;
+            let mut body = bad[5..].to_vec();
+            let record = Record::new(
+                ContentType::ApplicationData,
+                EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+                InboundOpaque(&mut body),
+            );
+            assert!(
+                dec.decrypt(record, seq as u64).is_err(),
+                "tampered tag must fail"
+            );
+        }
+
+        // 短记录（少于 tag 长度）
+        let mut short = vec![0u8; tag_len];
+        let record = Record::new(
+            ContentType::ApplicationData,
+            EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+            InboundOpaque(&mut short[..tag_len - 1]),
+        );
+        assert!(dec.decrypt(record, 0).is_err(), "short record must fail");
+    }
+
+    #[test]
+    fn record_roundtrip_and_tamper_all_suites() {
+        check_suite(&GCM128_AEAD, 16, 16);
+        check_suite(&GCM256_AEAD, 32, 16);
+        check_suite(&CHACHA_AEAD, 32, 16);
+        check_suite(&CCM128_AEAD, 16, 16);
+        check_suite(&CCM8_AEAD, 16, 8);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -925,7 +1007,6 @@ mod hmac_hash_tests {
     /// `output_len` / `algorithm()` 契约（rustls 套件装配依赖）。
     #[test]
     fn hash_output_len_and_algorithm() {
-        use rustls::crypto::hash::HashAlgorithm;
         assert_eq!(SHA256_HASH.output_len(), 32);
         assert_eq!(SHA256_HASH.algorithm(), HashAlgorithm::SHA256);
         assert_eq!(SHA384_HASH.output_len(), 48);

@@ -1,4 +1,5 @@
-//! RFC 8998 商密（ShangMi）TLS 1.3 套件适配（M9.4，`sm` feature）。
+//! RFC 8998 商密（ShangMi）TLS 1.3 套件适配（M9.4，`sm` feature；
+//! rustls 0.24 Record* 层）。
 //!
 //! 由 `sm` cargo feature 门控（转发 `ferritls-core/sm`）。套件面（2，
 //! **仅 TLS 1.3**——RFC 8998 §3.1 MUST NOT 用于旧版本）：
@@ -17,14 +18,8 @@
 //! **不是** RFC 8998 的严格 profile。仅国密配置（仅两套件、仅
 //! curveSM2、仅 SM2 证书/密钥）使用 `crate::provider::sm_provider()`。
 //!
-//! 码点经 rustls `enum_builder` 的 `Unknown(u16)` 变体注册（rustls
-//! 0.23.46 实测事实见 docs/SM.md §2 与 ROADMAP M9.4）：
-//! - `SignatureScheme::Unknown(0x0708).algorithm()` = None——客户端
-//!   retain 过滤仅在 provider 无 TLS 1.3 套件时触发（无影响）；
-//!   `verify_tls13_signature` 只查 `supported_in_tls13`（通过）；
-//! - `SigningKey::algorithm()` 返回 `SignatureAlgorithm::Unknown(8)`
-//!   使 TLS 1.2 套件过滤自然拒绝 SM2 密钥；
-//! - SM3 = `HashAlgorithm::Unknown(7)`，两套件一致——`can_resume_from`
+//! 码点经 `Unknown(u16)` 变体注册：
+//! - SM3 = `HashAlgorithm(7)`，两套件一致——`can_resume_from`
 //!   的哈希兼容性成立；但跨套件恢复还受 rustls 服务端精确套件检查
 //!   限制，GCM ticket 到 CCM 服务器实际退回 Full（同套件恢复正常，
 //!   见 interop `sm_cross_suite_resumption_*`）。
@@ -35,35 +30,34 @@
 //!
 //! 装配双门控：本模块 `cfg(sm)`；provider 装配另加 `not(fips)`
 //! （[`crate::provider::default_provider`]），批准模式清单永不 SM。
-//! SM 算法全部非批准，`fips()` 恒 false（AGENTS 规则 3）。
+//! SM 算法全部非批准，`fips()` 恒 `Unvalidated`（AGENTS 规则 3）。
 //!
 //! confidentiality_limit：SM4 与 AES 同 128-bit 块形态，
 //! draft-irtf-aead-limits 无 SM4 条目——保守取 AES-GCM/CCM 同值
 //! （1<<24 / 1<<23，ROADMAP M9.4 记录）。
 
-use std::sync::Arc;
-
-use rustls::crypto::CipherSuiteCommon;
-use rustls::crypto::KeyProvider;
 use rustls::crypto::cipher::{
-    AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter, MessageEncrypter,
-    Nonce, OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload, Tls13AeadAlgorithm,
-    UnsupportedOperationError, make_tls13_aad,
+    AeadKey, InboundOpaque, Iv, Nonce, OutboundPlain, Record, RecordDecrypter, RecordEncrypter,
+    Tls13AeadAlgorithm, UnsupportedOperationError, encode_record_header, make_tls13_aad,
 };
-use rustls::crypto::hash::{Context, Hash, HashAlgorithm, Output};
+use rustls::crypto::hash::{Context, Hash, Output};
 use rustls::crypto::hmac::{self, Hmac, Key};
+use rustls::crypto::kx::{
+    ActiveKeyExchange, NamedGroup, SharedSecret, StartedKeyExchange, SupportedKxGroup,
+};
 use rustls::crypto::tls13::HkdfUsingHmac;
 use rustls::crypto::{
-    ActiveKeyExchange, SharedSecret, SupportedKxGroup, WebPkiSupportedAlgorithms,
+    CipherSuite, CipherSuiteCommon, HashAlgorithm, KeyProvider, SignatureScheme, Signer,
+    SigningKey, WebPkiSupportedAlgorithms, public_key_to_spki,
 };
+use rustls::enums::ContentType;
+use rustls::error::PeerMisbehaved;
 use rustls::pki_types::{
-    AlgorithmIdentifier, InvalidSignature, PrivateKeyDer, SignatureVerificationAlgorithm,
+    AlgorithmIdentifier, FipsStatus, InvalidSignature, PrivateKeyDer,
+    SignatureVerificationAlgorithm, SubjectPublicKeyInfoDer,
 };
-use rustls::sign::{Signer, SigningKey};
-use rustls::{
-    CipherSuite, ConnectionTrafficSecrets, ContentType, Error, NamedGroup, ProtocolVersion,
-    SignatureAlgorithm, SignatureScheme, SupportedCipherSuite, Tls13CipherSuite,
-};
+use rustls::version::TLS13_VERSION;
+use rustls::{ConnectionTrafficSecrets, Error, Tls13CipherSuite};
 
 use ferritls_core::ccm::Sm4Ccm;
 use ferritls_core::ecdh::sm2 as ecdh_sm2;
@@ -73,19 +67,19 @@ use ferritls_core::sign::sm2::{self as sign_sm2, ID_DEFAULT, ID_TLS13};
 use crate::cipher::key_bytes;
 
 /// 套件码点（RFC 8998 §2，IANA 分配）。
-pub const SM4_GCM_SM3_SUITE: CipherSuite = CipherSuite::Unknown(0x00C6);
+pub const SM4_GCM_SM3_SUITE: CipherSuite = CipherSuite(0x00C6);
 /// 套件码点（RFC 8998 §2，IANA 分配）。
-pub const SM4_CCM_SM3_SUITE: CipherSuite = CipherSuite::Unknown(0x00C7);
+pub const SM4_CCM_SM3_SUITE: CipherSuite = CipherSuite(0x00C7);
 /// 签名方案码点（RFC 8998 §2，sm2sig_sm3）。
-pub const SM2SIG_SM3: SignatureScheme = SignatureScheme::Unknown(0x0708);
+pub const SM2SIG_SM3: SignatureScheme = SignatureScheme(0x0708);
 /// 曲线组码点（RFC 8998 §2，curveSM2 = 41）。
-pub const CURVESM2: NamedGroup = NamedGroup::Unknown(0x0029);
+pub const CURVESM2: NamedGroup = NamedGroup(0x0029);
 
 /// 套件清单（顺序即偏好；同时被 `tests/api.rs` sm 断言）。
 pub const SM_SUITE_NAMES: &[&str] = &["TLS_SM4_GCM_SM3", "TLS_SM4_CCM_SM3"];
 
 // ---------------------------------------------------------------------------
-// SM3 Hash 适配（HashAlgorithm::Unknown(7)——sm2sig_sm3 的哈希字节）
+// SM3 Hash 适配（HashAlgorithm(7)——sm2sig_sm3 的哈希字节）
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -129,7 +123,7 @@ impl Hash for Sm3Hash {
         // 哈希字节一致（GM/T 0024 口径）。两 SM 套件同值 → 会话恢复
         // 的 can_resume_from 哈希兼容性成立（实际跨套件恢复受服务端
         // 精确套件检查限制，见 interop `sm_cross_suite_resumption_*`）。
-        HashAlgorithm::Unknown(7)
+        HashAlgorithm(7)
     }
 }
 
@@ -183,36 +177,70 @@ const TAG_LEN: usize = 16;
 #[derive(Debug)]
 pub struct Sm4GcmAead;
 
-struct Sm4GcmEncrypter {
+/// SM4-GCM 的 TLS 1.3 记录加/解密器（Record* 共用同一 AEAD 实例）。
+struct Sm4GcmCrypter<const CCM: bool> {
     gcm: Sm4Gcm,
     iv: Iv,
 }
 
-struct Sm4GcmDecrypter {
-    gcm: Sm4Gcm,
-    iv: Iv,
+impl<const CCM: bool> Sm4GcmCrypter<CCM> {
+    fn encrypt_record(
+        &mut self,
+        record: Record<OutboundPlain<'_>>,
+        seq: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let total_len = record.payload.len() + 1 + TAG_LEN;
+        let total_len_u16 = u16::try_from(total_len).map_err(|_| Error::EncryptError)?;
+        let typ = ContentType::ApplicationData;
+        let header = encode_record_header(typ, record.version, total_len_u16);
+        let base = out.len();
+        out.reserve(header.len() + total_len);
+        out.extend_from_slice(&header);
+
+        let nonce: [u8; 12] = Nonce::new(&self.iv, seq).to_array()?;
+        let aad = make_tls13_aad(typ, record.version.encode(), total_len);
+
+        let start = out.len();
+        record.payload.copy_to_vec(out);
+        out.extend_from_slice(&record.typ.to_array());
+        let tag = self.gcm.seal_in_place(&nonce, &aad, &mut out[start..]);
+        out.extend_from_slice(&tag);
+        // CCM 参数化仅复用 const，避免未使用参数告警。
+        let _ = CCM;
+        let _ = base;
+        Ok(())
+    }
+
+    fn decrypt_record<'a>(
+        &mut self,
+        mut record: Record<InboundOpaque<'a>>,
+        seq: u64,
+    ) -> Result<Record<&'a [u8]>, Error> {
+        let payload = &mut record.payload;
+        if payload.len() < TAG_LEN + 1 {
+            return Err(Error::DecryptError);
+        }
+        let nonce: [u8; 12] = Nonce::new(&self.iv, seq).to_array()?;
+        let aad = make_tls13_aad(record.typ, record.version.version(), payload.len());
+        let plain_len = payload.len() - TAG_LEN;
+        let (ct, tag) = payload.split_at_mut(plain_len);
+        self.gcm
+            .open_in_place(&nonce, &aad, ct, tag)
+            .map_err(|_| Error::DecryptError)?;
+        payload.truncate(plain_len);
+        record.into_tls13_unpadded_record()
+    }
 }
 
-impl MessageEncrypter for Sm4GcmEncrypter {
+impl<const CCM: bool> RecordEncrypter for Sm4GcmCrypter<CCM> {
     fn encrypt(
         &mut self,
-        msg: OutboundPlainMessage<'_>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-    ) -> Result<OutboundOpaqueMessage, Error> {
-        let total_len = self.encrypted_payload_len(msg.payload.len());
-        let nonce = Nonce::new(&self.iv, seq);
-        let aad = make_tls13_aad(total_len);
-
-        let mut payload = PrefixedPayload::with_capacity(total_len);
-        payload.extend_from_chunks(&msg.payload);
-        payload.extend_from_slice(&msg.typ.to_array());
-        let tag = self.gcm.seal_in_place(&nonce.0, &aad, payload.as_mut());
-        payload.extend_from_slice(&tag);
-        Ok(OutboundOpaqueMessage::new(
-            ContentType::ApplicationData,
-            ProtocolVersion::TLSv1_2,
-            payload,
-        ))
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.encrypt_record(record, seq, out)
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
@@ -220,38 +248,26 @@ impl MessageEncrypter for Sm4GcmEncrypter {
     }
 }
 
-impl MessageDecrypter for Sm4GcmDecrypter {
+impl<const CCM: bool> RecordDecrypter for Sm4GcmCrypter<CCM> {
     fn decrypt<'a>(
         &mut self,
-        mut msg: InboundOpaqueMessage<'a>,
+        record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<InboundPlainMessage<'a>, Error> {
-        let payload = &mut msg.payload;
-        if payload.len() < TAG_LEN + 1 {
-            return Err(Error::DecryptError);
-        }
-        let nonce = Nonce::new(&self.iv, seq);
-        let aad = make_tls13_aad(payload.len());
-        let plain_len = payload.len() - TAG_LEN;
-        let (ct, tag) = payload.split_at_mut(plain_len);
-        self.gcm
-            .open_in_place(&nonce.0, &aad, ct, tag)
-            .map_err(|_| Error::DecryptError)?;
-        payload.truncate(plain_len);
-        msg.into_tls13_unpadded_message()
+    ) -> Result<Record<&'a [u8]>, Error> {
+        self.decrypt_record(record, seq)
     }
 }
 
 impl Tls13AeadAlgorithm for Sm4GcmAead {
-    fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter> {
-        Box::new(Sm4GcmEncrypter {
+    fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordEncrypter> {
+        Box::new(Sm4GcmCrypter::<false> {
             gcm: Sm4Gcm::new(&key_bytes::<16>(&key)),
             iv,
         })
     }
 
-    fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter> {
-        Box::new(Sm4GcmDecrypter {
+    fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordDecrypter> {
+        Box::new(Sm4GcmCrypter::<false> {
             gcm: Sm4Gcm::new(&key_bytes::<16>(&key)),
             iv,
         })
@@ -270,6 +286,11 @@ impl Tls13AeadAlgorithm for Sm4GcmAead {
         // secrets 导出对 SM 套件不可用；KeyLog 不经此路径，不受影响。
         Err(UnsupportedOperationError)
     }
+
+    fn fips(&self) -> FipsStatus {
+        // SM4 非批准；认证前亦恒 Unvalidated（AGENTS 规则 3）。
+        FipsStatus::Unvalidated
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -279,39 +300,68 @@ impl Tls13AeadAlgorithm for Sm4GcmAead {
 #[derive(Debug)]
 pub struct Sm4CcmAead;
 
-struct Sm4CcmEncrypter {
+struct Sm4CcmCrypter {
     ccm: Sm4Ccm,
     iv: Iv,
 }
 
-struct Sm4CcmDecrypter {
-    ccm: Sm4Ccm,
-    iv: Iv,
-}
-
-impl MessageEncrypter for Sm4CcmEncrypter {
-    fn encrypt(
+impl Sm4CcmCrypter {
+    fn encrypt_record(
         &mut self,
-        msg: OutboundPlainMessage<'_>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-    ) -> Result<OutboundOpaqueMessage, Error> {
-        let total_len = self.encrypted_payload_len(msg.payload.len());
-        let nonce = Nonce::new(&self.iv, seq);
-        let aad = make_tls13_aad(total_len);
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let total_len = record.payload.len() + 1 + TAG_LEN;
+        let total_len_u16 = u16::try_from(total_len).map_err(|_| Error::EncryptError)?;
+        let typ = ContentType::ApplicationData;
+        let header = encode_record_header(typ, record.version, total_len_u16);
+        out.reserve(header.len() + total_len);
+        out.extend_from_slice(&header);
 
-        let mut payload = PrefixedPayload::with_capacity(total_len);
-        payload.extend_from_chunks(&msg.payload);
-        payload.extend_from_slice(&msg.typ.to_array());
+        let nonce: [u8; 12] = Nonce::new(&self.iv, seq).to_array()?;
+        let aad = make_tls13_aad(typ, record.version.encode(), total_len);
+
+        let start = out.len();
+        record.payload.copy_to_vec(out);
+        out.extend_from_slice(&record.typ.to_array());
         let mut tag = [0u8; TAG_LEN];
         self.ccm
-            .seal_in_place(&nonce.0, &aad, payload.as_mut(), &mut tag)
+            .seal_in_place(&nonce, &aad, &mut out[start..], &mut tag)
             .map_err(|_| Error::EncryptError)?;
-        payload.extend_from_slice(&tag);
-        Ok(OutboundOpaqueMessage::new(
-            ContentType::ApplicationData,
-            ProtocolVersion::TLSv1_2,
-            payload,
-        ))
+        out.extend_from_slice(&tag);
+        Ok(())
+    }
+
+    fn decrypt_record<'a>(
+        &mut self,
+        mut record: Record<InboundOpaque<'a>>,
+        seq: u64,
+    ) -> Result<Record<&'a [u8]>, Error> {
+        let payload = &mut record.payload;
+        if payload.len() < TAG_LEN + 1 {
+            return Err(Error::DecryptError);
+        }
+        let nonce: [u8; 12] = Nonce::new(&self.iv, seq).to_array()?;
+        let aad = make_tls13_aad(record.typ, record.version.version(), payload.len());
+        let plain_len = payload.len() - TAG_LEN;
+        let (ct, tag) = payload.split_at_mut(plain_len);
+        self.ccm
+            .open_in_place(&nonce, &aad, ct, tag)
+            .map_err(|_| Error::DecryptError)?;
+        payload.truncate(plain_len);
+        record.into_tls13_unpadded_record()
+    }
+}
+
+impl RecordEncrypter for Sm4CcmCrypter {
+    fn encrypt(
+        &mut self,
+        record: Record<OutboundPlain<'_>>,
+        seq: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.encrypt_record(record, seq, out)
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
@@ -319,38 +369,26 @@ impl MessageEncrypter for Sm4CcmEncrypter {
     }
 }
 
-impl MessageDecrypter for Sm4CcmDecrypter {
+impl RecordDecrypter for Sm4CcmCrypter {
     fn decrypt<'a>(
         &mut self,
-        mut msg: InboundOpaqueMessage<'a>,
+        record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<InboundPlainMessage<'a>, Error> {
-        let payload = &mut msg.payload;
-        if payload.len() < TAG_LEN + 1 {
-            return Err(Error::DecryptError);
-        }
-        let nonce = Nonce::new(&self.iv, seq);
-        let aad = make_tls13_aad(payload.len());
-        let plain_len = payload.len() - TAG_LEN;
-        let (ct, tag) = payload.split_at_mut(plain_len);
-        self.ccm
-            .open_in_place(&nonce.0, &aad, ct, tag)
-            .map_err(|_| Error::DecryptError)?;
-        payload.truncate(plain_len);
-        msg.into_tls13_unpadded_message()
+    ) -> Result<Record<&'a [u8]>, Error> {
+        self.decrypt_record(record, seq)
     }
 }
 
 impl Tls13AeadAlgorithm for Sm4CcmAead {
-    fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter> {
-        Box::new(Sm4CcmEncrypter {
+    fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordEncrypter> {
+        Box::new(Sm4CcmCrypter {
             ccm: Sm4Ccm::new(&key_bytes::<16>(&key)),
             iv,
         })
     }
 
-    fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter> {
-        Box::new(Sm4CcmDecrypter {
+    fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn RecordDecrypter> {
+        Box::new(Sm4CcmCrypter {
             ccm: Sm4Ccm::new(&key_bytes::<16>(&key)),
             iv,
         })
@@ -366,6 +404,10 @@ impl Tls13AeadAlgorithm for Sm4CcmAead {
         _iv: Iv,
     ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
         Err(UnsupportedOperationError)
+    }
+
+    fn fips(&self) -> FipsStatus {
+        FipsStatus::Unvalidated
     }
 }
 
@@ -384,6 +426,7 @@ pub(crate) static TLS13_SM4_GCM_SM3: Tls13CipherSuite = Tls13CipherSuite {
         // 条目，保守取 AES-GCM 同界（ROADMAP M9.4）。
         confidentiality_limit: 1 << 24,
     },
+    protocol_version: TLS13_VERSION,
     hkdf_provider: HKDF_SM3_PROVIDER,
     aead_alg: &SM4_GCM_AEAD,
     // RFC 8998 套件 DTLS-OK = No；ConnectionTrafficSecrets 无 SM4 变体。
@@ -397,24 +440,25 @@ pub(crate) static TLS13_SM4_CCM_SM3: Tls13CipherSuite = Tls13CipherSuite {
         // 与 AES-CCM 同源（draft-irtf-aead-limits-08 §5.3 口径）。
         confidentiality_limit: 1 << 23,
     },
+    protocol_version: TLS13_VERSION,
     hkdf_provider: HKDF_SM3_PROVIDER,
     aead_alg: &SM4_CCM_AEAD,
     quic: None,
 };
 
 /// `TLS_SM4_GCM_SM3`（RFC 8998，非批准，仅默认模式）。
-pub fn tls13_sm4_gcm_sm3() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls13(&TLS13_SM4_GCM_SM3)
+pub fn tls13_sm4_gcm_sm3() -> &'static Tls13CipherSuite {
+    &TLS13_SM4_GCM_SM3
 }
 
 /// `TLS_SM4_CCM_SM3`（RFC 8998，非批准，仅默认模式）。
-pub fn tls13_sm4_ccm_sm3() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls13(&TLS13_SM4_CCM_SM3)
+pub fn tls13_sm4_ccm_sm3() -> &'static Tls13CipherSuite {
+    &TLS13_SM4_CCM_SM3
 }
 
 /// SM 套件清单（偏好序；default_provider 在 `cfg(all(sm, not(fips)))`
 /// 下追加到 TLS 1.3 套件末尾）。
-pub fn sm_tls13_suites() -> Vec<SupportedCipherSuite> {
+pub fn sm_tls13_suites() -> Vec<&'static Tls13CipherSuite> {
     vec![tls13_sm4_gcm_sm3(), tls13_sm4_ccm_sm3()]
 }
 
@@ -439,28 +483,25 @@ impl std::fmt::Debug for ActiveCurveSm2 {
 }
 
 impl SupportedKxGroup for CurveSm2 {
-    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+    fn start(&self) -> Result<StartedKeyExchange, Error> {
         let sk = ecdh_sm2::SecretKey::generate()
             .map_err(|_| Error::General("local entropy source failed".into()))?;
         let pk = sk
             .public_key()
             .map_err(|_| Error::General("local entropy source failed".into()))?;
-        Ok(Box::new(ActiveCurveSm2 { sk, pk }))
+        Ok(StartedKeyExchange::Single(Box::new(ActiveCurveSm2 {
+            sk,
+            pk,
+        })))
     }
 
     fn name(&self) -> NamedGroup {
         CURVESM2
     }
 
-    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
-        // RFC 8998 §3.1：SM 套件仅 TLS 1.3；curveSM2 不进入 TLS 1.2
-        // supported_groups（本 provider 无 TLS 1.2 SM 套件）。
-        version == ProtocolVersion::TLSv1_3
-    }
-
-    fn fips(&self) -> bool {
-        // SM2 非批准；认证前亦恒 false（AGENTS 规则 3）。
-        false
+    fn fips(&self) -> FipsStatus {
+        // SM2 非批准；认证前亦恒 Unvalidated（AGENTS 规则 3）。
+        FipsStatus::Unvalidated
     }
 }
 
@@ -468,7 +509,7 @@ impl ActiveKeyExchange for ActiveCurveSm2 {
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
         let ss = self.sk.diffie_hellman(peer_pub_key).map_err(|e| match e {
             ferritls_core::Error::InvalidInput | ferritls_core::Error::VerificationFailed => {
-                Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare)
+                Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare)
             }
             // OS 熵失败（标量盲化）是本地故障，不应报成对端 misbehavior。
             _ => Error::General("local SM2 ECDH failure".into()),
@@ -619,10 +660,11 @@ pub static SM_SCHEME_MAP: &[(SignatureScheme, &[&dyn SignatureVerificationAlgori
 
 /// sm 扩展 webpki 验证算法集（default_provider 在
 /// `cfg(all(sm, not(fips)))` 下使用）。
-pub static SM_SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-    all: SM_ALL_VERIFIERS,
-    mapping: SM_SCHEME_MAP,
-};
+pub static SM_SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms =
+    match WebPkiSupportedAlgorithms::new(SM_ALL_VERIFIERS, SM_SCHEME_MAP) {
+        Ok(v) => v,
+        Err(_) => panic!("static SM signature-verification tables are invalid"),
+    };
 
 /// 严格 RFC 8998 profile 的验证算法集：只有 sm2sig_sm3 / SM2。
 ///
@@ -633,17 +675,21 @@ static SM2_ONLY_SCHEME_MAP: &[(SignatureScheme, &[&dyn SignatureVerificationAlgo
     &[(SM2SIG_SM3, &[&Sm2SigSm3])];
 
 /// 严格 RFC 8998 profile 的 webpki 算法集（仅 SM2）。
-pub static SM_ONLY_SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-    all: SM2_ONLY_VERIFIERS,
-    mapping: SM2_ONLY_SCHEME_MAP,
-};
+pub static SM_ONLY_SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms =
+    match WebPkiSupportedAlgorithms::new(SM2_ONLY_VERIFIERS, SM2_ONLY_SCHEME_MAP) {
+        Ok(v) => v,
+        Err(_) => panic!("static SM2-only verification tables are invalid"),
+    };
 
 // ---------------------------------------------------------------------------
 // SM2 签名密钥/签名器（握手 CertificateVerify 用 TLSv1.3 ID）
 // ---------------------------------------------------------------------------
 
 /// SM2 签名密钥（RFC 8998 sm2sig_sm3；非批准）。
-pub struct Sm2Key(sign_sm2::SigningKey);
+pub struct Sm2Key {
+    key: sign_sm2::SigningKey,
+    spki: SubjectPublicKeyInfoDer<'static>,
+}
 
 impl std::fmt::Debug for Sm2Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -653,27 +699,31 @@ impl std::fmt::Debug for Sm2Key {
 
 impl Sm2Key {
     /// 由 32 字节 BE 标量构造（d ∈ [1, n−2] 校验在 core 装载层）。
+    ///
+    /// SPKI 派生需要 core 的盲化标量乘；OS 熵失败时构造失败（与
+    /// ECDSA 密钥的装载路径口径一致，由密钥加载显式报错）。
     pub fn new(d: &[u8; 32]) -> Result<Self, Error> {
-        sign_sm2::SigningKey::from_scalar(d)
-            .map(Self)
-            .map_err(|_| Error::General("invalid SM2 private key".into()))
+        let key = sign_sm2::SigningKey::from_scalar(d)
+            .map_err(|_| Error::General("invalid SM2 private key".into()))?;
+        let pk = key
+            .public_key_sec1()
+            .map_err(|_| Error::General("failed to derive SM2 public key".into()))?;
+        let spki = public_key_to_spki(&AlgorithmIdentifier::from_slice(PK_SM2), pk);
+        Ok(Self { key, spki })
     }
 }
 
 impl SigningKey for Sm2Key {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
         if offered.contains(&SM2SIG_SM3) {
-            Some(Box::new(Sm2Signer(self.0.clone())))
+            Some(Box::new(Sm2Signer(self.key.clone())))
         } else {
             None
         }
     }
 
-    fn algorithm(&self) -> SignatureAlgorithm {
-        // SM2 的签名字节 8（GM/T 0024 口径，与 ED448 码点碰撞但语义
-        // 不同）：Unknown(8) 使 TLS 1.2 套件过滤（按命名 algorithm
-        // 匹配）自然拒绝 SM2 密钥；TLS 1.3 套件选择无此约束。
-        SignatureAlgorithm::Unknown(8)
+    fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+        Some(self.spki.clone())
     }
 }
 
@@ -688,12 +738,12 @@ impl KeyProvider for Sm2KeyLoader {
     fn load_private_key(
         &self,
         key_der: PrivateKeyDer<'static>,
-    ) -> Result<Arc<dyn SigningKey>, Error> {
+    ) -> Result<Box<dyn SigningKey>, Error> {
         let parsed = ferritls_core::der::parse_pkcs8_private_key(key_der.secret_der())
             .map_err(|_| Error::General("invalid SM2 private key".into()))?;
         match parsed {
             ferritls_core::der::ParsedPrivateKey::Sm2 { scalar, .. } => {
-                Sm2Key::new(&scalar).map(|k| Arc::new(k) as Arc<dyn SigningKey>)
+                Sm2Key::new(&scalar).map(|k| Box::new(k) as Box<dyn SigningKey>)
             }
             _ => Err(Error::General(
                 "sm_provider accepts only SM2 private keys".into(),
@@ -701,8 +751,8 @@ impl KeyProvider for Sm2KeyLoader {
         }
     }
 
-    fn fips(&self) -> bool {
-        false
+    fn fips(&self) -> FipsStatus {
+        FipsStatus::Unvalidated
     }
 }
 
@@ -710,16 +760,11 @@ impl KeyProvider for Sm2KeyLoader {
 pub static SM2_KEY_LOADER: &dyn KeyProvider = &Sm2KeyLoader;
 
 /// SM2 签名器（`choose_scheme` 的产物；握手 ID = `ID_TLS13`）。
+#[derive(Debug)]
 pub struct Sm2Signer(sign_sm2::SigningKey);
 
-impl std::fmt::Debug for Sm2Signer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Sm2Signer")
-    }
-}
-
 impl Signer for Sm2Signer {
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+    fn sign(self: Box<Self>, message: &[u8]) -> Result<Vec<u8>, Error> {
         // RFC 8998 §3.2.1：握手 CertificateVerify 的 ZA 用
         // "TLSv1.3+GM+Cipher+Suite"（不是证书默认 ID）。
         self.0
@@ -738,7 +783,8 @@ impl Signer for Sm2Signer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::crypto::cipher::OutboundChunks;
+    use rustls::crypto::cipher::{EncodableVersion, OutboundPlain, Record};
+    use rustls::enums::ProtocolVersion;
 
     fn hex(s: &str) -> Vec<u8> {
         assert!(s.len().is_multiple_of(2));
@@ -754,7 +800,7 @@ mod tests {
         let abc = hex("66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0");
         assert_eq!(SM3_HASH.hash(b"abc").as_ref(), &abc[..]);
         assert_eq!(SM3_HASH.output_len(), 32);
-        assert_eq!(SM3_HASH.algorithm(), HashAlgorithm::Unknown(7));
+        assert_eq!(SM3_HASH.algorithm(), HashAlgorithm(7));
 
         let mut ctx = SM3_HASH.start();
         ctx.update(b"a");
@@ -786,25 +832,24 @@ mod tests {
     }
 
     /// extract_keys 恒 Err（ConnectionTrafficSecrets 无 SM4 变体）；
-    /// 套件形状：key_len 16、quic None、码点、fips false。
+    /// 套件形状：key_len 16、quic None、码点、fips Unvalidated。
     #[test]
     fn sm_suite_shapes() {
         let key32: [u8; 32] = core::array::from_fn(|i| i as u8);
         let iv12: [u8; 12] = core::array::from_fn(|i| 0xa0u8.wrapping_add(i as u8));
         for aead in [&SM4_GCM_AEAD as &dyn Tls13AeadAlgorithm, &SM4_CCM_AEAD] {
             assert!(
-                aead.extract_keys(AeadKey::from(key32), Iv::from(iv12))
+                aead.extract_keys(AeadKey::from(key32), Iv::new(&iv12).unwrap())
                     .is_err()
             );
             assert_eq!(aead.key_len(), 16);
         }
         for suite in sm_tls13_suites() {
-            let t13 = suite.tls13().expect("tls13");
-            assert!(t13.quic.is_none(), "RFC 8998 DTLS-OK = No");
-            assert!(!suite.fips());
+            assert!(suite.quic.is_none(), "RFC 8998 DTLS-OK = No");
+            assert_eq!(suite.fips(), FipsStatus::Unvalidated);
         }
-        assert_eq!(tls13_sm4_gcm_sm3().suite(), SM4_GCM_SM3_SUITE);
-        assert_eq!(tls13_sm4_ccm_sm3().suite(), SM4_CCM_SM3_SUITE);
+        assert_eq!(tls13_sm4_gcm_sm3().common.suite, SM4_GCM_SM3_SUITE);
+        assert_eq!(tls13_sm4_ccm_sm3().common.suite, SM4_CCM_SM3_SUITE);
         assert_eq!(u16::from(SM4_GCM_SM3_SUITE), 0x00C6);
         assert_eq!(u16::from(SM4_CCM_SM3_SUITE), 0x00C7);
         assert_eq!(u16::from(SM2SIG_SM3), 0x0708);
@@ -829,63 +874,53 @@ mod tests {
     fn sm_record_roundtrip_and_tamper() {
         let key32: [u8; 32] = core::array::from_fn(|i| i as u8);
         let iv12: [u8; 12] = core::array::from_fn(|i| 0x30u8.wrapping_add(i as u8));
+        let iv = Iv::new(&iv12).unwrap();
         for aead in [&SM4_GCM_AEAD as &dyn Tls13AeadAlgorithm, &SM4_CCM_AEAD] {
             for plen in [0usize, 1, 16, 1350, 16384] {
                 let payload = vec![0x5au8; plen];
                 let chunks: &[&[u8]] = &[&payload];
-                let mut enc = aead.encrypter(AeadKey::from(key32), Iv::from(iv12));
-                let msg = OutboundPlainMessage {
-                    typ: ContentType::ApplicationData,
-                    version: ProtocolVersion::TLSv1_2,
-                    payload: OutboundChunks::new(chunks),
-                };
-                let opaque = enc.encrypt(msg, 42).expect("encrypt");
-                let mut buf = opaque.payload.as_ref().to_vec();
-                assert_eq!(buf.len(), plen + 1 + TAG_LEN);
-                let mut dec = aead.decrypter(AeadKey::from(key32), Iv::from(iv12));
-                let plain = dec
-                    .decrypt(
-                        InboundOpaqueMessage::new(
-                            ContentType::ApplicationData,
-                            ProtocolVersion::TLSv1_2,
-                            &mut buf,
-                        ),
-                        42,
-                    )
-                    .expect("decrypt");
-                assert_eq!(plain.payload.to_vec(), payload, "plen {plen}");
+                let mut enc = aead.encrypter(AeadKey::from(key32), iv.clone());
+                let plain = OutboundPlain::new(chunks);
+                let rec = Record::new(
+                    ContentType::ApplicationData,
+                    EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+                    plain,
+                );
+                let mut wire = Vec::new();
+                enc.encrypt(rec, 42, &mut wire).expect("encrypt");
+                assert_eq!(wire.len(), 5 + plen + 1 + TAG_LEN);
+
+                let mut dec = aead.decrypter(AeadKey::from(key32), iv.clone());
+                let mut body = wire[5..].to_vec();
+                let rec = Record::new(
+                    ContentType::ApplicationData,
+                    EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+                    InboundOpaque(&mut body),
+                );
+                let plain = dec.decrypt(rec, 42).expect("decrypt");
+                assert_eq!(plain.payload, payload.as_slice(), "plen {plen}");
                 assert_eq!(plain.typ, ContentType::ApplicationData);
 
                 // 篡改一位 → DecryptError。
-                let mut bad = opaque.payload.as_ref().to_vec();
+                let mut bad = wire[5..].to_vec();
                 bad[0] ^= 1;
-                let mut dec = aead.decrypter(AeadKey::from(key32), Iv::from(iv12));
-                assert!(
-                    dec.decrypt(
-                        InboundOpaqueMessage::new(
-                            ContentType::ApplicationData,
-                            ProtocolVersion::TLSv1_2,
-                            &mut bad,
-                        ),
-                        42,
-                    )
-                    .is_err()
+                let mut dec = aead.decrypter(AeadKey::from(key32), iv.clone());
+                let rec = Record::new(
+                    ContentType::ApplicationData,
+                    EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+                    InboundOpaque(&mut bad),
                 );
+                assert!(dec.decrypt(rec, 42).is_err());
             }
             // 短记录守卫（< tag+1）。
             let mut short = vec![0u8; TAG_LEN];
-            let mut dec = aead.decrypter(AeadKey::from(key32), Iv::from(iv12));
-            assert!(
-                dec.decrypt(
-                    InboundOpaqueMessage::new(
-                        ContentType::ApplicationData,
-                        ProtocolVersion::TLSv1_2,
-                        &mut short,
-                    ),
-                    0,
-                )
-                .is_err()
+            let mut dec = aead.decrypter(AeadKey::from(key32), iv.clone());
+            let rec = Record::new(
+                ContentType::ApplicationData,
+                EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+                InboundOpaque(&mut short),
             );
+            assert!(dec.decrypt(rec, 0).is_err());
         }
     }
 
@@ -909,11 +944,11 @@ mod tests {
             .try_into()
             .unwrap();
         let key = Sm2Key::new(&d).unwrap();
-        assert_eq!(key.algorithm(), SignatureAlgorithm::Unknown(8));
+        assert!(key.public_key().is_some());
         let signer = key.choose_scheme(&[SM2SIG_SM3]).expect("scheme offered");
         assert_eq!(signer.scheme(), SM2SIG_SM3);
         assert!(key.choose_scheme(&[SignatureScheme::ED25519]).is_none());
-        let pk = key.0.public_key_sec1().unwrap();
+        let pk = key.key.public_key_sec1().unwrap();
         let vk = sign_sm2::VerifyKey::from_sec1_point(&pk).unwrap();
 
         // TLS 1.3 CertificateVerify 形态：64 个空格 + 上下文 + 哈希。
@@ -927,7 +962,7 @@ mod tests {
         assert!(vk.verify(ID_DEFAULT, &cv_msg, &cv_sig).is_err());
         Sm2SigSm3.verify_signature(&pk, &cv_msg, &cv_sig).unwrap();
         // 用默认 ID 签同一个 CV 形态消息必须被拒绝（不再双 ID 尝试）。
-        let cv_sig_default = key.0.sign(ID_DEFAULT, &cv_msg).unwrap();
+        let cv_sig_default = key.key.sign(ID_DEFAULT, &cv_msg).unwrap();
         assert!(
             Sm2SigSm3
                 .verify_signature(&pk, &cv_msg, &cv_sig_default)
@@ -937,9 +972,9 @@ mod tests {
         // 证书 TBS 形态：DER SEQUENCE 首字节 0x30 → ID_DEFAULT。
         let tbs = [0x30u8, 0x03, 0x02, 0x01, 0x01];
         assert_eq!(sm2_id_for_message(&tbs), ID_DEFAULT);
-        let tbs_sig = key.0.sign(ID_DEFAULT, &tbs).unwrap();
+        let tbs_sig = key.key.sign(ID_DEFAULT, &tbs).unwrap();
         Sm2SigSm3.verify_signature(&pk, &tbs, &tbs_sig).unwrap();
-        let tbs_sig_tls = key.0.sign(ID_TLS13, &tbs).unwrap();
+        let tbs_sig_tls = key.key.sign(ID_TLS13, &tbs).unwrap();
         assert!(Sm2SigSm3.verify_signature(&pk, &tbs, &tbs_sig_tls).is_err());
 
         // 篡改消息/错误公钥长度/离曲线 → InvalidSignature。
@@ -955,11 +990,11 @@ mod tests {
     #[test]
     fn curvesm2_group_roundtrip() {
         assert_eq!(CURVESM2_GROUP.name(), CURVESM2);
-        assert!(!CURVESM2_GROUP.fips());
-        assert!(CURVESM2_GROUP.usable_for_version(ProtocolVersion::TLSv1_3));
-        assert!(!CURVESM2_GROUP.usable_for_version(ProtocolVersion::TLSv1_2));
-        let a = CURVESM2_GROUP.start().unwrap();
-        let b = CURVESM2_GROUP.start().unwrap();
+        assert_eq!(CURVESM2_GROUP.fips(), FipsStatus::Unvalidated);
+        assert!(CURVESM2.usable_for_version(ProtocolVersion::TLSv1_3));
+        assert!(!CURVESM2.usable_for_version(ProtocolVersion::TLSv1_2));
+        let a = CURVESM2_GROUP.start().unwrap().into_single();
+        let b = CURVESM2_GROUP.start().unwrap().into_single();
         let pa = a.pub_key().to_vec();
         let pb = b.pub_key().to_vec();
         assert_eq!(pa.len(), 65);
@@ -969,7 +1004,7 @@ mod tests {
         assert_eq!(sa.secret_bytes(), sb.secret_bytes());
         assert_eq!(sa.secret_bytes().len(), 32);
         // 非法对端公钥 → InvalidKeyShare。
-        let c = CURVESM2_GROUP.start().unwrap();
+        let c = CURVESM2_GROUP.start().unwrap().into_single();
         assert!(c.complete(&pb[..64]).is_err());
     }
 }
