@@ -1,9 +1,8 @@
-//! reqwest 0.12 应用层集成冒烟测试。
+//! reqwest 0.13 应用层集成冒烟测试。
 //!
-//! reqwest 0.12 与 0.13 都依赖 rustls ^0.23（与 ferritls-rustls 同一条
-//! 版本线，Cargo 统一为同一 crate 实例），ferritls 对两代 reqwest 的
-//! 兼容面一致；本测试以 0.12 线作回归防线，覆盖 README 文档的两种
-//! 接入路径：
+//! reqwest 0.13 依赖 rustls ^0.23（与 ferritls-rustls 同一条版本线，
+//! Cargo 统一为同一 crate 实例）；本测试以 0.13 线作回归防线，覆盖
+//! 接入文档的两种路径：
 //!
 //! 1. `install_default()` 进程默认 provider：reqwest 以 `*-no-provider`
 //!    feature 构建（不带任何内建 provider），建客户端时拾取进程默认
@@ -171,7 +170,7 @@ fn reqwest_blocking_get_via_install_default() {
     let root = std::fs::read(format!("{CERTS}/root.pem")).expect("read root.pem");
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
-        .add_root_certificate(reqwest::Certificate::from_pem(&root).expect("root certificate"))
+        .tls_certs_only([reqwest::Certificate::from_pem(&root).expect("root certificate")])
         .build()
         .expect("client");
 
