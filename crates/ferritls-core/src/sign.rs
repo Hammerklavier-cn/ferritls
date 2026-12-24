@@ -1085,6 +1085,35 @@ pub mod rsa {
     /// 最长支持的模长字节数（4096 位）。
     pub const MAX_MODULUS_LEN: usize = rsabig::MAX_LIMBS * 8;
 
+    /// 返回 `bytes` 中首个非零字节的下标；全零时返回 `len`。
+    fn strip_leading_zeros(bytes: &[u8]) -> usize {
+        bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len())
+    }
+
+    /// DER 长度编码（短形式 / 长形式）。
+    fn push_der_length(out: &mut Vec<u8>, len: usize) {
+        if len < 0x80 {
+            out.push(len as u8);
+            return;
+        }
+        let be = len.to_be_bytes();
+        let first = strip_leading_zeros(&be);
+        let used = &be[first..];
+        out.push(0x80 | used.len() as u8);
+        out.extend_from_slice(used);
+    }
+
+    /// DER 正整数编码：最小大端内容，最高位为 1 时补 0x00。
+    fn push_der_integer(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.push(0x02); // INTEGER
+        let pad = bytes.first().is_some_and(|b| b & 0x80 != 0);
+        push_der_length(out, usize::from(pad) + bytes.len());
+        if pad {
+            out.push(0);
+        }
+        out.extend_from_slice(bytes);
+    }
+
     /// RSA 私钥（CRT 参数；`Drop` 零化秘密分量）。
     #[derive(Clone)]
     pub struct SigningKey {
@@ -1445,6 +1474,33 @@ pub mod rsa {
                 v.zeroize();
             }
             sres
+        }
+
+        /// 公开的 PKCS#1 `RSAPublicKey` DER（`SEQUENCE { n, e }`）。
+        ///
+        /// 只导出公开参数 `n/e`，不触碰 CRT 私钥分量；供 rustls 0.24
+        /// `SigningKey::public_key()` 生成 SPKI。返回编码为
+        /// RFC 8017 §A.1.1 的裸 `RSAPublicKey`，不含 SPKI 包装。
+        pub fn public_key_pkcs1_der(&self) -> Vec<u8> {
+            let mut n_bytes = vec![0u8; self.n_len * 8];
+            rsabig::i2osp_be(&self.n, &mut n_bytes);
+            let n_len = strip_leading_zeros(&n_bytes);
+            let n = &n_bytes[n_len..];
+
+            let mut e_bytes = [0u8; 8];
+            rsabig::i2osp_be(&self.e, &mut e_bytes);
+            let e_len = strip_leading_zeros(&e_bytes);
+            let e = &e_bytes[e_len..];
+
+            let mut body = Vec::with_capacity(n.len() + e.len() + 16);
+            push_der_integer(&mut body, n);
+            push_der_integer(&mut body, e);
+
+            let mut out = Vec::with_capacity(body.len() + 8);
+            out.push(0x30); // SEQUENCE
+            push_der_length(&mut out, body.len());
+            out.extend_from_slice(&body);
+            out
         }
 
         /// 对消息代表元 EM 私钥运算（乘法盲化 + CRT + Garner 重组），

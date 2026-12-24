@@ -25,7 +25,7 @@
 //! 公钥），**不含** SPKI/AlgorithmIdentifier 包装。ferritls-core
 //! 的 `VerifyKey` 构造器即按该裸格式定义，此处直接透传。
 
-use rustls::SignatureScheme;
+use rustls::crypto::SignatureScheme;
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm};
 
@@ -263,8 +263,8 @@ verifier!(
     "RSA-PSS/SHA-512（批准）。"
 );
 
-/// 供 `WebPkiSupportedAlgorithms::all` 使用的完整清单。
-pub static ALL_VERIFIERS: &[&dyn SignatureVerificationAlgorithm] = &[
+/// 供 `WebPkiSupportedAlgorithms::new` 使用的完整清单。
+pub const ALL_VERIFIERS: &[&dyn SignatureVerificationAlgorithm] = &[
     &EcdsaP256Sha256,
     &EcdsaP384Sha384,
     &Ed25519,
@@ -277,7 +277,7 @@ pub static ALL_VERIFIERS: &[&dyn SignatureVerificationAlgorithm] = &[
 ];
 
 /// scheme → 验证算法映射（TLS 1.3 只取各组首项）。
-pub static SCHEME_MAP: &[(SignatureScheme, &[&dyn SignatureVerificationAlgorithm])] = &[
+pub const SCHEME_MAP: &[(SignatureScheme, &[&dyn SignatureVerificationAlgorithm])] = &[
     (SignatureScheme::ECDSA_NISTP256_SHA256, &[&EcdsaP256Sha256]),
     (SignatureScheme::ECDSA_NISTP384_SHA384, &[&EcdsaP384Sha384]),
     (SignatureScheme::ED25519, &[&Ed25519]),
@@ -290,18 +290,20 @@ pub static SCHEME_MAP: &[(SignatureScheme, &[&dyn SignatureVerificationAlgorithm
 ];
 
 /// 默认（非批准模式）的 webpki 验证算法集。
-pub static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-    all: ALL_VERIFIERS,
-    mapping: SCHEME_MAP,
-};
+pub static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms =
+    match WebPkiSupportedAlgorithms::new(ALL_VERIFIERS, SCHEME_MAP) {
+        Ok(v) => v,
+        Err(_) => panic!("static signature-verification tables are invalid"),
+    };
 
 /// 批准模式的 webpki 验证算法集（无 Ed25519）。
-pub static FIPS_SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-    all: FIPS_ALL_VERIFIERS,
-    mapping: FIPS_SCHEME_MAP,
-};
+pub static FIPS_SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms =
+    match WebPkiSupportedAlgorithms::new(FIPS_ALL_VERIFIERS, FIPS_SCHEME_MAP) {
+        Ok(v) => v,
+        Err(_) => panic!("static signature-verification tables are invalid"),
+    };
 
-static FIPS_ALL_VERIFIERS: &[&dyn SignatureVerificationAlgorithm] = &[
+const FIPS_ALL_VERIFIERS: &[&dyn SignatureVerificationAlgorithm] = &[
     &EcdsaP256Sha256,
     &EcdsaP384Sha384,
     &RsaPkcs1Sha256,
@@ -312,7 +314,7 @@ static FIPS_ALL_VERIFIERS: &[&dyn SignatureVerificationAlgorithm] = &[
     &RsaPssSha512,
 ];
 
-static FIPS_SCHEME_MAP: &[(SignatureScheme, &[&dyn SignatureVerificationAlgorithm])] = &[
+const FIPS_SCHEME_MAP: &[(SignatureScheme, &[&dyn SignatureVerificationAlgorithm])] = &[
     (SignatureScheme::ECDSA_NISTP256_SHA256, &[&EcdsaP256Sha256]),
     (SignatureScheme::ECDSA_NISTP384_SHA384, &[&EcdsaP384Sha384]),
     (SignatureScheme::RSA_PKCS1_SHA256, &[&RsaPkcs1Sha256]),

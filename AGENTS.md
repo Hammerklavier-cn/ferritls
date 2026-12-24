@@ -13,6 +13,7 @@
 | `docs/ARCHITECTURE.md` | 模块分层、数据流、Ops 后端模式、rustls 接口映射 |
 | `docs/FIPS.md` | FIPS 边界、依赖白名单、认证三阶段、安全策略底稿 |
 | `docs/ROADMAP.md` | 里程碑 M0–M8 状态、性能轮结论与数字 |
+| `docs/RUSTLS-024.md` | rustls 0.24 双线适配计划、API 差异、P0–P4 状态与基线 |
 | `docs/VECTOR-PROVENANCE.md` | 全部测试向量的官方来源与核对记录 |
 | `docs/BENCHMARKS.md` | 基准体系：运行方式、基线工作流、历史 A/B 记录 |
 | `docs/SM.md` | 国密（RFC 8998）支持：决策、已核实事实、仲裁环境、M9 里程碑 |
@@ -21,8 +22,9 @@
 
 ## 1. 项目是什么、为什么
 
-**ferritls** = 纯 Rust（无 C、无汇编）的 rustls 0.23
-`CryptoProvider`——密码学核心 crate 全程 `#![forbid(unsafe_code)]`；
+**ferritls** = 纯 Rust（无 C、无汇编）的 rustls `CryptoProvider`
+（0.9 线 = rustls 0.23；0.10 线 = rustls 0.24）——密码学核心 crate
+全程 `#![forbid(unsafe_code)]`；
 可选的 AES-NI 硬件后端 crate 在边界外，把 `unsafe` 限制在唯一的
 叶子模块（§5.5、docs/ARCHITECTURE.md §4）。目标：
 
@@ -116,6 +118,10 @@ rustls（应用层）
 ---
 
 ## 4. rustls 对接层速查（0.23.46 实测，防坑清单）
+
+> 本节记录 **0.9 / rustls 0.23 线**事实。0.10 / rustls 0.24 的差异
+> （7 字段 provider、Record* 层、SPKI、FipsStatus、verifier 重构、
+> ticketer 等）见 `docs/RUSTLS-024.md` §2；修改 0.10 线前同时阅读。
 
 以下事实均已核实，写代码时直接查表，不要再猜：
 
@@ -486,7 +492,7 @@ artifact 只用于覆盖率报告。
   重编译。`test-ni` 在缺少 SHA-NI 的 runner 上只做 CPU 探测并跳过，
   不执行 checkout 和 Rust 安装。`test-sm`（core-only）与
   `test-sm-interop`（rustls+interop sm 腿，M9.4）分 job：interop 拉
-  ring/reqwest/openssl dev-deps，编译量叠加；Tongsuo 仲裁不在 CI
+  ring/openssl dev-deps，编译量叠加；Tongsuo 仲裁不在 CI
   （构建预算，docs/SM.md §5.2）。`test-sm-scalar` 独立承载
   rustls/interop 的 `--no-default-features` sm 腿。
 - `[profile.test]` 固定 `opt-level=1` + `codegen-units=1`：测试执行
@@ -553,21 +559,21 @@ artifact 只用于覆盖率报告。
 M0–M8.6 全部完成（含 P1/P2 性能轮、P3 TLS 1.2 性能轮、参数化收口轮、
 CI/发布加固轮、测试加固轮）；M9.1（SM3）/M9.2（SM4）/M9.3（SM2
 core）/M9.4（RFC 8998 适配层 + Tongsuo 仲裁）完成（`sm` feature
-默认关闭，见 docs/SM.md）；workspace 版本
-0.10.0（**尚未发布**——crates.io 稳定版已发至 0.9.2）。0.10.0 =
-feat/sm 线的破坏载体（相对 0.9.2 的破坏是 M9.3 新增的
-`ParsedPrivateKey::Sm2` 穷举 enum 变体，由 semver-checks
-`enum_variant_added` 拦截后 bump）。**0.10 号位分配**：feat/sm →
-0.10.0 稳定、feat/rustls-0.24 → 0.11.0；crates.io 已有的
-0.10.0-alpha.0 属 0.24 线预发布（rustls 0.24 移植，非 feat/sm
-内容）、其号位不会由 0.10.0 稳定线复用，待 yank（core/rustls/
-backend 三成员）。CI 已迁回 GitHub
+默认关闭，见 docs/SM.md）。**0.11 线**在 `feat/rustls-0.24` 分支开发，
+workspace 版本 0.11.0-alpha.0，对应 rustls 0.24.0-dev.3；已合入
+0.10 线的 TLS 1.2（M8.6）与国密（M9）支持。P0–P3 完成：分支/版本/
+依赖/基线、适配层 provider / kx / sign+SPKI / verify / random /
+record / QUIC / ticketer 已移植，interop 全量迁到 sans-I/O 连接 API
+并含 M8.6/M9 新用例，握手/记录层/TLS 1.2 基准与 openssl 矩阵已复跑
+并保存 `rustls-024` 基线；P4 在途。**号位分配**：feat/sm → 0.10.0
+稳定（crates.io 稳定版已发至 0.9.2；0.10.0-alpha.0 属 0.24 线预发布，
+待 yank）、feat/rustls-0.24 → 0.11.0。CI 已迁回 GitHub
 Actions（`.github/workflows/ci.yml`；2026-11 曾临时迁至
 Codeberg/Forgejo），只保留 Linux x86_64 腿；Windows/macOS 退出 CI
-门禁。逐项记录与数字见
-`docs/ROADMAP.md`；下一步 = M8 余项按需排期（aarch64 后端；候选
-X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后方向」，
-动手前先细化）与 FIPS 阶段 B 准备（docs/FIPS.md §3）。
+门禁。逐项记录与数字见 `docs/ROADMAP.md`；rustls 0.24 计划见
+`docs/RUSTLS-024.md`；下一步 = P4、M8 余项按需排期（aarch64 后端；
+候选 X448 / P-521 / Ed448，出口条件草案见 ROADMAP「M8 发布后
+方向」，动手前先细化）与 FIPS 阶段 B 准备（docs/FIPS.md §3）。
 
 **实现级注记**（修订对应实现前必读；只记不变式、陷阱与守护测试）：
 

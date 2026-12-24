@@ -33,6 +33,7 @@
 | M9.2 | 国密 SM4 + SM4-GCM/CCM（GCM 引擎泛化） | 完成（2026-11-27） |
 | M9.3 | 国密 SM2 曲线/ECDH/签名/密钥装载（core，`sm` feature） | 完成（2026-11-30） |
 | M9.4 | RFC 8998 适配层集成 + Tongsuo 握手仲裁 | 完成（2026-12-01） |
+| rustls 0.24 双线（0.11 线） | 0.24.0-dev.3 预适配：0.9/0.10/0.11 发布线、core RSA 公钥 accessor、真 ticketer、全量 interop/CI/基准 | **进行中**：P0–P3 完成（适配层+全量 interop+基准/`rustls-024` 基线），并已合入 M8.6/M9；P4 见 `docs/RUSTLS-024.md` |
 
 ## 测试完备性轮（完成 2026-11-05）
 

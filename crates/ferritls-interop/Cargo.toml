@@ -15,19 +15,14 @@ publish = false
 # opt-out 链路（--no-default-features 即可跑全标量路径的互操作矩阵）。
 ferritls-core.workspace = true
 ferritls-rustls.workspace = true
-# ring 作为独立参照实现参与交叉互操作（打破「自握手双方同错也对得上」
-# 的盲区）；interop 不发布，dev-deps 不受白名单约束。
-rustls = { workspace = true, features = ["ring"] }
+# rustls-ring 作为独立参照实现参与交叉互操作（打破「自握手双方同错也
+# 对得上」的盲区）；0.24 不再自带 ring provider。interop 不发布，
+# dev-deps 不受白名单约束。
+rustls = { workspace = true }
+rustls-ring.workspace = true
 criterion = "0.8.2"
-# reqwest 0.12 回归防线（tests/reqwest.rs）：manual-roots-no-provider
-# 链启用内部 __rustls 而不带任何内建 provider——进程默认必须是
-# ferritls（install_default 路径）或显式 use_preconfigured_tls。
-# 与 workspace rustls "0.23" 同线，Cargo 统一为同一实例。
-reqwest = { version = "0.12", default-features = false, features = [
-    "rustls-tls-manual-roots-no-provider",
-    "http2",
-    "blocking",
-] }
+# reqwest 0.12/0.13 仍依赖 rustls ^0.23，0.10/0.24 线不覆盖 reqwest；
+# 该回归测试保留在 0.9/0.23 线（tests/reqwest.rs 仅存在于该分支）。
 
 [features]
 default = ["simd", "tls12"]
@@ -54,6 +49,12 @@ ctor.workspace = true
 openssl = "0.10"
 
 # 全握手基准（含 ring 基线对照；软件路径，不安装后端）。
+# 记录层微基准：握手导出 traffic secret 后直接驱动
+# RecordEncrypter/RecordDecrypter（GCM/ChaCha/CCM/CCM_8）。
+[[bench]]
+name = "records"
+harness = false
+
 [[bench]]
 name = "handshake"
 harness = false

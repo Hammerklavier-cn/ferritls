@@ -138,7 +138,7 @@ fn ring_client_ferritls_server_aes128gcm() {
     cross_handshake(
         ring_pinned(s),
         ferritls_pinned(s, ferritls_rustls::kx::X25519_GROUP),
-        s.suite(),
+        s.common.suite,
     );
 }
 
@@ -148,7 +148,7 @@ fn ring_client_ferritls_server_aes256gcm() {
     cross_handshake(
         ring_pinned(s),
         ferritls_pinned(s, ferritls_rustls::kx::X25519_GROUP),
-        s.suite(),
+        s.common.suite,
     );
 }
 
@@ -158,7 +158,7 @@ fn ring_client_ferritls_server_chacha() {
     cross_handshake(
         ring_pinned(s),
         ferritls_pinned(s, ferritls_rustls::kx::X25519_GROUP),
-        s.suite(),
+        s.common.suite,
     );
 }
 
@@ -168,7 +168,7 @@ fn ferritls_client_ring_server_aes128gcm() {
     cross_handshake(
         ferritls_pinned(s, ferritls_rustls::kx::X25519_GROUP),
         ring_pinned(s),
-        s.suite(),
+        s.common.suite,
     );
 }
 
@@ -178,7 +178,7 @@ fn ferritls_client_ring_server_aes256gcm() {
     cross_handshake(
         ferritls_pinned(s, ferritls_rustls::kx::X25519_GROUP),
         ring_pinned(s),
-        s.suite(),
+        s.common.suite,
     );
 }
 
@@ -188,6 +188,6 @@ fn ferritls_client_ring_server_chacha() {
     cross_handshake(
         ferritls_pinned(s, ferritls_rustls::kx::X25519_GROUP),
         ring_pinned(s),
-        s.suite(),
+        s.common.suite,
     );
 }

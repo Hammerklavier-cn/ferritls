@@ -1,7 +1,7 @@
 //! 适配层 API 形状测试（M6/M7）。
 //!
 //! 清单断言防止套件/组清单与文档漂移；provider smoke 覆盖两个出厂
-//! 配置的构成与 `fips()` 语义（认证前恒 false）。
+//! 配置的构成与 `fips()` 语义（认证前恒 `FipsStatus::Unvalidated`）。
 //!
 //! RSA 测试私钥夹具（`tests/data/`）溯源：派生自
 //! `crates/ferritls-interop/tests/certs/rsa_leaf.key.der`（openssl
@@ -43,24 +43,16 @@ fn quic_algorithms_wired_for_three_suites() {
         ),
     ];
     for (suite, key_len) in cases {
-        let quic_alg = suite
-            .tls13()
-            .expect("tls13")
-            .quic
-            .expect("GCM/ChaCha 套件必须接线 QUIC");
+        let quic_alg = suite.quic.expect("GCM/ChaCha 套件必须接线 QUIC");
         assert_eq!(quic_alg.aead_key_len(), key_len);
-        // 规则 3：认证前 fips() 恒 false
-        assert!(!quic_alg.fips());
+        // 规则 3：认证前 fips() 恒 Unvalidated
+        assert_eq!(quic_alg.fips(), rustls::pki_types::FipsStatus::Unvalidated);
     }
     assert!(
         ferritls_rustls::cipher::tls13_aes_128_ccm_sha256()
-            .tls13()
-            .expect("tls13")
             .quic
             .is_none()
             && ferritls_rustls::cipher::tls13_aes_128_ccm_8_sha256()
-                .tls13()
-                .expect("tls13")
                 .quic
                 .is_none(),
         "CCM（含 CCM_8）不参与 QUIC（RFC 9001 §5.1 以 AES-GCM 为强制基准）"
@@ -71,24 +63,24 @@ fn quic_algorithms_wired_for_three_suites() {
 /// 批准套件面），批准模式清单不含 ChaCha/CCM_8。
 #[test]
 fn ccm8_suite_excluded_from_fips_inventory() {
-    let fips: Vec<_> = ferritls_rustls::cipher::fips_tls13_suites();
+    let fips = ferritls_rustls::cipher::fips_tls13_suites();
     assert_eq!(fips.len(), 3, "批准模式 = GCM×2 + CCM");
     assert!(
         fips.iter()
-            .all(|s| s.suite() != rustls::CipherSuite::TLS13_AES_128_CCM_8_SHA256)
+            .all(|s| { s.common.suite != rustls::crypto::CipherSuite::TLS13_AES_128_CCM_8_SHA256 })
     );
 
-    let all: Vec<_> = ferritls_rustls::cipher::all_tls13_suites();
+    let all = ferritls_rustls::cipher::all_tls13_suites();
     assert_eq!(all.len(), 5);
     assert!(
         all.iter()
-            .any(|s| s.suite() == rustls::CipherSuite::TLS13_AES_128_CCM_8_SHA256)
+            .any(|s| { s.common.suite == rustls::crypto::CipherSuite::TLS13_AES_128_CCM_8_SHA256 })
     );
 }
 
 #[test]
 fn kx_group_names_are_stable() {
-    use rustls::NamedGroup;
+    use rustls::crypto::kx::NamedGroup;
     assert_eq!(ferritls_rustls::kx::X25519_GROUP.name(), NamedGroup::X25519);
     assert_eq!(
         ferritls_rustls::kx::SECP256R1_GROUP.name(),
@@ -130,24 +122,33 @@ fn kx_group_names_are_stable() {
 #[test]
 fn default_provider_smoke() {
     let p = ferritls_rustls::default_provider();
-    assert!(!p.fips(), "认证前 fips() 必须为 false");
+    assert_eq!(
+        p.fips(),
+        rustls::pki_types::FipsStatus::Unvalidated,
+        "认证前 fips() 必须为 Unvalidated"
+    );
+    let tls12 = if cfg!(feature = "tls12") { 10 } else { 0 };
+    assert_eq!(p.tls12_cipher_suites.len(), tls12);
     // sm（非 fips）追加 2 个 SM 套件与 curveSM2 组（M9.4）。
     let sm_extra = usize::from(cfg!(all(feature = "sm", not(feature = "fips"))));
-    let expected = if cfg!(feature = "tls12") { 15 } else { 5 } + 2 * sm_extra;
-    assert_eq!(p.cipher_suites.len(), expected);
+    assert_eq!(p.tls13_cipher_suites.len(), 5 + 2 * sm_extra);
     assert_eq!(p.kx_groups.len(), 7 + sm_extra);
 }
 
 #[test]
 fn fips_mode_provider_smoke() {
     let p = ferritls_rustls::fips_mode_provider();
-    // 批准模式也必须为 false：批准模式 ≠ 已认证。
-    assert!(!p.fips());
-    let expected = if cfg!(feature = "tls12") { 9 } else { 3 };
+    // 批准模式也必须为 Unvalidated：批准模式 ≠ 已认证。
+    assert_eq!(p.fips(), rustls::pki_types::FipsStatus::Unvalidated);
     assert_eq!(
-        p.cipher_suites.len(),
-        expected,
+        p.tls13_cipher_suites.len(),
+        3,
         "批准模式无 ChaCha20-Poly1305"
+    );
+    assert_eq!(
+        p.tls12_cipher_suites.len(),
+        if cfg!(feature = "tls12") { 6 } else { 0 },
+        "批准模式 TLS 1.2 批准子集（GCM×4 + CCM M=16×2）"
     );
     assert_eq!(
         p.kx_groups.len(),
@@ -161,7 +162,7 @@ fn fips_mode_provider_smoke() {
 #[cfg(feature = "tls12")]
 #[test]
 fn tls12_suite_inventory_and_provider_assembly() {
-    use rustls::CipherSuite;
+    use rustls::crypto::CipherSuite;
 
     let all = ferritls_rustls::tls12::all_tls12_suites();
     assert_eq!(all.len(), 10);
@@ -183,7 +184,7 @@ fn tls12_suite_inventory_and_provider_assembly() {
             "TLS12_SUITE_NAMES missing {name}"
         );
         assert!(
-            all.iter().any(|s| u16::from(s.suite()) == id),
+            all.iter().any(|s| u16::from(s.common.suite) == id),
             "suite list missing {name} (0x{id:04x})"
         );
     }
@@ -196,30 +197,29 @@ fn tls12_suite_inventory_and_provider_assembly() {
         CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8,
     ] {
         assert!(
-            fips.iter().all(|s| s.suite() != excluded),
+            fips.iter().all(|s| s.common.suite != excluded),
             "批准子集不得含 {excluded:?}"
         );
         assert!(
-            all.iter().any(|s| s.suite() == excluded),
+            all.iter().any(|s| s.common.suite == excluded),
             "默认面必须含 {excluded:?}"
         );
     }
 
     let def = ferritls_rustls::default_provider();
-    let sm_extra = usize::from(cfg!(all(feature = "sm", not(feature = "fips"))));
-    assert_eq!(def.cipher_suites.len(), 15 + 2 * sm_extra);
+    assert_eq!(def.tls12_cipher_suites.len(), 10);
     let fips_p = ferritls_rustls::fips_mode_provider();
-    assert_eq!(fips_p.cipher_suites.len(), 9);
+    assert_eq!(fips_p.tls12_cipher_suites.len(), 6);
     assert!(
-        def.cipher_suites
+        def.tls12_cipher_suites
             .iter()
-            .any(|s| s.suite() == CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM)
+            .any(|s| s.common.suite == CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM)
     );
     assert!(
         fips_p
-            .cipher_suites
+            .tls12_cipher_suites
             .iter()
-            .any(|s| s.suite() == CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM)
+            .any(|s| s.common.suite == CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM)
     );
 }
 
@@ -227,7 +227,7 @@ fn tls12_suite_inventory_and_provider_assembly() {
 /// X25519MLKEM768 / 纯 ML-KEM（否则协商层会选到无 TLS 1.2 语义的组）。
 #[test]
 fn pq_kx_groups_are_tls13_only() {
-    use rustls::ProtocolVersion;
+    use rustls::enums::ProtocolVersion;
 
     for group in [
         ferritls_rustls::kx::X25519MLKEM768_GROUP,
@@ -236,12 +236,12 @@ fn pq_kx_groups_are_tls13_only() {
         ferritls_rustls::kx::MLKEM1024_GROUP,
     ] {
         assert!(
-            !group.usable_for_version(ProtocolVersion::TLSv1_2),
+            !group.name().usable_for_version(ProtocolVersion::TLSv1_2),
             "{:?} must not be offered for TLS 1.2",
             group.name()
         );
         assert!(
-            group.usable_for_version(ProtocolVersion::TLSv1_3),
+            group.name().usable_for_version(ProtocolVersion::TLSv1_3),
             "{:?} must be offered for TLS 1.3",
             group.name()
         );
@@ -252,7 +252,7 @@ fn pq_kx_groups_are_tls13_only() {
         ferritls_rustls::kx::SECP384R1_GROUP,
     ] {
         assert!(
-            group.usable_for_version(ProtocolVersion::TLSv1_2),
+            group.name().usable_for_version(ProtocolVersion::TLSv1_2),
             "{:?} must be offered for TLS 1.2",
             group.name()
         );
@@ -265,25 +265,29 @@ fn pq_kx_groups_are_tls13_only() {
 /// 该语义的最保守形态）；scheme 差集恰为 ED25519。
 #[test]
 fn verification_tables_shape_and_fips_subset() {
-    use rustls::SignatureScheme;
+    use rustls::crypto::SignatureScheme;
+    use rustls::pki_types::SignatureVerificationAlgorithm;
     use std::ptr;
 
     let def = ferritls_rustls::verify::SUPPORTED_ALGORITHMS;
     let fips = ferritls_rustls::verify::FIPS_SUPPORTED_ALGORITHMS;
+    let def_mapping = def.mapping();
+    let fips_mapping = fips.mapping();
 
-    assert_eq!(def.all.len(), 9, "默认表：ECDSA×2 + Ed25519 + RSA×6");
-    assert_eq!(fips.all.len(), 8, "批准表无 Ed25519");
-    for a in fips.all {
+    assert_eq!(def_mapping.len(), 9, "默认表：ECDSA×2 + Ed25519 + RSA×6");
+    assert_eq!(fips_mapping.len(), 8, "批准表无 Ed25519");
+    let def_algs: Vec<&dyn SignatureVerificationAlgorithm> = def_mapping
+        .iter()
+        .flat_map(|(_, algs)| algs.iter().copied())
+        .collect();
+    for (_, algs) in fips_mapping {
         assert!(
-            def.all.iter().any(|b| ptr::eq(*a, *b)),
+            def_algs.iter().any(|b| ptr::eq(*b, algs[0])),
             "批准表出现默认表之外的 verifier"
         );
     }
 
-    for (mapping, all, what) in [
-        (def.mapping, def.all, "默认表"),
-        (fips.mapping, fips.all, "批准表"),
-    ] {
+    for (mapping, what) in [(def_mapping, "默认表"), (fips_mapping, "批准表")] {
         let mut schemes: Vec<u16> = mapping.iter().map(|(s, _)| u16::from(*s)).collect();
         schemes.sort_unstable();
         schemes.dedup();
@@ -294,15 +298,11 @@ fn verification_tables_shape_and_fips_subset() {
                 1,
                 "{what} {scheme:?} 映射必须单算法（TLS 1.3 首项语义的最保守形态）"
             );
-            assert!(
-                all.iter().any(|b| ptr::eq(algs[0], *b)),
-                "{what} {scheme:?} 映射的 verifier 不在本表 all 中"
-            );
         }
     }
 
-    let def_schemes: Vec<u16> = def.mapping.iter().map(|(s, _)| u16::from(*s)).collect();
-    let fips_schemes: Vec<u16> = fips.mapping.iter().map(|(s, _)| u16::from(*s)).collect();
+    let def_schemes: Vec<u16> = def_mapping.iter().map(|(s, _)| u16::from(*s)).collect();
+    let fips_schemes: Vec<u16> = fips_mapping.iter().map(|(s, _)| u16::from(*s)).collect();
     let diff: Vec<u16> = def_schemes
         .iter()
         .copied()
@@ -332,20 +332,12 @@ fn providers_consume_their_verification_tables() {
     let def_table = ferritls_rustls::verify::SUPPORTED_ALGORITHMS;
 
     assert!(ptr::eq(
-        def.signature_verification_algorithms.all,
-        def_table.all
+        def.signature_verification_algorithms.mapping(),
+        def_table.mapping()
     ));
     assert!(ptr::eq(
-        def.signature_verification_algorithms.mapping,
-        def_table.mapping
-    ));
-    assert!(ptr::eq(
-        fips.signature_verification_algorithms.all,
-        ferritls_rustls::verify::FIPS_SUPPORTED_ALGORITHMS.all
-    ));
-    assert!(ptr::eq(
-        fips.signature_verification_algorithms.mapping,
-        ferritls_rustls::verify::FIPS_SUPPORTED_ALGORITHMS.mapping
+        fips.signature_verification_algorithms.mapping(),
+        ferritls_rustls::verify::FIPS_SUPPORTED_ALGORITHMS.mapping()
     ));
 }
 
@@ -354,11 +346,11 @@ fn providers_consume_their_verification_tables() {
 /// 篡改 share 必须被拒绝（ek 模校验 / 密文长度）。
 #[test]
 fn x25519_mlkem768_roundtrip_and_rejects() {
-    use rustls::crypto::CompletedKeyExchange;
+    use rustls::crypto::kx::CompletedKeyExchange;
     let group = ferritls_rustls::kx::X25519MLKEM768_GROUP;
 
     // 正常往返（complete 消费 Box，负例先行）
-    let client = group.start().expect("client start");
+    let client = group.start().expect("client start").into_single();
     assert_eq!(client.pub_key().len(), 1184 + 32, "客户端 share 形状");
     let server: CompletedKeyExchange = group
         .start_and_complete(client.pub_key())
@@ -371,7 +363,7 @@ fn x25519_mlkem768_roundtrip_and_rejects() {
     assert!(group.start_and_complete(&bad_share).is_err());
 
     // 负例 2：服务端 share 长度错误 → 客户端 complete 拒绝
-    let client2 = group.start().expect("client start 2");
+    let client2 = group.start().expect("client start 2").into_single();
     let server2 = group
         .start_and_complete(client2.pub_key())
         .expect("server 2");
@@ -394,7 +386,7 @@ fn x25519_mlkem768_roundtrip_and_rejects() {
 /// ek/ct 长度不符必须被拒绝（§7.2 封装密钥检查 / 密文长度检查）。
 #[test]
 fn pure_mlkem_groups_roundtrip_and_rejects() {
-    use rustls::crypto::CompletedKeyExchange;
+    use rustls::crypto::kx::CompletedKeyExchange;
 
     let cases = [
         (
@@ -406,7 +398,7 @@ fn pure_mlkem_groups_roundtrip_and_rejects() {
         (ferritls_rustls::kx::MLKEM1024_GROUP, 1568, 1568),
     ];
     for (group, ek_bytes, ct_bytes) in cases {
-        let client = group.start().expect("client start");
+        let client = group.start().expect("client start").into_single();
         assert_eq!(client.pub_key().len(), ek_bytes, "客户端 share = ek");
 
         // 负例 1：客户端 share 长度错误 → 服务端拒绝
@@ -429,7 +421,7 @@ fn pure_mlkem_groups_roundtrip_and_rejects() {
         assert_eq!(server.secret.secret_bytes().len(), 32, "ss = 32 B");
 
         // 负例 3：服务端 share 长度错误 → 客户端 complete 拒绝
-        let client2 = group.start().expect("client start 2");
+        let client2 = group.start().expect("client start 2").into_single();
         let server2 = group
             .start_and_complete(client2.pub_key())
             .expect("server 2");
@@ -455,8 +447,8 @@ fn pure_mlkem_groups_roundtrip_and_rejects() {
 /// 验证（含「同为 ECDSA 但曲线不符」与「空 offer」两种形态）。
 #[test]
 fn choose_scheme_rejects_non_matching_offers() {
-    use rustls::SignatureScheme as S;
-    use rustls::sign::SigningKey;
+    use rustls::crypto::SignatureScheme as S;
+    use rustls::crypto::SigningKey;
 
     let p256 = ferritls_rustls::sign::EcdsaP256Key::new(&[0x11u8; 32]);
     let p384 = ferritls_rustls::sign::EcdsaP384Key::new(&[0x22u8; 48]);
@@ -507,8 +499,8 @@ fn choose_scheme_rejects_non_matching_offers() {
 /// > PSS SHA-512 > PKCS#1 SHA-256 > …），与 offer 顺序无关。
 #[test]
 fn rsa_scheme_selection_follows_preferred_order() {
-    use rustls::SignatureScheme as S;
-    use rustls::sign::SigningKey;
+    use rustls::crypto::SignatureScheme as S;
+    use rustls::crypto::SigningKey;
 
     let rsa = ferritls_rustls::sign::RsaKey::from_pkcs1_der(RSA_PKCS1_DER)
         .expect("PKCS#1 测试私钥必须可装载");
@@ -551,7 +543,7 @@ fn rsa_scheme_selection_follows_preferred_order() {
 /// 的 core `VerifyKey` 验证；消息篡改必须验证失败。
 #[test]
 fn ecdsa_and_ed25519_signers_roundtrip_via_core_verify() {
-    use rustls::sign::SigningKey;
+    use rustls::crypto::SigningKey;
 
     const MSG: &[u8] = b"ferritls adapter sign->core verify roundtrip";
 
@@ -559,11 +551,11 @@ fn ecdsa_and_ed25519_signers_roundtrip_via_core_verify() {
     let seed = [0x11u8; 32];
     let key = ferritls_rustls::sign::EcdsaP256Key::new(&seed);
     let signer = key
-        .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+        .choose_scheme(&[rustls::crypto::SignatureScheme::ECDSA_NISTP256_SHA256])
         .expect("P-256 方案被 offer");
     assert_eq!(
         signer.scheme(),
-        rustls::SignatureScheme::ECDSA_NISTP256_SHA256
+        rustls::crypto::SignatureScheme::ECDSA_NISTP256_SHA256
     );
     let sig = signer.sign(MSG).expect("P-256 签名");
     let core_sk = ferritls_core::sign::ecdsa::p256::SigningKey::from_seed(seed);
@@ -578,11 +570,11 @@ fn ecdsa_and_ed25519_signers_roundtrip_via_core_verify() {
     let seed = [0x22u8; 48];
     let key = ferritls_rustls::sign::EcdsaP384Key::new(&seed);
     let signer = key
-        .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP384_SHA384])
+        .choose_scheme(&[rustls::crypto::SignatureScheme::ECDSA_NISTP384_SHA384])
         .expect("P-384 方案被 offer");
     assert_eq!(
         signer.scheme(),
-        rustls::SignatureScheme::ECDSA_NISTP384_SHA384
+        rustls::crypto::SignatureScheme::ECDSA_NISTP384_SHA384
     );
     let sig = signer.sign(MSG).expect("P-384 签名");
     let core_sk = ferritls_core::sign::ecdsa::p384::SigningKey::from_seed(seed);
@@ -597,9 +589,9 @@ fn ecdsa_and_ed25519_signers_roundtrip_via_core_verify() {
     let seed = [0x33u8; 32];
     let key = ferritls_rustls::sign::Ed25519Key::new(&seed);
     let signer = key
-        .choose_scheme(&[rustls::SignatureScheme::ED25519])
+        .choose_scheme(&[rustls::crypto::SignatureScheme::ED25519])
         .expect("Ed25519 方案被 offer");
-    assert_eq!(signer.scheme(), rustls::SignatureScheme::ED25519);
+    assert_eq!(signer.scheme(), rustls::crypto::SignatureScheme::ED25519);
     let sig = signer.sign(MSG).expect("Ed25519 签名");
     assert_eq!(sig.len(), ferritls_core::sign::ed25519::SIGNATURE_LEN);
     let core_sk = ferritls_core::sign::ed25519::SigningKey::from_seed(seed);
@@ -607,6 +599,74 @@ fn ecdsa_and_ed25519_signers_roundtrip_via_core_verify() {
         .expect("裸公钥");
     vk.verify(MSG, &sig).expect("Ed25519 签名必须验证通过");
     assert!(vk.verify(b"tampered message", &sig).is_err());
+}
+
+/// 从 SPKI 中取出 subjectPublicKey BIT STRING 内容。
+fn spki_bits(spki: &[u8]) -> &[u8] {
+    let (seq, rest) = ferritls_core::der::sequence(spki).expect("SPKI sequence");
+    assert!(rest.is_empty());
+    let (_alg, rest) = ferritls_core::der::sequence(seq).expect("AlgorithmIdentifier");
+    let (bits, rest) = ferritls_core::der::bit_string(rest).expect("subjectPublicKey");
+    assert!(rest.is_empty());
+    bits
+}
+
+/// 0.24 SPKI 契约：四类密钥的 `SigningKey::public_key()` 必须与 core
+/// 公钥逐字节一致（`Credentials::new` 会用它做证书一致性检查）。
+#[test]
+fn public_key_spki_matches_core_all_key_types() {
+    use ferritls_core::sign::{ecdsa, ed25519, rsa};
+    use rustls::crypto::SigningKey;
+
+    // P-256
+    let seed = [0x11u8; 32];
+    let key = ferritls_rustls::sign::EcdsaP256Key::new(&seed);
+    let spki = key.public_key().expect("P-256 SPKI");
+    let core = ecdsa::p256::SigningKey::from_seed(seed);
+    assert_eq!(
+        spki_bits(spki.as_ref()),
+        core.public_key_sec1().expect("SEC1")
+    );
+
+    // P-384
+    let seed = [0x22u8; 48];
+    let key = ferritls_rustls::sign::EcdsaP384Key::new(&seed);
+    let spki = key.public_key().expect("P-384 SPKI");
+    let core = ecdsa::p384::SigningKey::from_seed(seed);
+    assert_eq!(
+        spki_bits(spki.as_ref()),
+        core.public_key_sec1().expect("SEC1")
+    );
+
+    // Ed25519
+    let seed = [0x33u8; 32];
+    let key = ferritls_rustls::sign::Ed25519Key::new(&seed);
+    let spki = key.public_key().expect("Ed25519 SPKI");
+    let core = ed25519::SigningKey::from_seed(seed);
+    assert_eq!(spki_bits(spki.as_ref()), core.public_key());
+
+    // RSA
+    let key =
+        ferritls_rustls::sign::RsaKey::from_pkcs1_der(RSA_PKCS1_DER).expect("PKCS#1 测试私钥");
+    let spki = key.public_key().expect("RSA SPKI");
+    let core = rsa::SigningKey::from_pkcs1_der(RSA_PKCS1_DER).expect("core RSA");
+    assert_eq!(spki_bits(spki.as_ref()), core.public_key_pkcs1_der());
+
+    // KeyProvider 装载路径同样必须带 SPKI（否则 0.24 with_single_cert 拒绝）。
+    let loaded =
+        ferritls_rustls::sign::KeyLoader::from_pkcs8(&p256_pkcs8_der()).expect("P-256 PKCS#8");
+    assert!(loaded.public_key().is_some(), "KeyLoader 必须预计算 SPKI");
+    let loaded = ferritls_rustls::sign::KeyLoader::from_pkcs8(&{
+        let seed: Vec<u8> = (0x40u8..0x60).collect();
+        let mut der = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        der.extend_from_slice(&seed);
+        der
+    })
+    .expect("Ed25519 PKCS#8");
+    assert!(loaded.public_key().is_some(), "KeyLoader 必须预计算 SPKI");
 }
 
 /// 从 PKCS#1 RSAPrivateKey DER 提取 n/e 并重组裸 RSAPublicKey DER
@@ -646,8 +706,8 @@ fn rsa_public_key_der_from_private(pkcs1: &[u8]) -> Vec<u8> {
 /// 256 B）；消息篡改必须验证失败。
 #[test]
 fn rsa_signer_roundtrip_all_schemes_via_core_verify() {
-    use rustls::SignatureScheme as S;
-    use rustls::sign::SigningKey;
+    use rustls::crypto::SignatureScheme as S;
+    use rustls::crypto::SigningKey;
 
     const MSG: &[u8] = b"rsa pss / pkcs1 adapter roundtrip";
     const MODULUS_BYTES: usize = 256; // 2048 位模数
@@ -695,9 +755,9 @@ fn rsa_signer_roundtrip_all_schemes_via_core_verify() {
 
 /// `complete` 错误必须归一为 `PeerMisbehaved::InvalidKeyShare`
 ///（`map_dh_err` 的映射契约）。
-fn assert_invalid_key_share(e: Result<rustls::crypto::SharedSecret, rustls::Error>) {
+fn assert_invalid_key_share(e: Result<rustls::crypto::kx::SharedSecret, rustls::Error>) {
     match e {
-        Err(rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare)) => {}
+        Err(rustls::Error::PeerMisbehaved(rustls::error::PeerMisbehaved::InvalidKeyShare)) => {}
         Err(_) => panic!("必须映射为 PeerMisbehaved::InvalidKeyShare"),
         Ok(_) => panic!("非法对端 share 不得产生共享秘密"),
     }
@@ -709,38 +769,77 @@ fn assert_invalid_key_share(e: Result<rustls::crypto::SharedSecret, rustls::Erro
 #[test]
 fn classic_kx_groups_complete_rejects_invalid_peer_shares() {
     // ---- X25519（32 B 裸 u 坐标）----
-    let a = ferritls_rustls::kx::X25519_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::X25519_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     assert_invalid_key_share(a.complete(&[]));
-    let a = ferritls_rustls::kx::X25519_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::X25519_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     assert_invalid_key_share(a.complete(&[0x01u8; 31]));
-    let a = ferritls_rustls::kx::X25519_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::X25519_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     assert_invalid_key_share(a.complete(&[0x01u8; 33]));
-    let a = ferritls_rustls::kx::X25519_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::X25519_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     // 全零 u 坐标 = 小阶点 → 全零共享秘密必须被拒绝
     assert_invalid_key_share(a.complete(&[0u8; 32]));
 
     // ---- P-256（65 B 未压缩 SEC1：0x04 ‖ X ‖ Y）----
-    let a = ferritls_rustls::kx::SECP256R1_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::SECP256R1_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     assert_invalid_key_share(a.complete(&[]));
-    let a = ferritls_rustls::kx::SECP256R1_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::SECP256R1_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     assert_invalid_key_share(a.complete(&[0x04u8; 64])); // 裸坐标，缺 0x04 前缀
-    let a = ferritls_rustls::kx::SECP256R1_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::SECP256R1_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     assert_invalid_key_share(a.complete(&[0x04u8; 66])); // 长度错
-    let a = ferritls_rustls::kx::SECP256R1_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::SECP256R1_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     // 0x00 前缀 = 无穷远点形态，不在曲线 → 拒绝
     assert_invalid_key_share(a.complete(&[0u8; 65]));
-    let a = ferritls_rustls::kx::SECP256R1_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::SECP256R1_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     // 坐标 ≥ p（0xFF 填充）→ 规范性检查拒绝
     assert_invalid_key_share(a.complete(&[0xffu8; 65]));
 
     // ---- P-384（97 B 未压缩 SEC1）----
-    let a = ferritls_rustls::kx::SECP384R1_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::SECP384R1_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     assert_invalid_key_share(a.complete(&[]));
-    let a = ferritls_rustls::kx::SECP384R1_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::SECP384R1_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     assert_invalid_key_share(a.complete(&[0x04u8; 96])); // 裸坐标，缺前缀
-    let a = ferritls_rustls::kx::SECP384R1_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::SECP384R1_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     assert_invalid_key_share(a.complete(&[0u8; 97]));
-    let a = ferritls_rustls::kx::SECP384R1_GROUP.start().expect("start");
+    let a = ferritls_rustls::kx::SECP384R1_GROUP
+        .start()
+        .expect("start")
+        .into_single();
     assert_invalid_key_share(a.complete(&[0xffu8; 97]));
 }
 
@@ -754,8 +853,8 @@ fn classic_kx_groups_roundtrip_shared_secrets() {
         (ferritls_rustls::kx::SECP384R1_GROUP, 48),
     ];
     for (group, ss_len) in cases {
-        let a = group.start().expect("start a");
-        let b = group.start().expect("start b");
+        let a = group.start().expect("start a").into_single();
+        let b = group.start().expect("start b").into_single();
         assert_eq!(a.pub_key().len(), b.pub_key().len(), "公钥形状一致");
         let a_pk = a.pub_key().to_vec();
         let ss_ab = a.complete(b.pub_key()).expect("a complete");
@@ -798,7 +897,7 @@ fn p256_pkcs8_der() -> Vec<u8> {
 /// 非法 DER（随机字节 / 截断）拒绝。
 #[test]
 fn any_supported_type_pkcs1_fallback_and_rejects() {
-    use rustls::SignatureAlgorithm;
+    use rustls::crypto::SignatureScheme;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer};
 
     // PKCS#8 入口（RSA）
@@ -806,14 +905,20 @@ fn any_supported_type_pkcs1_fallback_and_rejects() {
         PrivatePkcs8KeyDer::from(RSA_PKCS8_DER.to_vec()),
     ))
     .expect("PKCS#8 RSA 必须可装载");
-    assert_eq!(key.algorithm(), SignatureAlgorithm::RSA);
+    assert!(
+        key.choose_scheme(&[SignatureScheme::RSA_PSS_SHA256])
+            .is_some()
+    );
 
     // 裸 PKCS#1 RSA 回退路径（sign.rs any_supported_type 第二分支）
     let key = ferritls_rustls::sign::any_supported_type(&PrivateKeyDer::Pkcs1(
         PrivatePkcs1KeyDer::from(RSA_PKCS1_DER.to_vec()),
     ))
     .expect("裸 PKCS#1 RSA 必须经回退路径装载");
-    assert_eq!(key.algorithm(), SignatureAlgorithm::RSA);
+    assert!(
+        key.choose_scheme(&[SignatureScheme::RSA_PSS_SHA256])
+            .is_some()
+    );
 
     // 随机字节 → Err
     assert!(
@@ -837,21 +942,27 @@ fn any_supported_type_pkcs1_fallback_and_rejects() {
 /// ECDSA key"）。
 #[test]
 fn any_ecdsa_type_accepts_only_ecdsa() {
-    use rustls::SignatureAlgorithm;
+    use rustls::crypto::SignatureScheme;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
     let key = ferritls_rustls::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(
         PrivatePkcs8KeyDer::from(p256_pkcs8_der()),
     ))
     .expect("P-256 PKCS#8 必须可装载");
-    assert_eq!(key.algorithm(), SignatureAlgorithm::ECDSA);
+    assert!(
+        key.choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
+            .is_some()
+    );
 
     // 兜底：同一把 P-256 经通用入口也应装载为 ECDSA
     let key = ferritls_rustls::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
         PrivatePkcs8KeyDer::from(p256_pkcs8_der()),
     ))
     .expect("通用入口同样接受 P-256");
-    assert_eq!(key.algorithm(), SignatureAlgorithm::ECDSA);
+    assert!(
+        key.choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
+            .is_some()
+    );
 
     let err = ferritls_rustls::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(
         PrivatePkcs8KeyDer::from(RSA_PKCS8_DER.to_vec()),
@@ -870,7 +981,7 @@ fn any_ecdsa_type_accepts_only_ecdsa() {
 /// `try_into` 守卫为纵深防御（该校验分支另有显式错误路径）。
 #[test]
 fn key_loader_ed25519_pkcs8_accepts_and_truncated_seed_rejected() {
-    use rustls::SignatureAlgorithm;
+    use rustls::crypto::SignatureScheme;
 
     // 32 字节种子：Ok(Ed25519Key)
     let seed: Vec<u8> = (0x40u8..0x60).collect();
@@ -886,7 +997,7 @@ fn key_loader_ed25519_pkcs8_accepts_and_truncated_seed_rejected() {
     der.extend_from_slice(&seed);
     let key =
         ferritls_rustls::sign::KeyLoader::from_pkcs8(&der).expect("合法 Ed25519 PKCS#8 必须可装载");
-    assert_eq!(key.algorithm(), SignatureAlgorithm::ED25519);
+    assert!(key.choose_scheme(&[SignatureScheme::ED25519]).is_some());
 
     // 种子 32 → 31：Err（der 层长度校验拒绝）
     let mut der31 = vec![
@@ -902,30 +1013,33 @@ fn key_loader_ed25519_pkcs8_accepts_and_truncated_seed_rejected() {
     );
 }
 
-/// `KeyProvider::fips()` 恒 false（规则 3：认证前），且套件清单的
+/// `KeyProvider::fips()` 恒 Unvalidated（规则 3：认证前），且套件清单的
 /// 精确顺序 = 偏好序（与 `TLS13_SUITE_NAMES` 逐项一致；批准模式 =
 /// GCM×2 + CCM，无 ChaCha/CCM_8）。
 #[test]
 fn key_provider_fips_and_exact_suite_ordering() {
-    assert!(
-        !ferritls_rustls::sign::KEY_LOADER.fips(),
-        "KeyProvider::fips() 认证前恒 false"
+    assert_eq!(
+        ferritls_rustls::sign::KEY_LOADER.fips(),
+        rustls::pki_types::FipsStatus::Unvalidated,
+        "KeyProvider::fips() 认证前恒 Unvalidated"
     );
 
-    fn suite_name(s: rustls::SupportedCipherSuite) -> &'static str {
-        match s.suite() {
-            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 => "TLS_AES_128_GCM_SHA256",
-            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384 => "TLS_AES_256_GCM_SHA384",
-            rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => "TLS_CHACHA20_POLY1305_SHA256",
-            rustls::CipherSuite::TLS13_AES_128_CCM_SHA256 => "TLS_AES_128_CCM_SHA256",
-            rustls::CipherSuite::TLS13_AES_128_CCM_8_SHA256 => "TLS_AES_128_CCM_8_SHA256",
+    fn suite_name(s: &rustls::Tls13CipherSuite) -> &'static str {
+        match s.common.suite {
+            rustls::crypto::CipherSuite::TLS13_AES_128_GCM_SHA256 => "TLS_AES_128_GCM_SHA256",
+            rustls::crypto::CipherSuite::TLS13_AES_256_GCM_SHA384 => "TLS_AES_256_GCM_SHA384",
+            rustls::crypto::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => {
+                "TLS_CHACHA20_POLY1305_SHA256"
+            }
+            rustls::crypto::CipherSuite::TLS13_AES_128_CCM_SHA256 => "TLS_AES_128_CCM_SHA256",
+            rustls::crypto::CipherSuite::TLS13_AES_128_CCM_8_SHA256 => "TLS_AES_128_CCM_8_SHA256",
             other => panic!("未知套件 {other:?}"),
         }
     }
 
     let names: Vec<&str> = ferritls_rustls::cipher::all_tls13_suites()
-        .into_iter()
-        .map(suite_name)
+        .iter()
+        .map(|s| suite_name(s))
         .collect();
     assert_eq!(
         names,
@@ -934,8 +1048,8 @@ fn key_provider_fips_and_exact_suite_ordering() {
     );
 
     let fips: Vec<&str> = ferritls_rustls::cipher::fips_tls13_suites()
-        .into_iter()
-        .map(suite_name)
+        .iter()
+        .map(|s| suite_name(s))
         .collect();
     assert_eq!(
         fips,
@@ -953,16 +1067,17 @@ fn key_provider_fips_and_exact_suite_ordering() {
 #[cfg(feature = "sm")]
 #[test]
 fn sm_inventory_and_gating() {
-    use rustls::{CipherSuite, NamedGroup, SignatureScheme};
+    use rustls::crypto::kx::NamedGroup;
+    use rustls::crypto::{CipherSuite, SignatureScheme};
 
     assert_eq!(ferritls_rustls::sm::SM_SUITE_NAMES.len(), 2);
     let suites = ferritls_rustls::sm::sm_tls13_suites();
     assert_eq!(suites.len(), 2);
-    assert_eq!(u16::from(suites[0].suite()), 0x00C6);
-    assert_eq!(u16::from(suites[1].suite()), 0x00C7);
+    assert_eq!(u16::from(suites[0].common.suite), 0x00C6);
+    assert_eq!(u16::from(suites[1].common.suite), 0x00C7);
     assert_eq!(
         ferritls_rustls::sm::CURVESM2_GROUP.name(),
-        NamedGroup::Unknown(0x0029)
+        NamedGroup(0x0029)
     );
     assert_eq!(u16::from(ferritls_rustls::sm::SM2SIG_SM3), 0x0708);
 
@@ -972,74 +1087,66 @@ fn sm_inventory_and_gating() {
         // 默认 provider：SM 套件在末尾、curveSM2 在组清单、0x0708 在
         // scheme 映射。
         assert!(
-            def.cipher_suites
+            def.tls13_cipher_suites
                 .iter()
-                .any(|s| s.suite() == CipherSuite::Unknown(0x00C6))
+                .any(|s| s.common.suite == CipherSuite(0x00C6))
         );
         assert!(
-            def.cipher_suites
+            def.tls13_cipher_suites
                 .iter()
-                .any(|s| s.suite() == CipherSuite::Unknown(0x00C7))
+                .any(|s| s.common.suite == CipherSuite(0x00C7))
         );
         assert_eq!(
-            u16::from(def.cipher_suites.last().unwrap().suite()),
+            u16::from(def.tls13_cipher_suites.last().unwrap().common.suite),
             0x00C7,
             "SM 套件在偏好序末尾"
         );
-        assert!(
-            def.kx_groups
-                .iter()
-                .any(|g| g.name() == NamedGroup::Unknown(0x0029))
-        );
+        assert!(def.kx_groups.iter().any(|g| g.name() == NamedGroup(0x0029)));
         assert!(
             def.signature_verification_algorithms
-                .mapping
+                .mapping()
                 .iter()
-                .any(|(s, _)| *s == SignatureScheme::Unknown(0x0708))
+                .any(|(s, _)| *s == SignatureScheme(0x0708))
         );
     } else {
         // fips 构建：双门控生效，默认 provider 亦不含 SM。
         assert!(
-            def.cipher_suites
+            def.tls13_cipher_suites
                 .iter()
-                .all(|s| u16::from(s.suite()) != 0x00C6)
+                .all(|s| u16::from(s.common.suite) != 0x00C6)
         );
         assert!(
-            def.cipher_suites
+            def.tls13_cipher_suites
                 .iter()
-                .all(|s| u16::from(s.suite()) != 0x00C7)
+                .all(|s| u16::from(s.common.suite) != 0x00C7)
         );
-        assert!(
-            def.kx_groups
-                .iter()
-                .all(|g| g.name() != NamedGroup::Unknown(0x0029))
-        );
+        assert!(def.kx_groups.iter().all(|g| g.name() != NamedGroup(0x0029)));
     }
     // 批准模式 provider 永不 SM（独立 FIPS 清单 = 策略过滤）。
     assert!(
-        fips.cipher_suites
+        fips.tls13_cipher_suites
             .iter()
-            .all(|s| u16::from(s.suite()) != 0x00C6)
+            .all(|s| u16::from(s.common.suite) != 0x00C6)
     );
     assert!(
-        fips.cipher_suites
+        fips.tls13_cipher_suites
             .iter()
-            .all(|s| u16::from(s.suite()) != 0x00C7)
+            .all(|s| u16::from(s.common.suite) != 0x00C7)
     );
     assert!(
         fips.kx_groups
             .iter()
-            .all(|g| g.name() != NamedGroup::Unknown(0x0029))
+            .all(|g| g.name() != NamedGroup(0x0029))
     );
     assert!(
         fips.signature_verification_algorithms
-            .mapping
+            .mapping()
             .iter()
-            .all(|(s, _)| *s != SignatureScheme::Unknown(0x0708))
+            .all(|(s, _)| *s != SignatureScheme(0x0708))
     );
-    // SM 套件 fips() 恒 false。
+    // SM 套件 fips() 恒 Unvalidated。
     for s in &suites {
-        assert!(!s.fips());
+        assert_eq!(s.fips(), rustls::pki_types::FipsStatus::Unvalidated);
     }
 }
 
@@ -1048,31 +1155,34 @@ fn sm_inventory_and_gating() {
 #[cfg(all(feature = "sm", not(feature = "fips")))]
 #[test]
 fn sm_provider_is_strict() {
-    use rustls::{CipherSuite, NamedGroup, SignatureScheme};
+    use rustls::crypto::kx::NamedGroup;
+    use rustls::crypto::{CipherSuite, SignatureScheme};
 
     let p = ferritls_rustls::sm_provider();
-    assert!(!p.fips());
-    assert_eq!(p.cipher_suites.len(), 2);
-    assert_eq!(u16::from(p.cipher_suites[0].suite()), 0x00C6);
-    assert_eq!(u16::from(p.cipher_suites[1].suite()), 0x00C7);
+    assert_eq!(p.fips(), rustls::pki_types::FipsStatus::Unvalidated);
+    assert_eq!(p.tls13_cipher_suites.len(), 2);
+    assert_eq!(u16::from(p.tls13_cipher_suites[0].common.suite), 0x00C6);
+    assert_eq!(u16::from(p.tls13_cipher_suites[1].common.suite), 0x00C7);
     assert_eq!(p.kx_groups.len(), 1);
-    assert_eq!(p.kx_groups[0].name(), NamedGroup::Unknown(0x0029));
-    assert_eq!(p.signature_verification_algorithms.all.len(), 1);
-    assert_eq!(p.signature_verification_algorithms.mapping.len(), 1);
+    assert_eq!(p.kx_groups[0].name(), NamedGroup(0x0029));
+    assert_eq!(p.signature_verification_algorithms.mapping().len(), 1);
     assert_eq!(
-        p.signature_verification_algorithms.mapping[0].0,
-        SignatureScheme::Unknown(0x0708)
+        p.signature_verification_algorithms.mapping()[0].0,
+        SignatureScheme(0x0708)
     );
-    assert_eq!(p.signature_verification_algorithms.mapping[0].1.len(), 1);
+    assert_eq!(p.signature_verification_algorithms.mapping()[0].1.len(), 1);
     // 严格 provider 的 key provider 拒绝非 SM2 密钥（类型层面已由
     // interop 配置期测试覆盖）；这里钉住 fips 口径。
-    assert!(!p.key_provider.fips());
+    assert_eq!(
+        p.key_provider.fips(),
+        rustls::pki_types::FipsStatus::Unvalidated
+    );
     // 默认 provider 仍保留混合面（SM 套件只是追加）。
     let def = ferritls_rustls::default_provider();
-    assert!(def.cipher_suites.len() > p.cipher_suites.len());
+    assert!(def.tls13_cipher_suites.len() > p.tls13_cipher_suites.len());
     assert!(
-        def.cipher_suites
+        def.tls13_cipher_suites
             .iter()
-            .any(|s| s.suite() == CipherSuite::Unknown(0x00C6))
+            .any(|s| s.common.suite == CipherSuite(0x00C6))
     );
 }

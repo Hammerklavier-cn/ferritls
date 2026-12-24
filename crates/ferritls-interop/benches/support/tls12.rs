@@ -12,17 +12,20 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use criterion::{BatchSize, Criterion, Throughput};
+use rustls::Tls12CipherSuite;
+use rustls::crypto::CipherSuite;
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::cipher::{
-    AeadKey, InboundOpaqueMessage, OutboundChunks, OutboundPlainMessage, Tls12AeadAlgorithm,
+    AeadKey, EncodableVersion, InboundOpaque, OutboundPlain, Record, RecordDecrypter,
+    RecordEncrypter, Tls12AeadAlgorithm,
 };
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{
-    ClientConfig, ContentType, NamedGroup, ProtocolVersion, ServerConfig, SupportedCipherSuite,
-};
+use rustls::enums::{ContentType, ProtocolVersion};
+use rustls::pki_types::ServerName;
 
-use super::{AcceptAll, SERVER_CERT_PEM, SERVER_KEY_PEM, pipe_pair};
+use super::{
+    AcceptAll, SERVER_CERT_PEM, SERVER_KEY_PEM, client_config, full_handshake,
+    full_handshake_conns, server_config,
+};
 
 /// xorshift32 填充（与 perf.rs 同式；内容无密码学意义）。
 fn fill_pseudo(buf: &mut [u8]) {
@@ -37,7 +40,7 @@ fn fill_pseudo(buf: &mut [u8]) {
 
 /// 记录层用例：(名称, 套件访问器)。覆盖三种记录形态（EIV-GCM、
 /// EIV-CCM、ChaCha IV⊕seq）× 两种密钥长度 × M=16/8。
-type RecordCase = (&'static str, fn() -> SupportedCipherSuite);
+type RecordCase = (&'static str, fn() -> &'static Tls12CipherSuite);
 
 fn record_cases() -> Vec<RecordCase> {
     use ferritls_rustls::tls12::{
@@ -55,11 +58,12 @@ fn record_cases() -> Vec<RecordCase> {
     ]
 }
 
-fn aead_of(suite: SupportedCipherSuite) -> &'static dyn Tls12AeadAlgorithm {
-    match suite {
-        SupportedCipherSuite::Tls12(suite) => suite.aead_alg,
-        _ => panic!("expected a TLS 1.2 suite"),
-    }
+fn record_for(payload: OutboundPlain<'_>) -> Record<OutboundPlain<'_>> {
+    Record::new(
+        ContentType::ApplicationData,
+        EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+        payload,
+    )
 }
 
 /// 记录层 seal/open 吞吐（1350 B 典型记录 + 16 KiB 满记录）。
@@ -70,7 +74,7 @@ pub fn bench_records(c: &mut Criterion, group_name: &str) {
     fill_pseudo(&mut key);
 
     for (case_name, suite_fn) in record_cases() {
-        let aead = aead_of(suite_fn());
+        let aead: &'static dyn Tls12AeadAlgorithm = suite_fn().aead_alg;
         let shape = aead.key_block_shape();
         let mut iv = vec![0u8; shape.fixed_iv_len];
         fill_pseudo(&mut iv);
@@ -86,27 +90,19 @@ pub fn bench_records(c: &mut Criterion, group_name: &str) {
 
             // 模板记录（seq=0）：解密腿的输入与正确性锚点。
             let chunks = [pt.as_slice()];
-            let template = enc
-                .encrypt(
-                    OutboundPlainMessage {
-                        typ: ContentType::ApplicationData,
-                        version: ProtocolVersion::TLSv1_2,
-                        payload: OutboundChunks::new(&chunks),
-                    },
-                    0,
-                )
-                .expect("bench setup: encrypt")
-                .payload
-                .as_ref()
-                .to_vec();
+            let mut wire = Vec::new();
+            enc.encrypt(record_for(OutboundPlain::new(&chunks)), 0, &mut wire)
+                .expect("bench setup: encrypt");
+            // 解密接口收负载（不含 5 字节 wire header）。
+            let template = wire[5..].to_vec();
             {
                 let mut buf = template.clone();
-                let msg = InboundOpaqueMessage::new(
+                let rec = Record::new(
                     ContentType::ApplicationData,
-                    ProtocolVersion::TLSv1_2,
-                    &mut buf,
+                    EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+                    InboundOpaque(&mut buf),
                 );
-                let plain = dec.decrypt(msg, 0).expect("bench setup: decrypt");
+                let plain = dec.decrypt(rec, 0).expect("bench setup: decrypt");
                 assert_eq!(
                     plain.payload,
                     pt.as_slice(),
@@ -121,12 +117,9 @@ pub fn bench_records(c: &mut Criterion, group_name: &str) {
                     let s = seq.get();
                     seq.set(s.wrapping_add(1));
                     let chunks = [pt.as_slice()];
-                    let msg = OutboundPlainMessage {
-                        typ: ContentType::ApplicationData,
-                        version: ProtocolVersion::TLSv1_2,
-                        payload: OutboundChunks::new(&chunks),
-                    };
-                    let out = enc.encrypt(msg, s).expect("seal");
+                    let mut out = Vec::new();
+                    enc.encrypt(record_for(OutboundPlain::new(&chunks)), s, &mut out)
+                        .expect("seal");
                     std::hint::black_box(out);
                 })
             });
@@ -134,12 +127,12 @@ pub fn bench_records(c: &mut Criterion, group_name: &str) {
                 b.iter_batched(
                     || template.clone(),
                     |mut buf| {
-                        let msg = InboundOpaqueMessage::new(
+                        let rec = Record::new(
                             ContentType::ApplicationData,
-                            ProtocolVersion::TLSv1_2,
-                            &mut buf,
+                            EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+                            InboundOpaque(&mut buf),
                         );
-                        let plain = dec.decrypt(msg, 0).expect("open");
+                        let plain = dec.decrypt(rec, 0).expect("open");
                         std::hint::black_box(plain.payload);
                     },
                     BatchSize::SmallInput,
@@ -151,133 +144,68 @@ pub fn bench_records(c: &mut Criterion, group_name: &str) {
     group.finish();
 }
 
-/// TLS 1.2-only 配置（版本面钉到 TLS 1.2，套件/组由 provider 钉扎）。
-///
-/// **会话恢复必须双侧禁用**：rustls 默认带客户端/服务端会话缓存，
-/// TLS 1.2 的 session ID 在 ServerHello 内交付——不禁用时第二次迭代
-/// 起全部走恢复握手（无 ECDHE/签名），基准测到的不是全握手。
-/// （TLS 1.3 的 ticket 在握手后交付、duplex 驱动先退出，故 `handshake`
-/// 基准不受此影响——两种版本的恢复语义差异在此显式对齐。）
-fn server_config(provider: CryptoProvider) -> ServerConfig {
-    let certs = vec![CertificateDer::from_pem_slice(SERVER_CERT_PEM.as_bytes()).expect("cert")];
-    let key = PrivateKeyDer::from_pem_slice(SERVER_KEY_PEM.as_bytes()).expect("key");
-    let mut cfg = ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS12])
-        .expect("TLS 1.2 versions")
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .expect("server cert");
+/// TLS 1.2-only 配置（版本面钉到 TLS 1.2：清空 provider 的 TLS 1.3
+/// 套件列表）。会话恢复必须双侧禁用：TLS 1.2 的 session ID 在
+/// ServerHello 内交付，不禁用时第二次迭代起全部走恢复握手（无
+/// ECDHE/签名），基准测到的不是全握手。
+fn tls12_server_config(provider: CryptoProvider) -> rustls::ServerConfig {
+    let provider = CryptoProvider {
+        tls13_cipher_suites: std::borrow::Cow::Borrowed(&[]),
+        ..provider
+    };
+    let mut cfg = server_config(provider);
     cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     cfg
 }
 
-fn client_config(provider: CryptoProvider) -> ClientConfig {
-    let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS12])
-        .expect("TLS 1.2 versions")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAll))
-        .with_no_client_auth();
+fn tls12_client_config(provider: CryptoProvider) -> rustls::ClientConfig {
+    let provider = CryptoProvider {
+        tls13_cipher_suites: std::borrow::Cow::Borrowed(&[]),
+        ..provider
+    };
+    let mut cfg = client_config(provider);
     cfg.resumption = rustls::client::Resumption::disabled();
     cfg
 }
 
-fn ferritls_pinned(suite: SupportedCipherSuite, group: NamedGroup) -> CryptoProvider {
+fn ferritls_pinned(
+    suite: &'static Tls12CipherSuite,
+    group: rustls::crypto::kx::NamedGroup,
+) -> CryptoProvider {
     let base = ferritls_rustls::default_provider();
-    let kx = base
+    pin_provider(base, suite, group)
+}
+
+fn ring_pinned(
+    suite: &'static Tls12CipherSuite,
+    group: rustls::crypto::kx::NamedGroup,
+) -> CryptoProvider {
+    pin_provider(rustls_ring::DEFAULT_PROVIDER.clone(), suite, group)
+}
+
+fn pin_provider(
+    base: CryptoProvider,
+    suite: &'static Tls12CipherSuite,
+    group: rustls::crypto::kx::NamedGroup,
+) -> CryptoProvider {
+    let kx: Vec<_> = base
         .kx_groups
-        .into_iter()
-        .find(|g| g.name() == group)
-        .expect("group offered by ferritls");
+        .iter()
+        .copied()
+        .filter(|g| g.name() == group)
+        .collect();
+    assert_eq!(kx.len(), 1, "group pinning");
     CryptoProvider {
-        cipher_suites: vec![suite],
-        kx_groups: vec![kx],
+        tls12_cipher_suites: std::borrow::Cow::Owned(vec![suite]),
+        tls13_cipher_suites: std::borrow::Cow::Borrowed(&[]),
+        kx_groups: std::borrow::Cow::Owned(kx),
         ..base
     }
 }
 
-fn ring_pinned(suite: SupportedCipherSuite, group: NamedGroup) -> CryptoProvider {
-    let base = rustls::crypto::ring::default_provider();
-    let kx = base
-        .kx_groups
-        .into_iter()
-        .find(|g| g.name() == group)
-        .expect("group offered by ring");
-    CryptoProvider {
-        cipher_suites: vec![suite],
-        kx_groups: vec![kx],
-        ..base
-    }
-}
-
-/// 驱动一次完整握手至双方均退出 handshaking，返回客户端协商结果
-/// （套件 + 版本）——基准有效性断言用（钉扎必须真正生效）。
-/// `verify_data` 为 true 时追加一次 ping-pong（仅 setup 用；计时迭代
-/// 只测握手本身，与 TLS 1.3 `handshake` 基准同口径）。
-fn full_handshake_checked(
-    client_cfg: &Arc<ClientConfig>,
-    server_cfg: &Arc<ServerConfig>,
-    name: &ServerName<'static>,
-    verify_data: bool,
-) -> (rustls::CipherSuite, ProtocolVersion) {
-    use std::io::{ErrorKind, Read, Write};
-
-    let mut client =
-        rustls::ClientConnection::new(Arc::clone(client_cfg), name.clone()).expect("client conn");
-    let mut server = rustls::ServerConnection::new(Arc::clone(server_cfg)).expect("server conn");
-    let (mut c_io, mut s_io) = pipe_pair();
-
-    while client.is_handshaking() || server.is_handshaking() {
-        let mut progress = false;
-        if client.is_handshaking() {
-            match client.complete_io(&mut c_io) {
-                Ok(_) => progress = true,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) => panic!("client io: {e}"),
-            }
-        }
-        if server.is_handshaking() {
-            match server.complete_io(&mut s_io) {
-                Ok(_) => progress = true,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) => panic!("server io: {e}"),
-            }
-        }
-        assert!(
-            progress || (!client.is_handshaking() && !server.is_handshaking()),
-            "handshake stalled"
-        );
-    }
-    let suite = client
-        .negotiated_cipher_suite()
-        .expect("negotiated suite")
-        .suite();
-    let version = client.protocol_version().expect("negotiated version");
-
-    if verify_data {
-        // 握手后真实数据往返：连接必须真正可用（每案例 setup 一次）。
-        client.writer().write_all(b"ping").expect("setup write");
-        while client.wants_write() {
-            client.complete_io(&mut c_io).expect("setup flush");
-        }
-        let mut buf = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match server.reader().read(&mut buf[got..]) {
-                Ok(0) => panic!("setup eof"),
-                Ok(n) => got += n,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    server.complete_io(&mut s_io).expect("setup server io");
-                }
-                Err(e) => panic!("setup read: {e}"),
-            }
-        }
-        assert_eq!(&buf, b"ping");
-    }
-    (suite, version)
-}
-
-/// TLS 1.2 内存全握手（与 TLS 1.3 `handshake` 同法：duplex 管道驱动）。
+/// TLS 1.2 内存全握手（与 TLS 1.3 `handshake` 同法：sans-I/O 方向
+/// 缓冲驱动）——setup 用 `full_handshake_conns` 校验钉扎真正生效，
+/// 计时迭代只测握手本身。
 pub fn bench_handshake(c: &mut Criterion, group_name: &str) {
     use ferritls_rustls::tls12::{
         tls12_ecdhe_ecdsa_with_aes_128_ccm, tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256,
@@ -294,44 +222,63 @@ pub fn bench_handshake(c: &mut Criterion, group_name: &str) {
             "ferritls-x25519-gcm128",
             ferritls_pinned(
                 tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
-                NamedGroup::X25519,
+                rustls::crypto::kx::NamedGroup::X25519,
             ),
         ),
         (
             "ferritls-p256-gcm128",
             ferritls_pinned(
                 tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
-                NamedGroup::secp256r1,
+                rustls::crypto::kx::NamedGroup::secp256r1,
             ),
         ),
         (
             "ferritls-x25519-ccm128",
-            ferritls_pinned(tls12_ecdhe_ecdsa_with_aes_128_ccm(), NamedGroup::X25519),
+            ferritls_pinned(
+                tls12_ecdhe_ecdsa_with_aes_128_ccm(),
+                rustls::crypto::kx::NamedGroup::X25519,
+            ),
         ),
         (
             "ring-baseline-x25519-gcm128",
             ring_pinned(
-                rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                NamedGroup::X25519,
+                rustls_ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                rustls::crypto::kx::NamedGroup::X25519,
             ),
         ),
     ];
 
     for (case_name, provider) in cases {
-        let expect_suite = provider.cipher_suites[0].suite();
-        let server_cfg = Arc::new(server_config(provider.clone()));
-        let client_cfg = Arc::new(client_config(provider));
-        let (suite, version) = full_handshake_checked(&client_cfg, &server_cfg, &name, true);
+        let expect_suite = provider.tls12_cipher_suites[0].common.suite;
+        let server_cfg = Arc::new(tls12_server_config(provider.clone()));
+        let client_cfg = Arc::new(tls12_client_config(provider));
+        let (client, _server) = full_handshake_conns(&client_cfg, &server_cfg, &name);
         assert_eq!(
-            version,
-            ProtocolVersion::TLSv1_2,
+            client.protocol_version(),
+            Some(ProtocolVersion::TLSv1_2),
             "{case_name}: version pin"
         );
-        assert_eq!(suite, expect_suite, "{case_name}: suite pin");
+        assert_eq!(
+            client.negotiated_cipher_suite().expect("suite").suite(),
+            expect_suite,
+            "{case_name}: suite pin"
+        );
+
         group.bench_function(case_name, |b| {
-            b.iter(|| full_handshake_checked(&client_cfg, &server_cfg, &name, false))
+            b.iter(|| full_handshake(&client_cfg, &server_cfg, &name))
         });
     }
 
     group.finish();
+}
+
+// 保持与旧测量面相同的导入面（证书常量仅用于编译期链接检查）。
+#[allow(dead_code)]
+fn _assert_consts() {
+    let _ = CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
+    let _ = SERVER_CERT_PEM;
+    let _ = SERVER_KEY_PEM;
+    let _ = AcceptAll;
+    let _: Option<&dyn RecordDecrypter> = None;
+    let _: Option<&dyn RecordEncrypter> = None;
 }

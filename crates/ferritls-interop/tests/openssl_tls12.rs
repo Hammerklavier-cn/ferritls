@@ -35,15 +35,15 @@ use openssl::ssl::{
     Ssl, SslAcceptor, SslConnector, SslMethod, SslStream, SslVerifyMode, SslVersion,
 };
 use openssl::x509::X509;
+use rustls::Tls12CipherSuite;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConnection, ServerConnection, SupportedCipherSuite};
 
 const CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/certs");
 
 struct Case {
     /// OpenSSL cipher 名称。
     cipher: &'static str,
-    suite: SupportedCipherSuite,
+    suite: &'static Tls12CipherSuite,
     cert: &'static str,
     key: &'static str,
 }
@@ -170,34 +170,6 @@ fn openssl_client(cipher: &str) -> SslConnector {
     builder.build()
 }
 
-fn read_exact_client(conn: &mut ClientConnection, io: &mut TcpStream, buf: &mut [u8]) {
-    let mut got = 0;
-    while got < buf.len() {
-        match conn.reader().read(&mut buf[got..]) {
-            Ok(0) => panic!("client eof"),
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                conn.complete_io(io).expect("drive client");
-            }
-            Err(e) => panic!("client read: {e}"),
-        }
-    }
-}
-
-fn read_exact_server(conn: &mut ServerConnection, io: &mut TcpStream, buf: &mut [u8]) {
-    let mut got = 0;
-    while got < buf.len() {
-        match conn.reader().read(&mut buf[got..]) {
-            Ok(0) => panic!("server eof"),
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                conn.complete_io(io).expect("drive server");
-            }
-            Err(e) => panic!("server read: {e}"),
-        }
-    }
-}
-
 /// ferritls 客户端 → OpenSSL 服务端。
 fn ferritls_client_against_openssl_server(case: &Case) {
     let (cipher, suite, cert, key) = (case.cipher, case.suite, case.cert, case.key);
@@ -234,39 +206,33 @@ fn ferritls_client_against_openssl_server(case: &Case) {
         Ok(negotiated)
     });
 
-    let provider = common::ferritls_pinned(suite, ferritls_rustls::kx::SECP256R1_GROUP);
+    let provider = common::ferritls_pinned_tls12(suite, ferritls_rustls::kx::SECP256R1_GROUP);
     let client_cfg = common::client_config_tls12_only(Arc::new(provider));
-    let mut client = ClientConnection::new(
+    let io = TcpStream::connect(addr).expect("connect");
+    let mut stream = common::TlsStream::connect(
+        io,
         Arc::new(client_cfg),
         ServerName::try_from("localhost".to_string()).expect("server name"),
     )
-    .expect("client conn");
-    let mut io = TcpStream::connect(addr).expect("connect");
-    while client.is_handshaking() {
-        client
-            .complete_io(&mut io)
-            .unwrap_or_else(|e| panic!("{cipher} ferritls client handshake: {e}"));
-    }
+    .unwrap_or_else(|e| panic!("{cipher} ferritls client handshake: {e}"));
     assert_eq!(
-        client.protocol_version(),
-        Some(rustls::ProtocolVersion::TLSv1_2),
+        stream.conn().protocol_version(),
+        Some(rustls::enums::ProtocolVersion::TLSv1_2),
         "{cipher}: ferritls client must stay on TLS 1.2"
     );
     assert_eq!(
-        client
+        stream
+            .conn()
             .negotiated_cipher_suite()
             .expect("negotiated")
             .suite(),
-        suite.suite(),
+        suite.common.suite,
         "{cipher}: ferritls client negotiated suite"
     );
 
-    client.writer().write_all(b"ping").expect("write ping");
-    while client.wants_write() {
-        client.complete_io(&mut io).expect("flush ping");
-    }
+    stream.write_all(b"ping").expect("write ping");
     let mut pong = [0u8; 4];
-    read_exact_client(&mut client, &mut io, &mut pong);
+    stream.read_exact(&mut pong).expect("read pong");
     assert_eq!(&pong, b"pong");
 
     let negotiated = server
@@ -282,7 +248,7 @@ fn ferritls_client_against_openssl_server(case: &Case) {
 /// OpenSSL 客户端 → ferritls 服务端。
 fn openssl_client_against_ferritls_server(case: &Case) {
     let (cipher, suite, cert, key) = (case.cipher, case.suite, case.cert, case.key);
-    let provider = common::ferritls_pinned(suite, ferritls_rustls::kx::SECP256R1_GROUP);
+    let provider = common::ferritls_pinned_tls12(suite, ferritls_rustls::kx::SECP256R1_GROUP);
     let server_cfg = common::server_config_tls12_with_cert(provider, cert, key)
         .unwrap_or_else(|e| panic!("{cipher} ferritls server config: {e}"));
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -290,30 +256,30 @@ fn openssl_client_against_ferritls_server(case: &Case) {
 
     let server = std::thread::spawn(move || -> Result<(), String> {
         let (tcp, _) = listener.accept().map_err(|e| format!("accept: {e}"))?;
-        let mut conn =
-            ServerConnection::new(Arc::new(server_cfg)).map_err(|e| format!("server conn: {e}"))?;
-        let mut io = tcp;
-        while conn.is_handshaking() {
-            conn.complete_io(&mut io)
-                .map_err(|e| format!("ferritls server handshake: {e}"))?;
-        }
+        let mut stream = common::TlsStream::accept(tcp, Arc::new(server_cfg))
+            .map_err(|e| format!("ferritls server handshake: {e}"))?;
         assert_eq!(
-            conn.protocol_version(),
-            Some(rustls::ProtocolVersion::TLSv1_2),
+            stream.conn().protocol_version(),
+            Some(rustls::enums::ProtocolVersion::TLSv1_2),
             "{cipher}: ferritls server must stay on TLS 1.2"
         );
         assert_eq!(
-            conn.negotiated_cipher_suite().expect("negotiated").suite(),
-            suite.suite(),
+            stream
+                .conn()
+                .negotiated_cipher_suite()
+                .expect("negotiated")
+                .suite(),
+            suite.common.suite,
             "{cipher}: ferritls server negotiated suite"
         );
         let mut ping = [0u8; 4];
-        read_exact_server(&mut conn, &mut io, &mut ping);
+        stream
+            .read_exact(&mut ping)
+            .map_err(|e| format!("read ping: {e}"))?;
         assert_eq!(&ping, b"ping");
-        conn.writer().write_all(b"pong").expect("write pong");
-        while conn.wants_write() {
-            conn.complete_io(&mut io).expect("flush pong");
-        }
+        stream
+            .write_all(b"pong")
+            .map_err(|e| format!("write pong: {e}"))?;
         Ok(())
     });
 

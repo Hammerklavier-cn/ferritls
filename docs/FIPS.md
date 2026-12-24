@@ -34,6 +34,11 @@
   `RUSTC_BOOTSTRAP` 与 target-feature 组合一并记录，见 §6.1/§6.5）；
   发布产物与送审产物可复现比对。**边界内任何源码改动都会使证书失效**，
   需重验证或走 CMVP 更新流程（Go 先例：约每年重验证一次）。
+- 0.10.0（rustls 0.24 线）在边界内新增只读
+  `rsa::SigningKey::public_key_pkcs1_der()`：只编码公开的 `n/e`，
+  不参与私钥运算、不接触 CRT 分量；它仍属于边界源码快照变更，随
+  0.10.0 快照重验证。适配层用其生成 SPKI，避免把 DER 公钥编码
+  复制到边界外。
 
 ## 2. 工程要求清单（阶段 A：已完成）
 
@@ -71,7 +76,9 @@ FIPS 140-3（ISO/IEC 19790）对软件模块的核心要求与对应物：
 - SP 800-140Br1 安全策略 → 实验室测试（ISO/IEC 24759）→ 提交 →
   Modules-In-Process → 证书（预期 12–24+ 个月，参考 Go 模块进度）。
 - 证书落地后：在**锁定的快照版本**上引入 `fips-validated` feature，
-  翻转 rustls `fips()` 语义为 `true`；其他版本仍为 `false`。
+  翻转 rustls `fips()` 语义为 `FipsStatus::Certified`；其他版本仍为
+  `FipsStatus::Unvalidated`（0.9/0.23 线的 bool `false` 在 0.10/0.24
+  线对应 `Unvalidated`）。
 - 目标安全等级：Level 1（软件库的现实选择；Go/AWS-LC/wolfCrypt 的
   软件模块均为 L1）。
 - 纯 Rust/无汇编的真实收益：实验室源码审查范围内没有手写汇编需要

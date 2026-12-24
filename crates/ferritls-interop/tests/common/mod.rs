@@ -1,7 +1,13 @@
 //! 互操作测试共享助手（每个集成测试通过 `mod common;` 引入）。
 //!
-//! 仅测试基础设施：证书、AcceptAll 验证器、provider 钉扎、TCP 握手
+//! 仅测试基础设施：证书、AcceptAll 验证器、provider 钉扎、TLS 流式
 //! 驱动、QUIC 内存回环。真正的密码学实现绝不出现在 tests/ 下。
+//!
+//! rustls 0.24 的连接层是 sans-I/O 状态机：握手由
+//! `ClientHandshake`/`ServerHandshake` 驱动，应用数据经
+//! `Connection::read_tls(...).handle_all(...)` / `Connection::write(...)`
+//! 收发。本模块把这两层封装成阻塞式 [`TlsStream`]，测试语义与 0.23
+//! 线的 `StreamOwned` 用法保持一致。
 
 #![allow(dead_code)]
 
@@ -32,14 +38,20 @@ fn install_ni_backends_for_tests() {
 
 pub mod quic;
 
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
+use rustls::client::danger::{
+    HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput,
+};
+use rustls::client::{ClientHandshake, ClientSide};
+use rustls::crypto::{CipherSuite, CryptoProvider, Identity, SignatureScheme, VerifiedIdentity};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{CipherSuite, ClientConfig, ClientConnection, ServerConfig, ServerConnection};
+use rustls::server::{ServerHandshake, ServerSide};
+use rustls::{ClientConfig, Connection, ServerConfig, Tcp, TlsInputBuffer, VecInput};
 
 const SERVER_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgmvMELbMpk80AriRp
@@ -58,81 +70,123 @@ dDAKBggqhkjOPQQDAgNJADBGAiEAxMTCFdG5zEdRC7SiR6BsD1syeb1HqOWu5L4G
 PYooUoQCIQDGzgE0BjOm/J0tYRP/VOq6Ci+thSSUMBBXu3pakHhj+A==
 -----END CERTIFICATE-----";
 
+/// 客户端连接类型（rustls 0.24）。
+pub type ClientConn = Connection<ClientSide, Tcp>;
+
+/// 服务端连接类型（rustls 0.24）。
+pub type ServerConn = Connection<ServerSide, Tcp>;
+
+/// 接受任意服务器证书的验证器（测试惯例）。
+///
+/// 0.24 的 `ServerVerifier` 以 `verify_identity` 取代了
+/// `verify_server_cert`，并要求实现 `hash_config` /
+/// `request_ocsp_response`。
 #[derive(Debug)]
 struct AcceptAll;
 
-impl ServerCertVerifier for AcceptAll {
-    fn verify_server_cert(
+impl ServerVerifier for AcceptAll {
+    fn verify_identity<'a>(
         &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
+        identity: &ServerIdentity<'a, '_>,
+    ) -> Result<VerifiedIdentity<'a>, rustls::Error> {
+        // 证书链未解析、未校验：直接把对端 identity 标记为已接受。
+        Ok(VerifiedIdentity::assertion(identity.identity.clone()))
     }
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        _input: &SignatureVerificationInput<'_>,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
         Ok(HandshakeSignatureValid::assertion())
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        _input: &SignatureVerificationInput<'_>,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
         Ok(HandshakeSignatureValid::assertion())
     }
 
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         vec![
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ED25519,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA256,
         ]
+    }
+
+    fn request_ocsp_response(&self) -> bool {
+        false
+    }
+
+    fn hash_config(&self, h: &mut dyn std::hash::Hasher) {
+        // 本类型无配置；以类型名区分不同 verifier 实现。
+        h.write(std::any::type_name::<Self>().as_bytes());
     }
 }
 
 /// ferritls provider，钉扎到单个 (套件, 组)。
 pub fn ferritls_pinned(
-    suite: rustls::SupportedCipherSuite,
-    group: &'static dyn rustls::crypto::SupportedKxGroup,
+    suite: &'static rustls::Tls13CipherSuite,
+    group: &'static dyn rustls::crypto::kx::SupportedKxGroup,
 ) -> CryptoProvider {
     let base = ferritls_rustls::default_provider();
     CryptoProvider {
-        cipher_suites: vec![suite],
-        kx_groups: vec![group],
+        tls12_cipher_suites: Cow::Borrowed(&[]),
+        tls13_cipher_suites: Cow::Owned(vec![suite]),
+        kx_groups: Cow::Owned(vec![group]),
         ..base
     }
 }
 
-/// ring provider，钉扎到单个套件（组用 ring 全集）。
-pub fn ring_pinned(suite: rustls::SupportedCipherSuite) -> CryptoProvider {
-    let base = rustls::crypto::ring::default_provider();
+/// ring provider，钉扎到单个 TLS 1.3 套件（组用 ring 全集）。
+pub fn ring_pinned(suite: &'static rustls::Tls13CipherSuite) -> CryptoProvider {
+    let base = rustls_ring::DEFAULT_PROVIDER.clone();
     CryptoProvider {
-        cipher_suites: vec![suite],
+        tls13_cipher_suites: Cow::Owned(vec![suite]),
         ..base
     }
+}
+
+/// ferritls provider，钉扎到单个 TLS 1.2 套件与组（TLS 1.3 列表清空）。
+pub fn ferritls_pinned_tls12(
+    suite: &'static rustls::Tls12CipherSuite,
+    group: &'static dyn rustls::crypto::kx::SupportedKxGroup,
+) -> CryptoProvider {
+    let base = ferritls_rustls::default_provider();
+    CryptoProvider {
+        tls12_cipher_suites: Cow::Owned(vec![suite]),
+        tls13_cipher_suites: Cow::Borrowed(&[]),
+        kx_groups: Cow::Owned(vec![group]),
+        ..base
+    }
+}
+
+/// ring provider，钉扎到单个 TLS 1.2 套件（组用 ring 全集）。
+pub fn ring_pinned_tls12(suite: &'static rustls::Tls12CipherSuite) -> CryptoProvider {
+    let base = rustls_ring::DEFAULT_PROVIDER.clone();
+    CryptoProvider {
+        tls12_cipher_suites: Cow::Owned(vec![suite]),
+        tls13_cipher_suites: Cow::Borrowed(&[]),
+        ..base
+    }
+}
+
+/// 服务端身份：本地测试证书（CN=localhost）+ PKCS#8 私钥。
+fn server_identity() -> (Arc<Identity<'static>>, PrivateKeyDer<'static>) {
+    let cert = CertificateDer::from_pem_slice(SERVER_CERT_PEM.as_bytes()).expect("server cert pem");
+    let key = PrivateKeyDer::from_pem_slice(SERVER_KEY_PEM.as_bytes()).expect("server key pem");
+    let identity = Identity::from_cert_chain(vec![cert]).expect("non-empty cert chain");
+    (Arc::new(identity), key)
 }
 
 pub fn server_config(provider: CryptoProvider) -> Result<ServerConfig, Box<dyn std::error::Error>> {
-    let certs: Vec<CertificateDer<'static>> =
-        vec![CertificateDer::from_pem_slice(SERVER_CERT_PEM.as_bytes())?];
-    let key = PrivateKeyDer::from_pem_slice(SERVER_KEY_PEM.as_bytes())?;
-    ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
+    let (identity, key) = server_identity();
+    ServerConfig::builder(Arc::new(provider))
         .with_no_client_auth()
-        .with_single_cert(certs, key)
+        .with_single_cert(identity, key)
         .map_err(|e| format!("server config: {e}").into())
 }
 
@@ -145,46 +199,39 @@ pub fn server_config_with_cert(
 ) -> Result<ServerConfig, Box<dyn std::error::Error>> {
     let certs = vec![cert_from_certs_dir(cert_name)];
     let key = key_from_certs_dir(key_name);
-    ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
+    let identity = Identity::from_cert_chain(certs).expect("non-empty cert chain");
+    ServerConfig::builder(Arc::new(provider))
         .with_no_client_auth()
-        .with_single_cert(certs, key)
+        .with_single_cert(Arc::new(identity), key)
         .map_err(|e| format!("server config: {e}").into())
 }
 
 /// 同 [`server_config_with_cert`]，但版本面钉到 TLS 1.2（webpki 与
-/// OpenSSL 互操作腿用）。
+/// OpenSSL 互操作腿用）：0.24 的版本面由 provider 套件列表决定——
+/// 清空 TLS 1.3 列表即可。
 pub fn server_config_tls12_with_cert(
     provider: CryptoProvider,
     cert_name: &str,
     key_name: &str,
 ) -> Result<ServerConfig, Box<dyn std::error::Error>> {
-    let certs = vec![cert_from_certs_dir(cert_name)];
-    let key = key_from_certs_dir(key_name);
-    ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS12])
-        .expect("provider must offer TLS 1.2")
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| format!("server config: {e}").into())
+    let provider = CryptoProvider {
+        tls13_cipher_suites: Cow::Borrowed(&[]),
+        ..provider
+    };
+    server_config_with_cert(provider, cert_name, key_name)
 }
 
 /// 带客户端认证的服务端配置：客户端证书由调用方提供的验证器校验
-/// （`WebPkiClientVerifier::builder_with_provider(roots, provider)`，
-/// 验证算法面取自 ferritls provider）。
+/// （`WebPkiClientVerifier::builder(roots, provider)`，验证算法面取自
+/// ferritls provider）。
 pub fn server_config_with_client_auth(
     provider: CryptoProvider,
-    verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    verifier: Arc<dyn rustls::server::danger::ClientVerifier>,
 ) -> Result<ServerConfig, Box<dyn std::error::Error>> {
-    let certs: Vec<CertificateDer<'static>> =
-        vec![CertificateDer::from_pem_slice(SERVER_CERT_PEM.as_bytes())?];
-    let key = PrivateKeyDer::from_pem_slice(SERVER_KEY_PEM.as_bytes())?;
-    ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
+    let (identity, key) = server_identity();
+    ServerConfig::builder(Arc::new(provider))
         .with_client_cert_verifier(verifier)
-        .with_single_cert(certs, key)
+        .with_single_cert(identity, key)
         .map_err(|e| format!("server config: {e}").into())
 }
 
@@ -207,43 +254,379 @@ pub fn client_config_with_certs(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> ClientConfig {
-    ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
+    let identity = Arc::new(Identity::from_cert_chain(chain).expect("non-empty client chain"));
+    ClientConfig::builder(Arc::new(provider))
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAll))
-        .with_client_auth_cert(chain, key)
+        .with_client_auth_cert(identity, key)
         .expect("client auth cert")
 }
 
 pub fn client_config(provider: CryptoProvider) -> ClientConfig {
-    ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
+    ClientConfig::builder(Arc::new(provider))
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAll))
+        .with_no_client_auth()
+        .expect("client config")
+}
+
+/// 版本面收窄到 TLS 1.2 的客户端配置：0.24 没有独立的版本选择器，
+/// 协议版本面由 provider 的套件列表决定——清空 TLS 1.3 列表即可。
+/// ferritls 无 TLS 1.2 套件，此类客户端用 rustls-ring 装配。用于钉扎
+/// ferritls 服务端「无任何 TLS 1.2 套件 → 协商层拒绝」的协议版本面。
+pub fn client_config_tls12_only(provider: Arc<CryptoProvider>) -> ClientConfig {
+    try_client_config_tls12_only(provider).expect("TLS 1.2 client config")
+}
+
+/// [`client_config_tls12_only`] 的可失败版本：0.24 的组过滤发生在握手
+/// 阶段（provider 套件列表决定版本面），配置构建本身不会因组不可用
+/// 而失败。保留 `Result` 形状让 PQ 门禁负例可同时容忍两种拒绝面。
+pub fn try_client_config_tls12_only(
+    provider: Arc<CryptoProvider>,
+) -> Result<ClientConfig, rustls::Error> {
+    let base = (*provider).clone();
+    let provider = Arc::new(CryptoProvider {
+        tls13_cipher_suites: Cow::Borrowed(&[]),
+        ..base
+    });
+    ClientConfig::builder(provider)
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAll))
         .with_no_client_auth()
 }
 
-/// 版本面收窄到 TLS 1.2 的客户端配置：provider 必须自带 TLS 1.2 套件。
-/// ferritls 默认 provider（`tls12` feature）与 ring 均可用于该配置；
-/// 跨实现握手测试用 ring，钉扎 TLS 1.2 记录层/PRF 的互操作。
-pub fn client_config_tls12_only(provider: Arc<CryptoProvider>) -> ClientConfig {
-    try_client_config_tls12_only(provider).expect("provider 必须提供 TLS 1.2 套件")
+/// 阻塞式 TLS 流：封装 rustls 0.24 的连接状态机与底层 `TcpStream`。
+///
+/// 握手完成后可像普通 `Read + Write` 一样使用；`conn()` 暴露 rustls
+/// 观察点（协商套件、`handshake_kind`、`peer_identity` 等）。
+pub struct TlsStream<S: rustls::SideData> {
+    conn: Connection<S, Tcp>,
+    io: std::net::TcpStream,
+    input: VecInput,
+    /// 待写往对端的 TLS 记录。
+    out: Vec<u8>,
+    /// 已解密、尚未被上层读走的数据。
+    plain: Vec<u8>,
+    plain_pos: usize,
+    peer_closed: bool,
 }
 
-/// [`client_config_tls12_only`] 的可失败版本：没有 TLS 1.2 可用组时
-/// 由 rustls 在配置构建阶段返回错误，供 PQ 门禁负例区分「配置拒绝」
-/// 与「握手失败」。
-pub fn try_client_config_tls12_only(
-    provider: Arc<CryptoProvider>,
-) -> Result<ClientConfig, rustls::Error> {
-    let builder = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS12])?;
-    Ok(builder
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAll))
-        .with_no_client_auth())
+fn io_err(e: std::io::Error) -> rustls::Error {
+    rustls::Error::General(format!("io: {e}"))
+}
+
+/// 读取更多 TLS 字节；`0` 表示对端关闭。
+fn read_more(input: &mut VecInput, io: &mut std::net::TcpStream) -> Result<usize, rustls::Error> {
+    input.read(io).map_err(io_err)
+}
+
+/// 把 `NeedsInput` 状态推进到下一个握手状态。
+///
+/// 优先消费已缓冲的字节；仅当缓冲数据无法推进时才从套接字读取，
+/// 避免对端在等待本端输出时双向阻塞。
+fn feed_client(
+    mut state: rustls::NeedsInput<ClientSide>,
+    input: &mut VecInput,
+    tls: &mut Vec<u8>,
+    io: &mut std::net::TcpStream,
+) -> Result<ClientHandshake, rustls::Error> {
+    loop {
+        let before = input.slice_mut().len();
+        let next = state.process(input, tls)?;
+        let progressed = input.slice_mut().len() < before;
+        if progressed {
+            return Ok(next);
+        }
+        match next {
+            ClientHandshake::NeedsInput(ni) => {
+                if read_more(input, io)? == 0 {
+                    return Err(rustls::Error::General("eof during client handshake".into()));
+                }
+                state = ni;
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
+/// 同 [`feed_client`]，服务端侧。
+fn feed_server(
+    mut state: rustls::NeedsInput<ServerSide>,
+    input: &mut VecInput,
+    tls: &mut Vec<u8>,
+    io: &mut std::net::TcpStream,
+) -> Result<ServerHandshake, rustls::Error> {
+    loop {
+        let before = input.slice_mut().len();
+        let next = state.process(input, tls)?;
+        let progressed = input.slice_mut().len() < before;
+        if progressed {
+            return Ok(next);
+        }
+        match next {
+            ServerHandshake::NeedsInput(ni) => {
+                if read_more(input, io)? == 0 {
+                    return Err(rustls::Error::General("eof during server handshake".into()));
+                }
+                state = ni;
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
+fn write_pending(io: &mut std::net::TcpStream, out: &mut Vec<u8>) -> std::io::Result<()> {
+    if !out.is_empty() {
+        io.write_all(out)?;
+        out.clear();
+    }
+    Ok(())
+}
+
+impl TlsStream<ClientSide> {
+    /// 建立客户端连接并完成握手。
+    pub fn connect(
+        mut io: std::net::TcpStream,
+        config: Arc<ClientConfig>,
+        name: ServerName<'static>,
+    ) -> Result<Self, rustls::Error> {
+        let mut input = VecInput::default();
+        let mut out = Vec::new();
+        let mut state =
+            ClientHandshake::NeedsInput(config.connect(name).start_handshake(&mut out)?);
+        loop {
+            write_pending(&mut io, &mut out).map_err(io_err)?;
+            let next = match state {
+                ClientHandshake::NeedsInput(ni) => feed_client(ni, &mut input, &mut out, &mut io),
+                ClientHandshake::VerifyServerIdentity(verify) => verify.with_config(&mut out),
+                ClientHandshake::Complete(conn) => {
+                    write_pending(&mut io, &mut out).map_err(io_err)?;
+                    return Ok(Self::new(conn, io, input, out));
+                }
+                _ => Err(rustls::Error::General(
+                    "unsupported client handshake state".into(),
+                )),
+            };
+            match next {
+                Ok(next) => state = next,
+                Err(e) => {
+                    // 错误路径可能已生成 fatal alert：先尽力送出。
+                    let _ = write_pending(&mut io, &mut out);
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+impl TlsStream<ServerSide> {
+    /// 接受服务端连接并完成握手。
+    pub fn accept(
+        mut io: std::net::TcpStream,
+        config: Arc<ServerConfig>,
+    ) -> Result<Self, rustls::Error> {
+        let mut input = VecInput::default();
+        let mut out = Vec::new();
+        let mut state = ServerHandshake::NeedsInput(ServerHandshake::start());
+        loop {
+            write_pending(&mut io, &mut out).map_err(io_err)?;
+            let next = match state {
+                ServerHandshake::NeedsInput(ni) => feed_server(ni, &mut input, &mut out, &mut io),
+                ServerHandshake::Accepted(accepted) => {
+                    accepted.choose_config(config.clone(), &mut out)
+                }
+                ServerHandshake::VerifyClientIdentity(verify) => verify.with_config(&mut out),
+                ServerHandshake::EarlyData(early) => {
+                    let (_data, ni) = early.into_next();
+                    feed_server(ni, &mut input, &mut out, &mut io)
+                }
+                ServerHandshake::Complete(conn) => {
+                    write_pending(&mut io, &mut out).map_err(io_err)?;
+                    return Ok(Self::new(conn, io, input, out));
+                }
+                _ => Err(rustls::Error::General(
+                    "unsupported server handshake state".into(),
+                )),
+            };
+            match next {
+                Ok(next) => state = next,
+                Err(e) => {
+                    // 错误路径（如无公共套件/TLS 1.2 拒绝）的 fatal alert
+                    // 在 `out` 中：必须先送出再关闭套接字。
+                    let _ = write_pending(&mut io, &mut out);
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+impl<S: rustls::SideData> TlsStream<S> {
+    fn new(
+        conn: Connection<S, Tcp>,
+        io: std::net::TcpStream,
+        input: VecInput,
+        out: Vec<u8>,
+    ) -> Self {
+        Self {
+            conn,
+            io,
+            input,
+            out,
+            plain: Vec::new(),
+            plain_pos: 0,
+            peer_closed: false,
+        }
+    }
+
+    /// rustls 连接（观察点）。
+    pub fn conn(&self) -> &Connection<S, Tcp> {
+        &self.conn
+    }
+
+    /// 可变 rustls 连接（握手后观察/导出）。
+    pub fn conn_mut(&mut self) -> &mut Connection<S, Tcp> {
+        &mut self.conn
+    }
+
+    /// 取出底层 rustls 连接（`dangerous_extract_secrets` 等消费式 API）。
+    pub fn into_conn(self) -> Connection<S, Tcp> {
+        self.conn
+    }
+
+    /// 直接访问底层 TCP 流（失败注入测试绕过 rustls 写裸记录）。
+    pub fn raw_stream(&mut self) -> &mut std::net::TcpStream {
+        &mut self.io
+    }
+
+    /// 发送 `close_notify` 并刷新到线路。
+    pub fn send_close_notify(&mut self) -> std::io::Result<()> {
+        self.conn
+            .send_close_notify(&mut self.out)
+            .map_err(std::io::Error::other)?;
+        write_pending(&mut self.io, &mut self.out)
+    }
+
+    fn flush_out(&mut self) -> std::io::Result<()> {
+        write_pending(&mut self.io, &mut self.out)
+    }
+
+    fn fill_plain(&mut self) -> std::io::Result<usize> {
+        loop {
+            if self.plain_pos < self.plain.len() {
+                return Ok(self.plain.len() - self.plain_pos);
+            }
+            self.flush_out()?;
+            self.plain.clear();
+            self.plain_pos = 0;
+
+            // 先消费已缓冲的 TLS 字节：握手最后一读可能把对端的
+            // Finished 与首条应用数据合并在同一 TCP 段中（finish 阶段
+            // 的 `VecInput` 会保留超出握手记录的字节）。若此时直接读
+            // 套接字，应用数据已在内核缓冲之外却永远等不到新字节。
+            let before = self.input.slice_mut().len();
+            if before == 0 {
+                let n = self.input.read(&mut self.io)?;
+                if n == 0 {
+                    self.peer_closed = true;
+                    return Ok(0);
+                }
+            }
+
+            let mut out = std::mem::take(&mut self.out);
+            let state = self
+                .conn
+                .read_tls(&mut self.input, &mut out)
+                .handle_all(&mut self.plain);
+            self.out = out;
+            let state = match state {
+                Ok(state) => state,
+                Err(e) => {
+                    // 错误路径上 rustls 可能已把 fatal alert 追加到
+                    // `out`：先尽力送出，再返回原始错误。
+                    let _ = self.flush_out();
+                    return Err(std::io::Error::other(e));
+                }
+            };
+            self.flush_out()?;
+            if state.peer_has_closed() {
+                self.peer_closed = true;
+            }
+            if !self.plain.is_empty() || self.peer_closed {
+                return Ok(self.plain.len() - self.plain_pos);
+            }
+
+            // 缓冲中的数据不足以组成完整记录：再取更多字节。
+            if self.input.slice_mut().len() == before {
+                let n = self.input.read(&mut self.io)?;
+                if n == 0 {
+                    self.peer_closed = true;
+                    return Ok(0);
+                }
+            }
+        }
+    }
+}
+
+impl<S: rustls::SideData> Read for TlsStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut waits = 0u32;
+        loop {
+            match self.fill_plain() {
+                Ok(0) => return Ok(0),
+                Ok(_) => {
+                    let n = (self.plain.len() - self.plain_pos).min(buf.len());
+                    buf[..n].copy_from_slice(&self.plain[self.plain_pos..self.plain_pos + n]);
+                    self.plain_pos += n;
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    waits += 1;
+                    assert!(waits < 30_000, "timeout waiting for peer data");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl<S: rustls::SideData> Write for TlsStream<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.conn
+            .write(buf.into(), &mut self.out)
+            .map_err(std::io::Error::other)?;
+        self.flush_out()?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_out()
+    }
+}
+
+/// 以一对 TCP 套接字同时完成双侧握手（服务端在独立线程）。
+pub fn establish_pair(
+    server_cfg: ServerConfig,
+    client_cfg: ClientConfig,
+) -> Result<(TlsStream<ServerSide>, TlsStream<ClientSide>), Box<dyn std::error::Error>> {
+    let (server_io, client_io) = tcp_pair();
+    let server = std::thread::spawn(move || TlsStream::accept(server_io, Arc::new(server_cfg)));
+    let client = TlsStream::connect(
+        client_io,
+        Arc::new(client_cfg),
+        ServerName::try_from("localhost".to_string()).expect("server name"),
+    )
+    .map_err(|e| format!("client handshake: {e}"))?;
+    let server = match server.join() {
+        Ok(Ok(server)) => server,
+        Ok(Err(e)) => return Err(format!("server handshake: {e}").into()),
+        Err(e) => return Err(format!("server thread panicked: {e:?}").into()),
+    };
+    Ok((server, client))
 }
 
 /// 跑一次完整握手 + ping/pong；断言协商出的套件。
@@ -255,115 +638,46 @@ pub fn handshake_ping_pong(
     handshake_ping_pong_with(server_cfg, client_cfg, expect, |_| {}, |_| {})
 }
 
-/// 同上，但两侧握手完成后先分别执行回调（用于断言 `peer_certificates`、
+/// 同上，但两侧握手完成后先分别执行回调（用于断言 `peer_identity`、
 /// `handshake_kind` 等观察点），再进入 ping/pong。
 pub fn handshake_ping_pong_with(
     server_cfg: ServerConfig,
     client_cfg: ClientConfig,
     expect: CipherSuite,
-    on_server_handshake_done: impl FnOnce(&mut ServerConnection) + Send + 'static,
-    on_client_handshake_done: impl FnOnce(&mut ClientConnection),
+    on_server_handshake_done: impl FnOnce(&mut ServerConn) + Send + 'static,
+    on_client_handshake_done: impl FnOnce(&mut ClientConn),
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let server_io = std::net::TcpStream::connect(addr).expect("connect");
-    let client_io = listener
-        .incoming()
-        .next()
-        .expect("incoming")
-        .expect("accept");
+    let (server_io, client_io) = tcp_pair();
 
-    let server = std::thread::spawn(move || -> Result<(), Box<dyn std::error::Error + Send>> {
-        let mut conn = ServerConnection::new(Arc::new(server_cfg))
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)?;
-        let mut server_io = server_io;
-        let io_err = |e| Box::new(e) as Box<dyn std::error::Error + Send>;
-        while conn.is_handshaking() {
-            conn.complete_io(&mut server_io).map_err(io_err)?;
-        }
-        on_server_handshake_done(&mut conn);
-        // 先读 ping 再回 pong（避免服务端先退出导致 RST 竞态）
-        let mut got = 0;
-        let mut buf = [0u8; 4];
-        while got < 4 {
-            match conn.reader().read(&mut buf[got..]) {
-                Ok(0) => {
-                    return Err(io_err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "eof",
-                    )));
-                }
-                Ok(n) => got += n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    conn.complete_io(&mut server_io).map_err(io_err)?;
-                }
-                Err(e) => {
-                    eprintln!("SERVER ERR: {e:?}");
-                    return Err(io_err(e));
-                }
-            }
-        }
-        assert_eq!(&buf, b"ping");
-        retry_would_block(|| conn.writer().write_all(b"pong")).map_err(io_err)?;
-        while conn.wants_write() {
-            match conn.complete_io(&mut server_io) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(e) => {
-                    eprintln!("SERVER FLUSH ERR: {e:?}");
-                    return Err(io_err(e));
-                }
-            }
-        }
-        Ok(())
-    });
+    let server = std::thread::spawn(
+        move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let mut stream = TlsStream::accept(server_io, Arc::new(server_cfg))?;
+            on_server_handshake_done(stream.conn_mut());
+            // 先读 ping 再回 pong（避免服务端先退出导致 RST 竞态）
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf)?;
+            assert_eq!(&buf, b"ping");
+            stream.write_all(b"pong")?;
+            stream.flush()?;
+            Ok(())
+        },
+    );
 
-    let mut conn = ClientConnection::new(
+    let mut stream = TlsStream::connect(
+        client_io,
         Arc::new(client_cfg),
-        ServerName::try_from("localhost".to_string()).unwrap(),
+        ServerName::try_from("localhost".to_string()).expect("server name"),
     )
-    .map_err(|e| format!("client conn: {e}"))?;
-    let mut client_io = client_io;
-    while conn.is_handshaking() {
-        match conn.complete_io(&mut client_io) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let negotiated = conn.negotiated_cipher_suite().expect("negotiated");
+    .map_err(|e| format!("client handshake: {e}"))?;
+    let negotiated = stream.conn().negotiated_cipher_suite().expect("negotiated");
     assert_eq!(negotiated.suite(), expect, "negotiated suite");
+    on_client_handshake_done(stream.conn_mut());
 
-    on_client_handshake_done(&mut conn);
-
-    retry_would_block(|| conn.writer().write_all(b"ping"))?;
-    while conn.wants_write() {
-        match conn.complete_io(&mut client_io) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    // reader() 不驱动连接：以 complete_io 拉取新记录
-    let mut got = 0;
+    stream.write_all(b"ping")?;
+    stream.flush()?;
     let mut buf = [0u8; 4];
-    while got < 4 {
-        match conn.reader().read(&mut buf[got..]) {
-            Ok(0) => return Err("eof".into()),
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                conn.complete_io(&mut client_io)?;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    // 服务器线程的 Err 必须传播（此前被静默丢弃掩盖了真实失败）
+    stream.read_exact(&mut buf)?;
+
     match server.join() {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(format!("server thread: {e}").into()),
@@ -374,64 +688,20 @@ pub fn handshake_ping_pong_with(
 
 /// 以限定 (套件, 组) 的 ferritls provider 跑完整握手。
 pub fn run_handshake(
-    suite: rustls::SupportedCipherSuite,
-    group: &'static dyn rustls::crypto::SupportedKxGroup,
+    suite: &'static rustls::Tls13CipherSuite,
+    group: &'static dyn rustls::crypto::kx::SupportedKxGroup,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let mk = || ferritls_pinned(suite, group);
-    handshake_ping_pong(server_config(mk())?, client_config(mk()), suite.suite())
+    handshake_ping_pong(
+        server_config(mk())?,
+        client_config(mk()),
+        suite.common.suite,
+    )
 }
 
-/// rustls 在等待对端数据/套接字就绪时会合法返回 WouldBlock；
-/// 对阻塞套接字以 1ms 退避重试（上限 30s 防止测试挂死）。
-pub fn retry_would_block<T, F: FnMut() -> std::io::Result<T>>(mut f: F) -> std::io::Result<T> {
-    let mut waited = 0u32;
-    loop {
-        match f() {
-            Ok(v) => return Ok(v),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(waited < 30_000, "timeout waiting for peer");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                waited += 1;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// 推进客户端一次 complete_io。complete_io 把 TLS 层错误包成
-/// InvalidData 的 io::Error——源错误经 downcast 还原，alert 语义
-/// （如 `Error::AlertReceived`）才能被负例断言识别。
-pub fn drive_client(
-    conn: &mut ClientConnection,
-    io: &mut (impl std::io::Read + std::io::Write),
-) -> Result<(), rustls::Error> {
-    conn.complete_io(io).map(|_| ()).map_err(unpack_tls_error)
-}
-
-/// 同 [`drive_client`]，服务端侧。
-pub fn drive_server(
-    conn: &mut ServerConnection,
-    io: &mut (impl std::io::Read + std::io::Write),
-) -> Result<(), rustls::Error> {
-    conn.complete_io(io).map(|_| ()).map_err(unpack_tls_error)
-}
-
-/// 还原 complete_io 包装的 rustls 错误（非 TLS 错误归一为 General）。
-pub fn unpack_tls_error(e: std::io::Error) -> rustls::Error {
-    if let Some(tls) = e
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-    {
-        return tls.clone();
-    }
-    rustls::Error::General(format!("io: {e}"))
-}
-
-/// 建立一对原始 TCP 套接字（`server_io` 由服务端驱动、`client_io` 由
-/// 客户端驱动），双侧读超时已设——complete_io 的阻塞读最多 200ms
-/// 返回 WouldBlock，与 [`step_connection`] 的轮数上限共同保证测试不挂死。
-/// 供失败注入类测试绕过 rustls 直接写裸记录字节。
-pub fn raw_tcp_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+/// 建立一对未设超时的原始 TCP 套接字（`server_io` 由服务端驱动、
+/// `client_io` 由客户端驱动）。
+pub fn tcp_pair() -> (std::net::TcpStream, std::net::TcpStream) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let server_io = std::net::TcpStream::connect(addr).expect("connect");
@@ -440,7 +710,16 @@ pub fn raw_tcp_pair() -> (std::net::TcpStream, std::net::TcpStream) {
         .next()
         .expect("incoming")
         .expect("accept");
-    let timeout = Some(std::time::Duration::from_millis(200));
+    server_io.set_nodelay(true).ok();
+    client_io.set_nodelay(true).ok();
+    (server_io, client_io)
+}
+
+/// 建立一对带 200ms 读超时的原始 TCP 套接字——失败注入类测试用：
+/// 读超时返回 `WouldBlock`，配合测试内的轮数上限保证不挂死。
+pub fn raw_tcp_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+    let (server_io, client_io) = tcp_pair();
+    let timeout = Some(Duration::from_millis(200));
     server_io
         .set_read_timeout(timeout)
         .expect("server read timeout");
@@ -450,86 +729,33 @@ pub fn raw_tcp_pair() -> (std::net::TcpStream, std::net::TcpStream) {
     (server_io, client_io)
 }
 
-/// 单步 complete_io：WouldBlock（读超时到期/对端尚未就绪）视为本步
-/// 推进终点；TLS 层错误经 [`unpack_tls_error`] 还原后返回。
-pub fn step_connection(
-    conn: &mut rustls::Connection,
-    io: &mut std::net::TcpStream,
-) -> Result<(), rustls::Error> {
-    match conn.complete_io(io) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
-        Err(e) => Err(unpack_tls_error(e)),
-    }
-}
-
-/// 无线程顺序驱动两侧直至握手完成：每轮各推进一次
-/// [`step_connection`]。正常流约 2–3 轮收口；轮数上限（×200ms 读
-/// 超时）兜底防挂死。测试随后可继续用 [`step_connection`] 驱动任意
-/// 一侧（如注入畸形记录后等错误浮出）。
-pub fn drive_handshake_pair(
-    client: &mut rustls::Connection,
-    client_io: &mut std::net::TcpStream,
-    server: &mut rustls::Connection,
-    server_io: &mut std::net::TcpStream,
-) -> Result<(), rustls::Error> {
-    let mut rounds = 0u32;
-    while client.is_handshaking() || server.is_handshaking() {
-        rounds += 1;
-        assert!(rounds < 100, "handshake did not settle within round cap");
-        step_connection(client, client_io)?;
-        step_connection(server, server_io)?;
-    }
-    Ok(())
-}
-
 /// 驱动一次必须失败的握手，返回首个观察到的 rustls 错误；任一侧
 /// 完成握手则 panic。用于「无公共套件/组」这类协商层负例。
 pub fn expect_handshake_failure(
     server_cfg: ServerConfig,
     client_cfg: ClientConfig,
 ) -> rustls::Error {
-    let (mut server_io, mut client_io) = raw_tcp_pair();
-    let mut client = rustls::Connection::from(
-        ClientConnection::new(
-            Arc::new(client_cfg),
-            ServerName::try_from("localhost".to_string()).expect("server name"),
-        )
-        .expect("client conn"),
-    );
-    let mut server =
-        rustls::Connection::from(ServerConnection::new(Arc::new(server_cfg)).expect("server conn"));
-    match drive_handshake_pair(&mut client, &mut client_io, &mut server, &mut server_io) {
-        Ok(()) => panic!("handshake unexpectedly completed"),
+    let (server_io, client_io) = tcp_pair();
+    let server = std::thread::spawn(move || TlsStream::accept(server_io, Arc::new(server_cfg)));
+    let err = match TlsStream::connect(
+        client_io,
+        Arc::new(client_cfg),
+        ServerName::try_from("localhost".to_string()).expect("server name"),
+    ) {
         Err(e) => e,
-    }
-}
-
-/// 从 rustls reader 读满 `buf`（解密后的流没有消息边界；
-/// WouldBlock 时以 complete_io 拉取新记录）。
-fn read_exact_tls(
-    conn: &mut ServerConnection,
-    io: &mut std::net::TcpStream,
-    buf: &mut [u8],
-) -> Result<(), Box<dyn std::error::Error + Send>> {
-    let io_err = |e| Box::new(e) as Box<dyn std::error::Error + Send>;
-    let mut got = 0;
-    while got < buf.len() {
-        match conn.reader().read(&mut buf[got..]) {
-            Ok(0) => {
-                return Err(io_err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "eof",
-                )));
+        Ok(mut stream) => {
+            // 客户端单侧完成：继续读，服务端 alert 必须显式浮出。
+            let mut buf = [0u8; 16];
+            match stream.read(&mut buf) {
+                Ok(0) => panic!("client saw EOF before the fatal alert"),
+                Ok(_) => panic!("handshake unexpectedly completed"),
+                Err(e) => unpack_tls_error(e),
             }
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                conn.complete_io(io).map_err(io_err)?;
-            }
-            Err(e) => return Err(io_err(e)),
         }
-    }
-    Ok(())
+    };
+    // 对端线程的结果不参与断言（失败面可能只在一侧显式）。
+    let _ = server.join();
+    err
 }
 
 /// 完整握手后传输任意长度负载：客户端发 `payload`，服务端读全并回显，
@@ -540,80 +766,33 @@ pub fn transfer_roundtrip(
     client_cfg: ClientConfig,
     payload: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let server_io = std::net::TcpStream::connect(addr).expect("connect");
-    let client_io = listener
-        .incoming()
-        .next()
-        .expect("incoming")
-        .expect("accept");
+    let (server_io, client_io) = tcp_pair();
 
     let expected = payload.to_vec();
-    let server = std::thread::spawn(move || -> Result<(), Box<dyn std::error::Error + Send>> {
-        let mut conn = ServerConnection::new(Arc::new(server_cfg))
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)?;
-        let mut server_io = server_io;
-        let io_err = |e| Box::new(e) as Box<dyn std::error::Error + Send>;
-        while conn.is_handshaking() {
-            conn.complete_io(&mut server_io).map_err(io_err)?;
-        }
-        let mut received = vec![0u8; expected.len()];
-        read_exact_tls(&mut conn, &mut server_io, &mut received)?;
-        assert_eq!(received, expected, "server received altered payload");
-        retry_would_block(|| conn.writer().write_all(&expected)).map_err(io_err)?;
-        while conn.wants_write() {
-            match conn.complete_io(&mut server_io) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(e) => return Err(io_err(e)),
-            }
-        }
-        Ok(())
-    });
+    let server = std::thread::spawn(
+        move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let mut stream = TlsStream::accept(server_io, Arc::new(server_cfg))?;
+            let mut received = vec![0u8; expected.len()];
+            stream.read_exact(&mut received)?;
+            assert_eq!(received, expected, "server received altered payload");
+            stream.write_all(&expected)?;
+            stream.flush()?;
+            Ok(())
+        },
+    );
 
-    let mut conn = ClientConnection::new(
+    let mut stream = TlsStream::connect(
+        client_io,
         Arc::new(client_cfg),
-        ServerName::try_from("localhost".to_string()).unwrap(),
+        ServerName::try_from("localhost".to_string()).expect("server name"),
     )
-    .map_err(|e| format!("client conn: {e}"))?;
-    let mut client_io = client_io;
-    while conn.is_handshaking() {
-        match conn.complete_io(&mut client_io) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    retry_would_block(|| conn.writer().write_all(payload))?;
-    while conn.wants_write() {
-        match conn.complete_io(&mut client_io) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
+    .map_err(|e| format!("client handshake: {e}"))?;
+    stream.write_all(payload)?;
+    stream.flush()?;
     let mut echoed = vec![0u8; payload.len()];
-    {
-        let mut got = 0;
-        while got < echoed.len() {
-            match conn.reader().read(&mut echoed[got..]) {
-                Ok(0) => return Err("eof".into()),
-                Ok(n) => got += n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    conn.complete_io(&mut client_io)?;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
+    stream.read_exact(&mut echoed)?;
     assert_eq!(echoed, payload, "echo roundtrip mismatch");
+
     match server.join() {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(format!("server thread: {e}").into()),
@@ -622,8 +801,8 @@ pub fn transfer_roundtrip(
 }
 
 pub fn assert_handshake(
-    suite: rustls::SupportedCipherSuite,
-    group: &'static dyn rustls::crypto::SupportedKxGroup,
+    suite: &'static rustls::Tls13CipherSuite,
+    group: &'static dyn rustls::crypto::kx::SupportedKxGroup,
 ) {
     run_handshake(suite, group).unwrap_or_else(|e| panic!("handshake failed: {e}"));
 }
@@ -636,4 +815,35 @@ pub fn cross_handshake(client: CryptoProvider, server: CryptoProvider, expect: C
         expect,
     )
     .unwrap_or_else(|e| panic!("handshake failed: {e}"));
+}
+
+/// 还原 `TlsStream` 的 IO 错误中包装的 rustls 错误（非 TLS 错误归一
+/// 为 `General`）。
+pub fn unpack_tls_error(e: std::io::Error) -> rustls::Error {
+    if let Some(tls) = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        return tls.clone();
+    }
+    rustls::Error::General(format!("io: {e}"))
+}
+
+/// 证书身份中的叶证书（测试观察点辅助）。
+pub fn peer_leaf<'a, 'b>(identity: &'b Identity<'a>) -> &'b CertificateDer<'a> {
+    match identity {
+        Identity::X509(cert) => &cert.end_entity,
+        Identity::RawPublicKey(_) => panic!("expected X.509 identity"),
+        other => panic!("unexpected identity variant: {other:?}"),
+    }
+}
+
+/// 当前时间（供需要 `UnixTime` 的测试）。
+pub fn now() -> UnixTime {
+    UnixTime::since_unix_epoch(Duration::from_secs(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_secs(),
+    ))
 }

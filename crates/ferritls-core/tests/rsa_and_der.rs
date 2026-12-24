@@ -46,6 +46,24 @@ const KEY_SMALL: &str = "\
 const MSG: &[u8] = b"sample";
 
 #[test]
+fn rsa_public_key_pkcs1_der_matches_spki_bit_string() {
+    let sk = rsa::SigningKey::from_pkcs8_der(&hex(KEY_PKCS8)).expect("parse key");
+    let spki = hex(PUB_SPKI);
+    let (seq, rest) = der::sequence(&spki).expect("SPKI sequence");
+    assert!(rest.is_empty());
+    let (_alg, rest) = der::sequence(seq).expect("AlgorithmIdentifier");
+    let (bits, rest) = der::bit_string(rest).expect("subjectPublicKey BIT STRING");
+    assert!(rest.is_empty());
+
+    let pkcs1 = sk.public_key_pkcs1_der();
+    assert_eq!(
+        pkcs1, bits,
+        "public_key_pkcs1_der must equal SPKI BIT STRING content"
+    );
+    rsa::VerifyKey::from_rsapublickey_der(&pkcs1).expect("exported RSAPublicKey parses");
+}
+
+#[test]
 fn rsa_sign_pkcs1v15_sha256_openssl_anchor() {
     let sk = rsa::SigningKey::from_pkcs8_der(&hex(KEY_PKCS8)).expect("parse key");
     let sig = sk.sign_pkcs1v15(256, MSG).expect("sign");

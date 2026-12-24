@@ -59,9 +59,9 @@ mod tls12 {
     use super::*;
 
     fn configs(
-        suite: rustls::SupportedCipherSuite,
+        suite: &'static rustls::Tls12CipherSuite,
     ) -> (rustls::ServerConfig, rustls::ClientConfig) {
-        let provider = common::ferritls_pinned(suite, ferritls_rustls::kx::X25519_GROUP);
+        let provider = common::ferritls_pinned_tls12(suite, ferritls_rustls::kx::X25519_GROUP);
         (
             common::server_config(provider.clone()).expect("server config"),
             common::client_config(provider),

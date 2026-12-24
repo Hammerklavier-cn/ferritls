@@ -1,9 +1,10 @@
-//! TLS 1.2 密码套件适配（M8.6）。
+//! TLS 1.2 密码套件适配（M8.6；rustls 0.24 Record* 层）。
 //!
-//! 由 `tls12` cargo feature 门控（转发 `rustls/tls12`）。PRF 复用
-//! rustls 内建 [`rustls::crypto::tls12::PrfUsingHmac`]，包装 crate
-//! 已有的 HMAC-SHA256/384 适配；EMS（RFC 7627）、重协商、key block
-//! 派生与会话恢复全部留在 rustls 内部，本模块只供 PRF 与 AEAD。
+//! 由 `tls12` cargo feature 门控（本 crate 自带门控；rustls 0.24 不再
+//! 提供 `tls12` cargo feature）。PRF 复用 rustls 内建
+//! [`rustls::crypto::tls12::PrfUsingHmac`]，包装 crate 已有的
+//! HMAC-SHA256/384 适配；EMS（RFC 7627）、重协商、key block 派生与
+//! 会话恢复全部留在 rustls 内部，本模块只供 PRF 与 AEAD。
 //!
 //! 套件面（10，全部 ECDHE + AEAD）：
 //!
@@ -21,19 +22,21 @@
 //! plaintext_len(2)；记录保留原始 type/version（不同于 TLS 1.3 的
 //! 内层 content type 封装）。解密路径先验证后返回明文。
 //!
-//! `fips()` 认证（阶段 C）落地前恒为 `false`（AGENTS.md 规则 3）。
+//! `fips()` 认证（阶段 C）落地前恒为 `FipsStatus::Unvalidated`
+//! （AGENTS.md 规则 3）。
 
+use rustls::crypto::CipherSuiteCommon;
 use rustls::crypto::cipher::{
-    AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, KeyBlockShape, MessageDecrypter,
-    MessageEncrypter, Nonce, OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload,
-    Tls12AeadAlgorithm, UnsupportedOperationError, make_tls12_aad,
+    AeadKey, InboundOpaque, Iv, KeyBlockShape, Nonce, OutboundPlain, Record, RecordDecrypter,
+    RecordEncrypter, Tls12AeadAlgorithm, UnsupportedOperationError, encode_record_header,
+    make_tls12_aad,
 };
+use rustls::crypto::kx::KeyExchangeAlgorithm;
 use rustls::crypto::tls12::PrfUsingHmac;
-use rustls::crypto::{CipherSuiteCommon, KeyExchangeAlgorithm};
-use rustls::{
-    CipherSuite, ConnectionTrafficSecrets, Error, SignatureScheme, SupportedCipherSuite,
-    Tls12CipherSuite,
-};
+use rustls::crypto::{CipherSuite, SignatureScheme};
+use rustls::pki_types::FipsStatus;
+use rustls::version::TLS12_VERSION;
+use rustls::{ConnectionTrafficSecrets, Error, Tls12CipherSuite};
 
 use ferritls_core::ccm::{Aes128CcmAny, Aes256CcmAny};
 use ferritls_core::chacha20poly1305::ChaCha20Poly1305;
@@ -69,10 +72,10 @@ static PRF_SHA384: PrfUsingHmac<'static> = PrfUsingHmac(&HMAC_SHA384_IMPL);
 /// 记录层 AEAD 的最小接口（nonce 已是最终 12 字节值；就地形态，
 /// 标签经 `tag_out`/`tag` 切片传递以兼容 CCM 的运行时 M）。
 trait AeadCore: Send + Sync {
-    fn seal_in_place(&self, nonce: &Nonce, aad: &[u8], buf: &mut [u8], tag_out: &mut [u8]);
+    fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], tag_out: &mut [u8]);
     fn open_in_place(
         &self,
-        nonce: &Nonce,
+        nonce: &[u8; 12],
         aad: &[u8],
         buf: &mut [u8],
         tag: &[u8],
@@ -80,14 +83,14 @@ trait AeadCore: Send + Sync {
 }
 
 impl AeadCore for GcmInstance {
-    fn seal_in_place(&self, nonce: &Nonce, aad: &[u8], buf: &mut [u8], tag_out: &mut [u8]) {
+    fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], tag_out: &mut [u8]) {
         let tag = GcmInstance::seal_in_place(self, nonce, aad, buf);
         tag_out.copy_from_slice(&tag);
     }
 
     fn open_in_place(
         &self,
-        nonce: &Nonce,
+        nonce: &[u8; 12],
         aad: &[u8],
         buf: &mut [u8],
         tag: &[u8],
@@ -103,26 +106,26 @@ enum CcmInstance {
 }
 
 impl AeadCore for CcmInstance {
-    fn seal_in_place(&self, nonce: &Nonce, aad: &[u8], buf: &mut [u8], tag_out: &mut [u8]) {
+    fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], tag_out: &mut [u8]) {
         // nonce 恒 12 字节、tag_out 长度恒为套件固定的 M——参数校验
         // 必过（构造期不变式，同 ccm_of 的 expect 论证）。
         match self {
-            Self::Aes128(ccm) => ccm.seal_in_place(&nonce.0, aad, buf, tag_out),
-            Self::Aes256(ccm) => ccm.seal_in_place(&nonce.0, aad, buf, tag_out),
+            Self::Aes128(ccm) => ccm.seal_in_place(nonce, aad, buf, tag_out),
+            Self::Aes256(ccm) => ccm.seal_in_place(nonce, aad, buf, tag_out),
         }
         .expect("fixed TLS nonce/tag parameters");
     }
 
     fn open_in_place(
         &self,
-        nonce: &Nonce,
+        nonce: &[u8; 12],
         aad: &[u8],
         buf: &mut [u8],
         tag: &[u8],
     ) -> Result<(), Error> {
         match self {
-            Self::Aes128(ccm) => ccm.open_in_place(&nonce.0, aad, buf, tag),
-            Self::Aes256(ccm) => ccm.open_in_place(&nonce.0, aad, buf, tag),
+            Self::Aes128(ccm) => ccm.open_in_place(nonce, aad, buf, tag),
+            Self::Aes256(ccm) => ccm.open_in_place(nonce, aad, buf, tag),
         }
         .map_err(|_| Error::DecryptError)
     }
@@ -155,30 +158,36 @@ struct EivDecrypter<A, const TAG: usize> {
     salt: [u8; GCM_SALT_LEN],
 }
 
-impl<A: AeadCore, const TAG: usize> MessageEncrypter for EivEncrypter<A, TAG> {
+impl<A: AeadCore, const TAG: usize> RecordEncrypter for EivEncrypter<A, TAG> {
     fn encrypt(
         &mut self,
-        msg: OutboundPlainMessage<'_>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-    ) -> Result<OutboundOpaqueMessage, Error> {
-        let total_len = self.encrypted_payload_len(msg.payload.len());
-        let mut payload = PrefixedPayload::with_capacity(total_len);
-        let nonce = Nonce::new(&self.iv, seq);
-        let aad = make_tls12_aad(seq, msg.typ, msg.version, msg.payload.len());
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let total_len = self.encrypted_payload_len(record.payload.len());
+        let header = encode_record_header(record.typ, record.version, total_len as u16);
+        out.reserve(header.len() + total_len);
+        out.extend_from_slice(&header);
+
+        let nonce: [u8; 12] = Nonce::new(&self.iv, seq).to_array()?;
+        let aad = make_tls12_aad(
+            seq,
+            record.typ,
+            record.version.encode(),
+            record.payload.len(),
+        );
 
         // 记录 = explicit nonce(8) || 密文 || 标签：明文一次拷入记录
         // 缓冲（rustls 出站 API 是借用切片，此拷贝不可免），就地密封。
-        payload.extend_from_slice(&nonce.0[GCM_SALT_LEN..]);
-        payload.extend_from_chunks(&msg.payload);
+        out.extend_from_slice(&nonce[GCM_SALT_LEN..]);
+        let start = out.len();
+        record.payload.copy_to_vec(out);
         let mut tag = [0u8; TAG];
-        self.aead.seal_in_place(
-            &nonce,
-            &aad,
-            &mut payload.as_mut()[EXPLICIT_NONCE_LEN..],
-            &mut tag,
-        );
-        payload.extend_from_slice(&tag);
-        Ok(OutboundOpaqueMessage::new(msg.typ, msg.version, payload))
+        self.aead
+            .seal_in_place(&nonce, &aad, &mut out[start..], &mut tag);
+        out.extend_from_slice(&tag);
+        Ok(())
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
@@ -186,25 +195,32 @@ impl<A: AeadCore, const TAG: usize> MessageEncrypter for EivEncrypter<A, TAG> {
     }
 }
 
-impl<A: AeadCore, const TAG: usize> MessageDecrypter for EivDecrypter<A, TAG> {
+impl<A: AeadCore, const TAG: usize> RecordDecrypter for EivDecrypter<A, TAG> {
     fn decrypt<'a>(
         &mut self,
-        mut msg: InboundOpaqueMessage<'a>,
+        mut record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<InboundPlainMessage<'a>, Error> {
-        if msg.payload.len() < EXPLICIT_NONCE_LEN + TAG {
+    ) -> Result<Record<&'a [u8]>, Error> {
+        if record.payload.len() < EXPLICIT_NONCE_LEN + TAG {
             return Err(Error::DecryptError);
         }
 
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[..GCM_SALT_LEN].copy_from_slice(&self.salt);
-        nonce_bytes[GCM_SALT_LEN..].copy_from_slice(&msg.payload[..EXPLICIT_NONCE_LEN]);
-        let nonce = Nonce(nonce_bytes);
+        // 记录携带的 explicit nonce 已是 (key-block extra ⊕ seq)。0.24
+        // 的 `Nonce` 只经 `Nonce::new(iv, seq)` 构造（内部再异或 seq），
+        // 故先把 explicit 与 seq 预异或：结果恰为 salt‖explicit。
+        let seq_bytes = seq.to_be_bytes();
+        let mut iv_bytes = [0u8; 12];
+        iv_bytes[..GCM_SALT_LEN].copy_from_slice(&self.salt);
+        for (i, b) in record.payload[..EXPLICIT_NONCE_LEN].iter().enumerate() {
+            iv_bytes[GCM_SALT_LEN + i] = b ^ seq_bytes[i];
+        }
+        let nonce: [u8; 12] =
+            Nonce::new(&Iv::new(&iv_bytes).expect("12-byte IV"), seq).to_array()?;
 
-        let plain_len = msg.payload.len() - EXPLICIT_NONCE_LEN - TAG;
-        let aad = make_tls12_aad(seq, msg.typ, msg.version, plain_len);
+        let plain_len = record.payload.len() - EXPLICIT_NONCE_LEN - TAG;
+        let aad = make_tls12_aad(seq, record.typ, record.version.version(), plain_len);
         {
-            let payload = &mut msg.payload;
+            let payload: &mut [u8] = &mut record.payload;
             let (_explicit, rest) = payload.split_at_mut(EXPLICIT_NONCE_LEN);
             let (ct, tag) = rest.split_at_mut(plain_len);
             self.aead.open_in_place(&nonce, &aad, ct, tag)?;
@@ -215,7 +231,7 @@ impl<A: AeadCore, const TAG: usize> MessageDecrypter for EivDecrypter<A, TAG> {
 
         // 明文留在 explicit nonce 之后的原位——以范围切片返回，
         // 零回拷（rustls 解帧器按切片消费；aws-lc-rs provider 同款）。
-        Ok(msg.into_plain_message_range(EXPLICIT_NONCE_LEN..EXPLICIT_NONCE_LEN + plain_len))
+        Ok(record.into_plain_record_range(EXPLICIT_NONCE_LEN..EXPLICIT_NONCE_LEN + plain_len))
     }
 }
 
@@ -233,21 +249,31 @@ struct ChaChaDecrypter {
     iv: Iv,
 }
 
-impl MessageEncrypter for ChaChaEncrypter {
+impl RecordEncrypter for ChaChaEncrypter {
     fn encrypt(
         &mut self,
-        msg: OutboundPlainMessage<'_>,
+        record: Record<OutboundPlain<'_>>,
         seq: u64,
-    ) -> Result<OutboundOpaqueMessage, Error> {
-        let total_len = self.encrypted_payload_len(msg.payload.len());
-        let mut payload = PrefixedPayload::with_capacity(total_len);
-        let nonce = Nonce::new(&self.iv, seq);
-        let aad = make_tls12_aad(seq, msg.typ, msg.version, msg.payload.len());
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let total_len = self.encrypted_payload_len(record.payload.len());
+        let header = encode_record_header(record.typ, record.version, total_len as u16);
+        out.reserve(header.len() + total_len);
+        out.extend_from_slice(&header);
 
-        payload.extend_from_chunks(&msg.payload);
-        let tag = self.aead.seal_in_place(&nonce.0, &aad, payload.as_mut());
-        payload.extend_from_slice(&tag);
-        Ok(OutboundOpaqueMessage::new(msg.typ, msg.version, payload))
+        let nonce: [u8; 12] = Nonce::new(&self.iv, seq).to_array()?;
+        let aad = make_tls12_aad(
+            seq,
+            record.typ,
+            record.version.encode(),
+            record.payload.len(),
+        );
+
+        let start = out.len();
+        record.payload.copy_to_vec(out);
+        let tag = self.aead.seal_in_place(&nonce, &aad, &mut out[start..]);
+        out.extend_from_slice(&tag);
+        Ok(())
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
@@ -255,31 +281,30 @@ impl MessageEncrypter for ChaChaEncrypter {
     }
 }
 
-impl MessageDecrypter for ChaChaDecrypter {
+impl RecordDecrypter for ChaChaDecrypter {
     fn decrypt<'a>(
         &mut self,
-        mut msg: InboundOpaqueMessage<'a>,
+        mut record: Record<InboundOpaque<'a>>,
         seq: u64,
-    ) -> Result<InboundPlainMessage<'a>, Error> {
-        if msg.payload.len() < CHACHA_TAG_LEN {
+    ) -> Result<Record<&'a [u8]>, Error> {
+        if record.payload.len() < CHACHA_TAG_LEN {
             return Err(Error::DecryptError);
         }
-        let nonce = Nonce::new(&self.iv, seq);
-        let plain_len = msg.payload.len() - CHACHA_TAG_LEN;
-        let aad = make_tls12_aad(seq, msg.typ, msg.version, plain_len);
+        let nonce: [u8; 12] = Nonce::new(&self.iv, seq).to_array()?;
+        let plain_len = record.payload.len() - CHACHA_TAG_LEN;
+        let aad = make_tls12_aad(seq, record.typ, record.version.version(), plain_len);
         {
-            let payload = &mut msg.payload;
+            let payload: &mut [u8] = &mut record.payload;
             let (ct, tag) = payload.split_at_mut(plain_len);
             self.aead
-                .open_in_place(&nonce.0, &aad, ct, tag)
+                .open_in_place(&nonce, &aad, ct, tag)
                 .map_err(|_| Error::DecryptError)?;
         }
         if plain_len > MAX_FRAGMENT_LEN {
             return Err(Error::PeerSentOversizedRecord);
         }
 
-        msg.payload.truncate(plain_len);
-        Ok(msg.into_plain_message())
+        Ok(record.into_plain_record_range(0..plain_len))
     }
 }
 
@@ -290,7 +315,7 @@ impl MessageDecrypter for ChaChaDecrypter {
 struct Tls12Gcm<const N: usize>;
 
 impl<const N: usize> Tls12AeadAlgorithm for Tls12Gcm<N> {
-    fn encrypter(&self, key: AeadKey, iv: &[u8], extra: &[u8]) -> Box<dyn MessageEncrypter> {
+    fn encrypter(&self, key: AeadKey, iv: &[u8], extra: &[u8]) -> Box<dyn RecordEncrypter> {
         debug_assert_eq!(iv.len(), GCM_SALT_LEN);
         debug_assert_eq!(extra.len(), EXPLICIT_NONCE_LEN);
         Box::new(EivEncrypter::<_, GCM_TAG_LEN> {
@@ -299,7 +324,7 @@ impl<const N: usize> Tls12AeadAlgorithm for Tls12Gcm<N> {
         })
     }
 
-    fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn MessageDecrypter> {
+    fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn RecordDecrypter> {
         debug_assert_eq!(iv.len(), GCM_SALT_LEN);
         let mut salt = [0u8; GCM_SALT_LEN];
         salt.copy_from_slice(iv);
@@ -331,28 +356,28 @@ impl<const N: usize> Tls12AeadAlgorithm for Tls12Gcm<N> {
         })
     }
 
-    fn fips(&self) -> bool {
-        // 认证（阶段 C）落地前恒 false（AGENTS.md 规则 3）。
-        false
+    fn fips(&self) -> FipsStatus {
+        // 认证（阶段 C）落地前恒 Unvalidated（AGENTS.md 规则 3）。
+        FipsStatus::Unvalidated
     }
 }
 
 struct Tls12ChaCha;
 
 impl Tls12AeadAlgorithm for Tls12ChaCha {
-    fn encrypter(&self, key: AeadKey, iv: &[u8], _extra: &[u8]) -> Box<dyn MessageEncrypter> {
+    fn encrypter(&self, key: AeadKey, iv: &[u8], _extra: &[u8]) -> Box<dyn RecordEncrypter> {
         debug_assert_eq!(iv.len(), 12);
         Box::new(ChaChaEncrypter {
             aead: ChaCha20Poly1305::new(&key_bytes::<32>(&key)),
-            iv: Iv::copy(iv),
+            iv: Iv::new(iv).expect("iv length validated by key_block_shape"),
         })
     }
 
-    fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn MessageDecrypter> {
+    fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn RecordDecrypter> {
         debug_assert_eq!(iv.len(), 12);
         Box::new(ChaChaDecrypter {
             aead: ChaCha20Poly1305::new(&key_bytes::<32>(&key)),
-            iv: Iv::copy(iv),
+            iv: Iv::new(iv).expect("iv length validated by key_block_shape"),
         })
     }
 
@@ -372,20 +397,20 @@ impl Tls12AeadAlgorithm for Tls12ChaCha {
     ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
         Ok(ConnectionTrafficSecrets::Chacha20Poly1305 {
             key,
-            iv: Iv::copy(iv),
+            iv: Iv::new(iv).expect("iv length validated by key_block_shape"),
         })
     }
 
-    fn fips(&self) -> bool {
-        // 非批准套件；认证前恒 false（AGENTS.md 规则 3）。
-        false
+    fn fips(&self) -> FipsStatus {
+        // 非批准套件；认证前恒 Unvalidated（AGENTS.md 规则 3）。
+        FipsStatus::Unvalidated
     }
 }
 
 struct Tls12Ccm<const KEY: usize, const M: usize>;
 
 impl<const KEY: usize, const M: usize> Tls12AeadAlgorithm for Tls12Ccm<KEY, M> {
-    fn encrypter(&self, key: AeadKey, iv: &[u8], extra: &[u8]) -> Box<dyn MessageEncrypter> {
+    fn encrypter(&self, key: AeadKey, iv: &[u8], extra: &[u8]) -> Box<dyn RecordEncrypter> {
         debug_assert_eq!(iv.len(), GCM_SALT_LEN);
         debug_assert_eq!(extra.len(), EXPLICIT_NONCE_LEN);
         Box::new(EivEncrypter::<_, M> {
@@ -394,7 +419,7 @@ impl<const KEY: usize, const M: usize> Tls12AeadAlgorithm for Tls12Ccm<KEY, M> {
         })
     }
 
-    fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn MessageDecrypter> {
+    fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn RecordDecrypter> {
         debug_assert_eq!(iv.len(), GCM_SALT_LEN);
         let mut salt = [0u8; GCM_SALT_LEN];
         salt.copy_from_slice(iv);
@@ -422,9 +447,9 @@ impl<const KEY: usize, const M: usize> Tls12AeadAlgorithm for Tls12Ccm<KEY, M> {
         Err(UnsupportedOperationError)
     }
 
-    fn fips(&self) -> bool {
-        // 认证（阶段 C）落地前恒 false（AGENTS.md 规则 3）。
-        false
+    fn fips(&self) -> FipsStatus {
+        // 认证（阶段 C）落地前恒 Unvalidated（AGENTS.md 规则 3）。
+        FipsStatus::Unvalidated
     }
 }
 
@@ -435,7 +460,7 @@ fn gcm_iv(salt: &[u8], explicit: &[u8]) -> Iv {
     let mut iv = [0u8; 12];
     iv[..GCM_SALT_LEN].copy_from_slice(salt);
     iv[GCM_SALT_LEN..].copy_from_slice(explicit);
-    Iv::new(iv)
+    Iv::new(&iv).expect("IV length is 12, within MAX_LEN")
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +509,7 @@ static TLS12_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: Tls12CipherSuite = Tls12Cipher
         hash_provider: SHA256_HASH,
         confidentiality_limit: 1 << 24,
     },
+    protocol_version: TLS12_VERSION,
     prf_provider: &PRF_SHA256,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_ECDSA_SCHEMES,
@@ -496,6 +522,7 @@ static TLS12_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: Tls12CipherSuite = Tls12Cipher
         hash_provider: SHA384_HASH,
         confidentiality_limit: 1 << 24,
     },
+    protocol_version: TLS12_VERSION,
     prf_provider: &PRF_SHA384,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_ECDSA_SCHEMES,
@@ -508,6 +535,7 @@ static TLS12_ECDHE_RSA_WITH_AES_128_GCM_SHA256: Tls12CipherSuite = Tls12CipherSu
         hash_provider: SHA256_HASH,
         confidentiality_limit: 1 << 24,
     },
+    protocol_version: TLS12_VERSION,
     prf_provider: &PRF_SHA256,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_RSA_SCHEMES,
@@ -520,6 +548,7 @@ static TLS12_ECDHE_RSA_WITH_AES_256_GCM_SHA384: Tls12CipherSuite = Tls12CipherSu
         hash_provider: SHA384_HASH,
         confidentiality_limit: 1 << 24,
     },
+    protocol_version: TLS12_VERSION,
     prf_provider: &PRF_SHA384,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_RSA_SCHEMES,
@@ -532,6 +561,7 @@ static TLS12_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: Tls12CipherSuite = Tls12
         hash_provider: SHA256_HASH,
         confidentiality_limit: u64::MAX,
     },
+    protocol_version: TLS12_VERSION,
     prf_provider: &PRF_SHA256,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_ECDSA_SCHEMES,
@@ -544,6 +574,7 @@ static TLS12_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: Tls12CipherSuite = Tls12Ci
         hash_provider: SHA256_HASH,
         confidentiality_limit: u64::MAX,
     },
+    protocol_version: TLS12_VERSION,
     prf_provider: &PRF_SHA256,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_RSA_SCHEMES,
@@ -556,6 +587,10 @@ static TLS12_ECDHE_ECDSA_WITH_AES_128_CCM: Tls12CipherSuite = Tls12CipherSuite {
         hash_provider: SHA256_HASH,
         confidentiality_limit: 1 << 23,
     },
+    protocol_version: TLS12_VERSION,
+    // RFC 6655 §3: 全部 AES-CCM 套件使用默认 TLS 1.2 PRF（HMAC-SHA-256），
+    // 与 AES 密钥长度无关。曾误用 SHA-384（AES-256-GCM 的惯例），由
+    // OpenSSL 握手仲裁以 bad_record_mac 拦截。
     prf_provider: &PRF_SHA256,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_ECDSA_SCHEMES,
@@ -568,9 +603,8 @@ static TLS12_ECDHE_ECDSA_WITH_AES_256_CCM: Tls12CipherSuite = Tls12CipherSuite {
         hash_provider: SHA256_HASH,
         confidentiality_limit: 1 << 23,
     },
-    // RFC 6655 §3: 全部 AES-CCM 套件使用默认 TLS 1.2 PRF（HMAC-SHA-256），
-    // 与 AES 密钥长度无关。曾误用 SHA-384（AES-256-GCM 的惯例），由
-    // OpenSSL 握手仲裁以 bad_record_mac 拦截。
+    protocol_version: TLS12_VERSION,
+    // RFC 6655 §3: 同 AES_128_CCM，PRF 固定 SHA-256。
     prf_provider: &PRF_SHA256,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_ECDSA_SCHEMES,
@@ -583,6 +617,7 @@ static TLS12_ECDHE_ECDSA_WITH_AES_128_CCM_8: Tls12CipherSuite = Tls12CipherSuite
         hash_provider: SHA256_HASH,
         confidentiality_limit: 1 << 23,
     },
+    protocol_version: TLS12_VERSION,
     prf_provider: &PRF_SHA256,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_ECDSA_SCHEMES,
@@ -595,6 +630,7 @@ static TLS12_ECDHE_ECDSA_WITH_AES_256_CCM_8: Tls12CipherSuite = Tls12CipherSuite
         hash_provider: SHA256_HASH,
         confidentiality_limit: 1 << 23,
     },
+    protocol_version: TLS12_VERSION,
     // RFC 6655 §3: 同 AES_256_CCM，PRF 固定 SHA-256。
     prf_provider: &PRF_SHA256,
     kx: KeyExchangeAlgorithm::ECDHE,
@@ -610,6 +646,7 @@ static FIPS_TLS12_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: Tls12CipherSuite = Tls12C
         hash_provider: SHA256_HASH,
         confidentiality_limit: 1 << 24,
     },
+    protocol_version: TLS12_VERSION,
     prf_provider: &PRF_SHA256,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_ECDSA_FIPS_SCHEMES,
@@ -622,6 +659,7 @@ static FIPS_TLS12_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: Tls12CipherSuite = Tls12C
         hash_provider: SHA384_HASH,
         confidentiality_limit: 1 << 24,
     },
+    protocol_version: TLS12_VERSION,
     prf_provider: &PRF_SHA384,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_ECDSA_FIPS_SCHEMES,
@@ -634,6 +672,7 @@ static FIPS_TLS12_ECDHE_ECDSA_WITH_AES_128_CCM: Tls12CipherSuite = Tls12CipherSu
         hash_provider: SHA256_HASH,
         confidentiality_limit: 1 << 23,
     },
+    protocol_version: TLS12_VERSION,
     prf_provider: &PRF_SHA256,
     kx: KeyExchangeAlgorithm::ECDHE,
     sign: TLS12_ECDSA_FIPS_SCHEMES,
@@ -646,6 +685,7 @@ static FIPS_TLS12_ECDHE_ECDSA_WITH_AES_256_CCM: Tls12CipherSuite = Tls12CipherSu
         hash_provider: SHA256_HASH,
         confidentiality_limit: 1 << 23,
     },
+    protocol_version: TLS12_VERSION,
     // RFC 6655 §3: PRF 固定 SHA-256。
     prf_provider: &PRF_SHA256,
     kx: KeyExchangeAlgorithm::ECDHE,
@@ -673,84 +713,90 @@ pub const TLS12_SUITE_NAMES: &[&str] = &[
 ];
 
 /// `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`（批准）。
-pub fn tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls12(&TLS12_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+pub fn tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256() -> &'static Tls12CipherSuite {
+    &TLS12_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
 }
 
 /// `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`（批准）。
-pub fn tls12_ecdhe_ecdsa_with_aes_256_gcm_sha384() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls12(&TLS12_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384)
+pub fn tls12_ecdhe_ecdsa_with_aes_256_gcm_sha384() -> &'static Tls12CipherSuite {
+    &TLS12_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
 }
 
 /// `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`（批准）。
-pub fn tls12_ecdhe_rsa_with_aes_128_gcm_sha256() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls12(&TLS12_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+pub fn tls12_ecdhe_rsa_with_aes_128_gcm_sha256() -> &'static Tls12CipherSuite {
+    &TLS12_ECDHE_RSA_WITH_AES_128_GCM_SHA256
 }
 
 /// `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`（批准）。
-pub fn tls12_ecdhe_rsa_with_aes_256_gcm_sha384() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls12(&TLS12_ECDHE_RSA_WITH_AES_256_GCM_SHA384)
+pub fn tls12_ecdhe_rsa_with_aes_256_gcm_sha384() -> &'static Tls12CipherSuite {
+    &TLS12_ECDHE_RSA_WITH_AES_256_GCM_SHA384
 }
 
 /// `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256`（非批准，仅默认模式）。
-pub fn tls12_ecdhe_ecdsa_with_chacha20_poly1305_sha256() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls12(&TLS12_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+pub fn tls12_ecdhe_ecdsa_with_chacha20_poly1305_sha256() -> &'static Tls12CipherSuite {
+    &TLS12_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
 }
 
 /// `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256`（非批准，仅默认模式）。
-pub fn tls12_ecdhe_rsa_with_chacha20_poly1305_sha256() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls12(&TLS12_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)
+pub fn tls12_ecdhe_rsa_with_chacha20_poly1305_sha256() -> &'static Tls12CipherSuite {
+    &TLS12_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
 }
 
 /// `TLS_ECDHE_ECDSA_WITH_AES_128_CCM`（批准，RFC 6655，M=16）。
-pub fn tls12_ecdhe_ecdsa_with_aes_128_ccm() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls12(&TLS12_ECDHE_ECDSA_WITH_AES_128_CCM)
+pub fn tls12_ecdhe_ecdsa_with_aes_128_ccm() -> &'static Tls12CipherSuite {
+    &TLS12_ECDHE_ECDSA_WITH_AES_128_CCM
 }
 
 /// `TLS_ECDHE_ECDSA_WITH_AES_256_CCM`（批准，RFC 6655，M=16）。
-pub fn tls12_ecdhe_ecdsa_with_aes_256_ccm() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls12(&TLS12_ECDHE_ECDSA_WITH_AES_256_CCM)
+pub fn tls12_ecdhe_ecdsa_with_aes_256_ccm() -> &'static Tls12CipherSuite {
+    &TLS12_ECDHE_ECDSA_WITH_AES_256_CCM
 }
 
 /// `TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8`（非批准套件面，仅默认模式）。
-pub fn tls12_ecdhe_ecdsa_with_aes_128_ccm_8() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls12(&TLS12_ECDHE_ECDSA_WITH_AES_128_CCM_8)
+pub fn tls12_ecdhe_ecdsa_with_aes_128_ccm_8() -> &'static Tls12CipherSuite {
+    &TLS12_ECDHE_ECDSA_WITH_AES_128_CCM_8
 }
 
 /// `TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8`（非批准套件面，仅默认模式）。
-pub fn tls12_ecdhe_ecdsa_with_aes_256_ccm_8() -> SupportedCipherSuite {
-    SupportedCipherSuite::Tls12(&TLS12_ECDHE_ECDSA_WITH_AES_256_CCM_8)
+pub fn tls12_ecdhe_ecdsa_with_aes_256_ccm_8() -> &'static Tls12CipherSuite {
+    &TLS12_ECDHE_ECDSA_WITH_AES_256_CCM_8
 }
 
 /// 默认模式全部 TLS 1.2 套件（偏好序：GCM → ChaCha → CCM）。
-pub fn all_tls12_suites() -> Vec<SupportedCipherSuite> {
-    vec![
-        tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256(),
-        tls12_ecdhe_ecdsa_with_aes_256_gcm_sha384(),
-        tls12_ecdhe_rsa_with_aes_128_gcm_sha256(),
-        tls12_ecdhe_rsa_with_aes_256_gcm_sha384(),
-        tls12_ecdhe_ecdsa_with_chacha20_poly1305_sha256(),
-        tls12_ecdhe_rsa_with_chacha20_poly1305_sha256(),
-        tls12_ecdhe_ecdsa_with_aes_128_ccm(),
-        tls12_ecdhe_ecdsa_with_aes_256_ccm(),
-        tls12_ecdhe_ecdsa_with_aes_128_ccm_8(),
-        tls12_ecdhe_ecdsa_with_aes_256_ccm_8(),
-    ]
+static ALL_TLS12_SUITES: [&Tls12CipherSuite; 10] = [
+    &TLS12_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    &TLS12_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    &TLS12_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    &TLS12_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    &TLS12_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    &TLS12_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    &TLS12_ECDHE_ECDSA_WITH_AES_128_CCM,
+    &TLS12_ECDHE_ECDSA_WITH_AES_256_CCM,
+    &TLS12_ECDHE_ECDSA_WITH_AES_128_CCM_8,
+    &TLS12_ECDHE_ECDSA_WITH_AES_256_CCM_8,
+];
+
+/// 默认模式全部 TLS 1.2 套件（偏好序：GCM → ChaCha → CCM）。
+pub fn all_tls12_suites() -> &'static [&'static Tls12CipherSuite] {
+    &ALL_TLS12_SUITES
 }
 
 /// 批准模式 TLS 1.2 套件（GCM×4 + CCM M=16×2；无 ChaCha/CCM_8）。
 ///
 /// ECDSA 套件使用独立静态实例（`sign` 清单无 Ed25519）；RSA 套件的
 /// 签名清单本就只含 RSA 方案，可与默认实例共用。
-pub fn fips_tls12_suites() -> Vec<SupportedCipherSuite> {
-    vec![
-        SupportedCipherSuite::Tls12(&FIPS_TLS12_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
-        SupportedCipherSuite::Tls12(&FIPS_TLS12_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384),
-        tls12_ecdhe_rsa_with_aes_128_gcm_sha256(),
-        tls12_ecdhe_rsa_with_aes_256_gcm_sha384(),
-        SupportedCipherSuite::Tls12(&FIPS_TLS12_ECDHE_ECDSA_WITH_AES_128_CCM),
-        SupportedCipherSuite::Tls12(&FIPS_TLS12_ECDHE_ECDSA_WITH_AES_256_CCM),
-    ]
+static FIPS_TLS12_SUITES: [&Tls12CipherSuite; 6] = [
+    &FIPS_TLS12_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    &FIPS_TLS12_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    &TLS12_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    &TLS12_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    &FIPS_TLS12_ECDHE_ECDSA_WITH_AES_128_CCM,
+    &FIPS_TLS12_ECDHE_ECDSA_WITH_AES_256_CCM,
+];
+
+/// 批准模式 TLS 1.2 套件（GCM×4 + CCM M=16×2；无 ChaCha/CCM_8）。
+pub fn fips_tls12_suites() -> &'static [&'static Tls12CipherSuite] {
+    &FIPS_TLS12_SUITES
 }
 
 // ---------------------------------------------------------------------------
@@ -761,9 +807,10 @@ pub fn fips_tls12_suites() -> Vec<SupportedCipherSuite> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::crypto::cipher::OutboundChunks;
-    use rustls::crypto::tls12::Prf;
-    use rustls::{ContentType, ProtocolVersion};
+    use rustls::crypto::cipher::{EncodableVersion, OutboundPlain, Record};
+    use rustls::crypto::hmac::Hmac;
+    use rustls::crypto::tls12::prf;
+    use rustls::enums::{ContentType, ProtocolVersion};
 
     fn hex(s: &str) -> Vec<u8> {
         assert!(s.len().is_multiple_of(2));
@@ -779,7 +826,12 @@ mod tests {
         let secret = hex("9bbe436ba940f017b17652849a71db35");
         let seed = hex("a0ba9f936cda311827a6f796ffd5198c");
         let mut out = [0u8; 100];
-        PRF_SHA256.for_secret(&mut out, &secret, b"test label", &seed);
+        prf(
+            &mut out,
+            &*HMAC_SHA256_IMPL.with_key(&secret),
+            b"test label",
+            &seed,
+        );
         assert_eq!(
             hex(
                 "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a\
@@ -793,7 +845,12 @@ mod tests {
         let secret = hex("b80b733d6ceefcdc71566ea48e5567df");
         let seed = hex("cd665cf6a8447dd6ff8b27555edb7465");
         let mut out = [0u8; 148];
-        PRF_SHA384.for_secret(&mut out, &secret, b"test label", &seed);
+        prf(
+            &mut out,
+            &*HMAC_SHA384_IMPL.with_key(&secret),
+            b"test label",
+            &seed,
+        );
         assert_eq!(
             hex(
                 "7b0c18e9ced410ed1804f2cfa34a336a1c14dffb4900bb5fd7942107e81c83cd\
@@ -817,6 +874,14 @@ mod tests {
         out
     }
 
+    fn record_for(plain: OutboundPlain<'_>) -> Record<OutboundPlain<'_>> {
+        Record::new(
+            ContentType::ApplicationData,
+            EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+            plain,
+        )
+    }
+
     fn encrypt_record_chunks(
         aead: &'static dyn Tls12AeadAlgorithm,
         key: &[u8],
@@ -825,16 +890,12 @@ mod tests {
         chunks: &[&[u8]],
     ) -> Vec<u8> {
         let mut enc = aead.encrypter(AeadKey::from(key_bytes_32(key)), iv, extra);
-        let msg = OutboundPlainMessage {
-            typ: ContentType::ApplicationData,
-            version: ProtocolVersion::TLSv1_2,
-            payload: OutboundChunks::new(chunks),
-        };
-        enc.encrypt(msg, SEQ)
-            .expect("encrypt")
-            .payload
-            .as_ref()
-            .to_vec()
+        let mut out = Vec::new();
+        enc.encrypt(record_for(OutboundPlain::new(chunks)), SEQ, &mut out)
+            .expect("encrypt");
+        // 记录层固定向量只覆盖负载（explicit nonce||ct||tag），去掉
+        // 5 字节 wire header。
+        out[5..].to_vec()
     }
 
     fn encrypt_record(
@@ -854,12 +915,12 @@ mod tests {
     ) -> Result<Vec<u8>, Error> {
         let mut dec = aead.decrypter(AeadKey::from(key_bytes_32(key)), iv);
         let mut buf = record.to_vec();
-        let msg = InboundOpaqueMessage::new(
+        let rec = Record::new(
             ContentType::ApplicationData,
-            ProtocolVersion::TLSv1_2,
-            &mut buf,
+            EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+            InboundOpaque(&mut buf),
         );
-        dec.decrypt(msg, SEQ).map(|m| m.payload.to_vec())
+        dec.decrypt(rec, SEQ).map(|m| m.payload.to_vec())
     }
 
     /// 固定记录向量由 python-cryptography（OpenSSL 后端）按 RFC 5246
@@ -1024,7 +1085,7 @@ mod tests {
         }
     }
 
-    /// `OutboundChunks` 多分片输入必须与拼接后的单分片等价（记录层不
+    /// `OutboundPlain` 多分片输入必须与拼接后的单分片等价（记录层不
     /// 保留分片边界）。GCM 与 ChaCha 各取一条形态。
     #[test]
     fn outbound_chunks_are_concatenated() {
@@ -1058,30 +1119,25 @@ mod tests {
         assert_eq!(all_tls12_suites().len(), 10);
         assert_eq!(fips_tls12_suites().len(), 6);
         for suite in all_tls12_suites() {
-            assert!(matches!(suite, SupportedCipherSuite::Tls12(_)));
-            assert!(!suite.fips(), "fips() must stay false before CMVP");
+            assert_eq!(suite.fips(), FipsStatus::Unvalidated);
         }
 
         // 批准模式的 TLS 1.2 签名面：EdDSA 非批准。TLS 1.3 由 provider
         // 级算法表排除，TLS 1.2 必须由套件级 sign 清单排除。
         for suite in fips_tls12_suites() {
-            let SupportedCipherSuite::Tls12(tls12) = suite else {
-                panic!("fips TLS 1.2 list contains a non-TLS1.2 suite");
-            };
             assert!(
-                !tls12.sign.contains(&SignatureScheme::ED25519),
+                !suite.sign.contains(&SignatureScheme::ED25519),
                 "approved {:?} must not offer Ed25519",
-                tls12.common.suite
+                suite.common.suite
             );
         }
         // 默认模式保留 RFC 8422 §5.10 的 Ed25519（webpki TLS 1.2 链测试
         // 与 `tls12_ecdsa_signature_scheme_variants` 依赖此面）。
-        let SupportedCipherSuite::Tls12(default_ecdsa) =
+        assert!(
             tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256()
-        else {
-            unreachable!()
-        };
-        assert!(default_ecdsa.sign.contains(&SignatureScheme::ED25519));
+                .sign
+                .contains(&SignatureScheme::ED25519)
+        );
 
         let shape = |aead: &'static dyn Tls12AeadAlgorithm| {
             let s = aead.key_block_shape();
