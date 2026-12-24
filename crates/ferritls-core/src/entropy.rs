@@ -10,5 +10,5 @@ pub const SECURITY_STRENGTH_BYTES: usize = 32;
 /// 从 OS 熵源填充 `dest`（一次性请求；失败返回
 /// [`Error::EntropyFailed`](crate::Error)，绝不静默降级）。
 pub fn fill(dest: &mut [u8]) -> Result<(), crate::Error> {
-    getrandom::getrandom(dest).map_err(|_| crate::Error::EntropyFailed)
+    getrandom::fill(dest).map_err(|_| crate::Error::EntropyFailed)
 }
