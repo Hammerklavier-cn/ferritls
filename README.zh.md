@@ -32,7 +32,7 @@ ferritls 是纯 Rust 的 [rustls](https://github.com/rustls/rustls)
 
 ```toml
 [dependencies]
-ferritls-rustls = "0.9"
+ferritls-rustls = "0.10"
 ```
 
 ```rust

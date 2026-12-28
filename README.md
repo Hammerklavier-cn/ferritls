@@ -34,7 +34,7 @@ toolchain (unlike `aws-lc-rs`) and replaces the unmaintained
 
 ```toml
 [dependencies]
-ferritls-rustls = "0.9"
+ferritls-rustls = "0.10"
 ```
 
 ```rust
