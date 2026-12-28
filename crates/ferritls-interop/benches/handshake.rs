@@ -23,6 +23,9 @@ use support::{client_config, full_handshake, pinned_provider, server_config};
 /// 基准用例：(名称, 基础 provider 构造器, 钉扎的密钥交换组)。
 type Case = (&'static str, fn() -> CryptoProvider, NamedGroup);
 
+// rustls 0.23.48 起 `ring::default_provider` 标注 deprecated（无后量子
+// 算法）；ring 在本仓仅作独立互操作基线，仍是有意选用的固定 provider。
+#[allow(deprecated)]
 fn bench_handshake(c: &mut Criterion) {
     let mut group = c.benchmark_group("handshake");
     group.throughput(Throughput::Elements(1));

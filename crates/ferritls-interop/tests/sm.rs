@@ -573,6 +573,9 @@ fn sm_extract_secrets_unsupported() {
 /// 命名 TLS 1.2 签名方案）。
 #[cfg(feature = "tls12")]
 #[test]
+// rustls 0.23.48 起 `ring::default_provider` 标注 deprecated（无后量子
+// 算法）；ring 在本仓仅作独立互操作基线，仍是有意选用的固定 provider。
+#[allow(deprecated)]
 fn sm_sm2_key_rejected_for_tls12_server_auth() {
     let suite = ferritls_rustls::tls12::tls12_ecdhe_ecdsa_with_aes_128_gcm_sha256();
     let provider = common::ferritls_pinned(suite, ferritls_rustls::kx::SECP256R1_GROUP);

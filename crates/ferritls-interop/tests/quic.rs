@@ -39,6 +39,9 @@ fn pinned_with_initial(
     }
 }
 
+// rustls 0.23.48 起 `ring::default_provider` 标注 deprecated（无后量子
+// 算法）；ring 在本仓仅作独立互操作基线，仍是有意选用的固定 provider。
+#[allow(deprecated)]
 fn ring_with_initial(suite: rustls::SupportedCipherSuite) -> CryptoProvider {
     let base = ring::default_provider();
     let aes128 = base

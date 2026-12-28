@@ -165,6 +165,9 @@ fn fips_provider_rejects_non_approved_suite() {
 /// 拒绝面）。
 #[cfg(feature = "tls12")]
 #[test]
+// rustls 0.23.48 起 `ring::default_provider` 标注 deprecated（无后量子
+// 算法）；ring 在本仓仅作独立互操作基线，仍是有意选用的固定 provider。
+#[allow(deprecated)]
 fn tls12_only_client_negotiates_with_bundled_provider() {
     let server_cfg =
         common::server_config(ferritls_rustls::default_provider()).expect("server config");
@@ -253,6 +256,9 @@ fn fips_provider_rejects_tls12_non_approved_suites() {
 /// TLS 1.2 的套件级 `sign` 清单必须给出同样的批准面。
 #[cfg(feature = "tls12")]
 #[test]
+// rustls 0.23.48 起 `ring::default_provider` 标注 deprecated（无后量子
+// 算法）；ring 在本仓仅作独立互操作基线，仍是有意选用的固定 provider。
+#[allow(deprecated)]
 fn fips_provider_rejects_ed25519_tls12_server_auth() {
     let fips_suites = ferritls_rustls::tls12::fips_tls12_suites();
     for suite in [

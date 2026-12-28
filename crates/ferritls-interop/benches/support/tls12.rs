@@ -196,6 +196,9 @@ fn ferritls_pinned(suite: SupportedCipherSuite, group: NamedGroup) -> CryptoProv
     }
 }
 
+// rustls 0.23.48 起 `ring::default_provider` 标注 deprecated（无后量子
+// 算法）；ring 在本仓仅作独立互操作基线，仍是有意选用的固定 provider。
+#[allow(deprecated)]
 fn ring_pinned(suite: SupportedCipherSuite, group: NamedGroup) -> CryptoProvider {
     let base = rustls::crypto::ring::default_provider();
     let kx = base

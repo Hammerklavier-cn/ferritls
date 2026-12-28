@@ -245,7 +245,12 @@ impl Endpoint {
         if pkt.level != Level::OneRtt {
             self.peer_cid = scid;
         }
-        self.conn.read_hs(&plain)
+        let space = match pkt.level {
+            Level::Initial => rustls::quic::Space::Initial,
+            Level::Handshake => rustls::quic::Space::Handshake,
+            Level::OneRtt => rustls::quic::Space::ApplicationData,
+        };
+        self.conn.read_hs_in_space(&plain, space)
     }
 
     fn protect(&mut self, level: Level, payload: Vec<u8>) -> Packet {
