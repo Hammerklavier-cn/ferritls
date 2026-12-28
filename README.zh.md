@@ -66,7 +66,7 @@ let config = rustls::ClientConfig::builder_with_provider(provider)
 
 ```toml
 [dependencies]
-ferritls-backend-x86_64 = "0.9"
+ferritls-backend-x86_64 = "0.10"
 ```
 
 ```rust
@@ -87,14 +87,14 @@ ferritls_backend_x86_64::install()?;
 此要求自动移除）。退出方式：关闭默认 feature，标量路径始终保留：
 
 ```toml
-ferritls-core = { version = "0.9", default-features = false }
+ferritls-core = { version = "0.10", default-features = false }
 ```
 
 `tls12` 是独立的默认 feature，关闭默认 feature 会同时关闭两者；
 若要在标量路径保留 TLS 1.2：
 
 ```toml
-ferritls-rustls = { version = "0.9", default-features = false, features = ["tls12"] }
+ferritls-rustls = { version = "0.10", default-features = false, features = ["tls12"] }
 ```
 
 ## 测试

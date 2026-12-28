@@ -69,7 +69,7 @@ RFC 8998-only profile is available as `sm_provider()`
 
 ```toml
 [dependencies]
-ferritls-backend-x86_64 = "0.9"
+ferritls-backend-x86_64 = "0.10"
 ```
 
 ```rust
@@ -91,14 +91,14 @@ nothing, and the requirement goes away once portable_simd stabilizes).
 To opt out, disable default features — the scalar path is always kept:
 
 ```toml
-ferritls-core = { version = "0.9", default-features = false }
+ferritls-core = { version = "0.10", default-features = false }
 ```
 
 `tls12` is an independent default feature; disabling default features
 turns both off. To keep TLS 1.2 on the scalar path:
 
 ```toml
-ferritls-rustls = { version = "0.9", default-features = false, features = ["tls12"] }
+ferritls-rustls = { version = "0.10", default-features = false, features = ["tls12"] }
 ```
 
 ## Testing
